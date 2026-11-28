@@ -643,6 +643,112 @@ test('an unreadable HEAD.json never hides a rollback; without one it is head dam
     assert.deepEqual(tree(whole.drive), before, 'nothing written');
   });
 
+/** TEST ONLY: a copy sealed at segment 2 (two closed segments), and its seal. */
+function sealedAtTwo(t) {
+  const vault = setup(t);
+  vault.append([event('TEST ONLY one')], true);
+  vault.append([event('TEST ONLY two')], true);
+  vault.init();
+  const { result } = vault.session();
+  assert.equal(result.head.segment, 2);
+  makeWritable(vault.drive);
+  return { vault, sealed: result };
+}
+
+/** TEST ONLY: a well-formed SESSION.json that names `segment` with a hash no segment has. */
+const wrongSession = segment => `{"format":"foundry-copy-session/1","manifest_sha256":"${'d'.repeat(64)}","segment":${segment}}`;
+
+test('a HEAD.json read fault comes before the session check: HEAD, not INVENTORY; a truncated copy is still a rollback (P-3c A1)', t => {
+  // Platform-independent: a regular HEAD.json over its 128-byte bound gives the same fault marker as an OS read error
+  // (`readHeadOnce` turns every failure of the bounded read into it). There is no TEST ONLY read-fault hook.
+  const oversizedHead = drive => writeFileSync(join(drive, 'HEAD.json'), `{"manifest_sha256":"${'0'.repeat(64)}","segment":2${' '.repeat(80)}}`);
+  const { vault, sealed } = sealedAtTwo(t);
+  oversizedHead(vault.drive);
+  writeFileSync(join(vault.drive, 'SESSION.json'), wrongSession(2));
+  let before = tree(vault.drive);
+  assert.throws(() => vault.session({ recorded: sealed.head }), { code: 'COPY_VERIFY_FAILED', reason: 'HEAD' });
+  assert.throws(() => verifySecondCopy(vault.drive, { workingVault: vault.working, recorded: sealed.head, copyId: ID }),
+    { code: 'COPY_VERIFY_FAILED', reason: 'HEAD' });
+  assert.throws(() => verifySecondCopy(vault.drive, { anchor: sealed.anchor }), { code: 'COPY_VERIFY_FAILED', reason: 'HEAD' });
+  assert.deepEqual(tree(vault.drive), before, 'nothing written');
+  // The same drive with its newest segment lost (SESSION.json now names segment 1, wrongly): the rollback comes first.
+  rmSync(segmentDir(vault.drive, 2), { recursive: true });
+  writeFileSync(join(vault.drive, 'SESSION.json'), wrongSession(1));
+  before = tree(vault.drive);
+  assert.throws(() => vault.session({ recorded: sealed.head }), { code: 'ROLLBACK_DETECTED', reason: 'drive-older-than-recorded' });
+  assert.deepEqual(tree(vault.drive), before, 'nothing written');
+});
+
+test('an unreadable HEAD.json comes before the session check: HEAD, not INVENTORY; truncated, a rollback (P-3c A1, POSIX)',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 }, t => {
+    const { vault, sealed } = sealedAtTwo(t);
+    const head = join(vault.drive, 'HEAD.json');
+    writeFileSync(join(vault.drive, 'SESSION.json'), wrongSession(2));
+    let before = tree(vault.drive);
+    chmodSync(head, 0o000);
+    try {
+      assert.throws(() => vault.session({ recorded: sealed.head }), { code: 'COPY_VERIFY_FAILED', reason: 'HEAD' });
+    } finally {
+      chmodSync(head, 0o600);
+    }
+    assert.deepEqual(tree(vault.drive), before, 'nothing written');
+    rmSync(segmentDir(vault.drive, 2), { recursive: true });
+    writeFileSync(join(vault.drive, 'SESSION.json'), wrongSession(1));
+    before = tree(vault.drive);
+    chmodSync(head, 0o000);
+    try {
+      assert.throws(() => vault.session({ recorded: sealed.head }), { code: 'ROLLBACK_DETECTED', reason: 'drive-older-than-recorded' });
+    } finally {
+      chmodSync(head, 0o600);
+    }
+    assert.deepEqual(tree(vault.drive), before, 'nothing written');
+  });
+
+test('an unreadable COPY.json or SESSION.json never hides a rollback; without one it is the same OS error as before (P-3c A2)',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 }, t => {
+    /** Run `work` with `path` unreadable (mode 000); the mode is restored whatever happens. */
+    const unreadable = (path, work) => {
+      chmodSync(path, 0o000);
+      try {
+        work();
+      } finally {
+        chmodSync(path, 0o600);
+      }
+    };
+    for (const name of ['COPY.json', 'SESSION.json']) {
+      // Truncated: the newest recorded segment is gone. The rollback is reported, not the read fault.
+      const lost = sealedAtTwo(t);
+      if (name === 'SESSION.json') writeFileSync(join(lost.vault.drive, 'SESSION.json'), wrongSession(1));
+      rmSync(segmentDir(lost.vault.drive, 2), { recursive: true });
+      let before = tree(lost.vault.drive);
+      unreadable(join(lost.vault.drive, name), () => {
+        assert.throws(() => lost.vault.session({ recorded: lost.sealed.head }),
+          { code: 'ROLLBACK_DETECTED', reason: 'drive-older-than-recorded' }, name);
+        assert.throws(() => verifySecondCopy(lost.vault.drive, { workingVault: lost.vault.working, recorded: lost.sealed.head, copyId: ID }),
+          { code: 'ROLLBACK_DETECTED', reason: 'drive-older-than-recorded' }, name);
+      });
+      assert.deepEqual(tree(lost.vault.drive), before, `${name}: nothing written`);
+      // Not truncated: the same OS error as before P-3c (the CLI's [IO] text), before the lock. With SESSION.json
+      // unreadable, an uncommitted folder above the seal is not read (the scan stops at the recorded seal).
+      const whole = sealedAtTwo(t);
+      if (name === 'SESSION.json') {
+        writeFileSync(join(whole.vault.drive, 'SESSION.json'), wrongSession(2));
+        mkdirSync(segmentDir(whole.vault.drive, 3));
+        writeFileSync(join(segmentDir(whole.vault.drive, 3), 'events-0001.fvr'), 'TEST ONLY unfinished');
+      }
+      before = tree(whole.vault.drive);
+      unreadable(join(whole.vault.drive, name), () => {
+        assert.throws(() => whole.vault.session({ recorded: whole.sealed.head }), { code: 'EACCES' }, name);
+        // A copy id that does not match is not decided from a COPY.json that could not be read (a readable one keeps
+        // COPY_MISMATCH in its place).
+        assert.throws(() => whole.vault.session({ recorded: whole.sealed.head, copyId: OTHER }),
+          name === 'COPY.json' ? { code: 'EACCES' } : { code: 'COPY_MISMATCH', reason: 'different' }, name);
+        assert.throws(() => verifySecondCopy(whole.vault.drive, { anchor: whole.sealed.anchor }), { code: 'EACCES' }, name);
+      });
+      assert.deepEqual(tree(whole.vault.drive), before, `${name}: nothing written`);
+    }
+  });
+
 test('a lost recorded segment under a surviving head and an older SESSION.json is still a rollback (R21-2, 56)', t => {
   const vault = setup(t);
   vault.append([event('TEST ONLY one')], true);

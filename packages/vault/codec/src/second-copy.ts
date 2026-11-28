@@ -103,6 +103,14 @@ function nowStamp(now: Date): string {
   return text;
 }
 
+/**
+ * P-3c A2 (A-46): an error the OS reported for a read (EACCES, EIO, ...): it carries a string `code` and is neither a
+ * format fault nor one of this module's own refusals.
+ */
+function osReadError(error: unknown): boolean {
+  return !(error instanceof VaultFormatError) && !(error instanceof SecondCopyError) && typeof errorCode(error) === 'string';
+}
+
 const READ_ONLY_CODES = ['EROFS', 'EACCES', 'EPERM'];
 
 /** Run `work`; a write refused by the medium or its permissions becomes `WRITE_PROTECTED`. */
@@ -1625,11 +1633,24 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
   let position: ChainPosition;
   let previous: ChainPosition;
   let headRead: HeadRead;
+  // P-3c A2 (A-46): the first OS error from reading COPY.json or SESSION.json, thrown unchanged after step 3.
+  let auxiliaryFault: { error: unknown } | undefined;
+  const deferred = <T>(read: () => T): { value: T } | undefined => {
+    try {
+      return { value: read() };
+    } catch (error) {
+      if (!osReadError(error)) throw error;
+      auxiliaryFault ??= { error };
+      return undefined;
+    }
+  };
   try {
     eachEntry(target, MAX_ROOT_ENTRIES, () => {});
     checkRootInventory(target, true);
-    copyId = readCopyIdentity(target, meta.vault_id);
-    if (!('anchor' in trust) && trust.copyId !== undefined && copyId !== trust.copyId) {
+    const identityRead = deferred(() => readCopyIdentity(target, meta.vault_id));
+    copyId = identityRead?.value;
+    // P-3c A2: no copy-id decision is made from a COPY.json that could not be read; its fault comes first.
+    if (identityRead !== undefined && !('anchor' in trust) && trust.copyId !== undefined && copyId !== trust.copyId) {
       throw new SecondCopyError('COPY_MISMATCH', copyId === undefined ? 'missing' : 'different');
     }
     check(!statIfPresent(join(target, 'open')), 'INVENTORY');
@@ -1641,9 +1662,16 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
     // R21-1a (55): HEAD.json is read once, with or without SESSION.json; every head decision below uses these bytes,
     // and the re-check under the drive lock compares them.
     headRead = readHeadOnce(target);
-    session = readSessionState(target);
+    const sessionRead = deferred(() => readSessionState(target));
+    session = sessionRead?.value;
     folders = segmentFolders(target);
-    if (session !== undefined) {
+    // P-3c A2 (A-46): with SESSION.json unreadable the session state is unknown, so the scan stops at the recorded seal
+    // (in anchor mode `expected` is the anchor's segment): the folders up to it are committed by this device's own
+    // register, and a session's base is never below it (`writeSessionState` records the verified drive head). There is
+    // no partial or uncommitted classification, and the folders above the bound are not read. The fault comes after
+    // step 3.
+    const bound = sessionRead === undefined ? expected.segment + 1 : undefined;
+    if (bound === undefined && session !== undefined) {
       // R19-2: an interrupted session's segments are uncommitted: never read, only type-checked, then removed.
       // R20-1 (54): `SESSION.json` is removed only after `HEAD.json` is durably published, so a head after the
       // session's base means the stop came between the two. The published head then decides: the segments up to it
@@ -1652,12 +1680,12 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
       const base = published?.segment ?? session.segment;
       uncommitted = folders.filter(number => number > base);
       for (const number of uncommitted) checkUncommitted(join(target, 'segments', segmentName(number)));
-    } else {
+    } else if (bound === undefined) {
       partial = findPartialSegment(target, folders);
     }
-    checkManifestSizes(target, folders.filter(number => !uncommitted.includes(number)));
+    checkManifestSizes(target, folders.filter(number => !uncommitted.includes(number) && (bound === undefined || number < bound)));
     ({ position, previous } = scanSealed(target, meta, new StreamScanner(), undefined, anchor, undefined, undefined,
-      uncommitted[0] ?? partial));
+      bound ?? uncommitted[0] ?? partial));
     if (partial !== undefined) check(partial === position.segment + 1, 'INVENTORY');
   } catch (error) {
     if (error instanceof VaultFormatError) {
@@ -1668,6 +1696,10 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
   }
   // Step 3 comes before any judgement of HEAD.json: a lost newest segment with a surviving HEAD is a rollback.
   if (!('anchor' in trust)) compareHeads(trust.workingVault, target, position, expected, partial);
+  // P-3c A4 (A-46): after step 3, first the deferred COPY.json/SESSION.json read fault (the same error object as
+  // before P-3c), then (A1) a HEAD.json read fault, then the published-head and session checks.
+  if (auxiliaryFault !== undefined) throw auxiliaryFault.error;
+  if (headRead.present && headRead.bytes === undefined) throw new SecondCopyError('COPY_VERIFY_FAILED', 'HEAD');
   // R21-2 (56): the published head must end the verified chain, judged only after the recorded-seal comparison, so a
   // lost newest segment under a surviving head and an older SESSION.json is still a rollback (before any write).
   if (published !== undefined && (published.segment !== position.segment || published.hash !== position.hash)) {
