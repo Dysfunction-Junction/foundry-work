@@ -68,6 +68,15 @@ export function initializeVault(directory: string, identity: VaultIdentity): voi
   }
 }
 
+/**
+ * `initializeVault` for a caller that already holds the directory's writer lock (`LOCK`), as `copy init` does from
+ * the drive lock through the identity write (A-45). Not part of the package's public entry points.
+ */
+export function initializeVaultLocked(directory: string, identity: VaultIdentity): void {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  initialize(directory, identity);
+}
+
 /** Create the V-2 keyring and vault metadata. The returned recovery key is shown once by the caller. */
 export function createVault(directory: string, options: Parameters<typeof create>[1]) {
   mkdirSync(directory, { recursive: true, mode: 0o700 });

@@ -124,6 +124,8 @@ export interface TestHooks {
   reminderEnv?: Readonly<Record<string, string | undefined>>;
   /** P-3: `vault copy init` stops after the register write and before the folder is written (a pulled drive). */
   failCopyInitAfterRegister?: boolean;
+  /** P-3b, inline only: runs inside `copy init` after the codec's first inspection, before the drive lock (A-45). */
+  copyInitAfterInspection?: () => void;
   /** P-3: make the `--anchor-svg` write fail after the seal is committed. */
   failAnchorSvgWrite?: boolean;
   reminderBusExists?: (path: string) => boolean;
@@ -1093,6 +1095,7 @@ async function copyInitCommand(ctx: Context): Promise<void> {
     const boundRecord = bound && register.copies.find(entry => entry.copy_id === bound.copy_id);
     const live = bound && !(boundRecord && boundRecord.head !== null) ? bound : undefined;
     // R21-3b (37): only a live intent's record can own a `COPY.json.pending` in the folder (checked in the codec).
+    // This id only CLASSIFIES the folder (here and again under the drive lock); removal is authorized below.
     const ownPending = live === undefined ? {} : { ownPendingCopyId: live.copy_id };
     // Keyless and read-only: placement, file system, and what the folder holds.
     const inspected = vault.inspectCopyTarget(ctx.paths.vault, target, { ...targetOptions(ctx), ...ownPending });
@@ -1152,8 +1155,14 @@ async function copyInitCommand(ctx: Context): Promise<void> {
     }
     vault.writeCopyRegister(path, { ...register, needs_replay: false });
     if (ctx.hooks.failCopyInitAfterRegister) throw Object.assign(new Error('TEST ONLY drive pulled'), { code: 'EIO', syscall: 'open' });
+    // A-45 (37): a pending file may be removed only for the live intent's own record. When a new record replaced the
+    // intent above (`addCopyRecord` with a new id: a new drive or `--adopt` of a foreign copy), nothing is removed.
+    const removable = live !== undefined && live.copy_id === copy.copy_id ? { removablePendingCopyId: live.copy_id } : {};
+    // A-45: under the drive lock the codec checks that the folder is still what this inspection found.
     const result = vault.initSecondCopy(ctx.paths.vault, target, {
-      ...targetOptions(ctx), ...ownPending, copyId: copy.copy_id, adopt: adoptedFrom !== undefined,
+      ...targetOptions(ctx), ...ownPending, ...removable, copyId: copy.copy_id, adopt: adoptedFrom !== undefined,
+      expected: { state: inspected.state, copyId: inspected.copyId },
+      ...(ctx.hooks.copyInitAfterInspection ? { afterInspection: ctx.hooks.copyInitAfterInspection } : {}),
     });
     // The folder is done: the intent for this record is finished.
     if (registered || intent?.copy_id === copy.copy_id) vault.clearInitIntent(intentPath);
