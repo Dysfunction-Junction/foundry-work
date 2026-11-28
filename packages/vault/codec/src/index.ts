@@ -23,3 +23,5 @@ export type { ReplayLocation, ReplayOptions, VaultReplayItem } from './vault-rep
 export { retireIndexKey, stageIndexKey } from './index-keys.ts';
 export { collectionKeyId, ensureCollectionKeys } from './collection-keys.ts';
 export type { EnsureCollectionKeysResult } from './collection-keys.ts';
+// P-3 (second copy, anchor, ISO export, reminders) is the separate entry `vault/second-copy` (second-copy-index.ts),
+// so commands without a second copy load none of it (R18-8 D2).

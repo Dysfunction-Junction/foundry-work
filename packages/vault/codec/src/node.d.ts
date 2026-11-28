@@ -93,6 +93,23 @@ declare module 'node:fs' {
   export function closeSync(fd: number): void;
   export function renameSync(source: string, target: string): void;
   export function unlinkSync(path: string): void;
+  // P-3 second copy, ISO export and scheduler.
+  export function rmdirSync(path: string): void;
+  export function readFileSync(path: string, encoding: 'utf8'): string;
+  export function writeFileSync(path: string, data: Uint8Array | string): void;
+  export function statSync(path: string): Stats;
+  export function statSync(path: string, options: { bigint: true }): { dev: bigint };
+  export function statfsSync(path: string): { type: number };
+  export const realpathSync: { (path: string): string; native(path: string): string };
+  export function openSync(path: string, flags: 'w' | 'wx' | 'wx+' | 'r', mode?: number): number;
+  export function accessSync(path: string, mode: number): void;
+  export const constants: { readonly W_OK: number };
+  // P-3 fix round 3 (R20-4): drive folders are listed one entry at a time.
+  interface Dir {
+    readSync(): Dirent | null;
+    closeSync(): void;
+  }
+  export function opendirSync(path: string, options?: { bufferSize?: number }): Dir;
 }
 
 declare module 'node:path' {
@@ -100,6 +117,45 @@ declare module 'node:path' {
   export function dirname(path: string): string;
   export function join(...paths: string[]): string;
   export function resolve(...paths: string[]): string;
+  export function relative(from: string, to: string): string;
+  export function isAbsolute(path: string): boolean;
+  export function parse(path: string): { root: string; dir: string; base: string; name: string; ext: string };
+  export const sep: string;
+  /** One platform's path rules (P-3: `win32` and `posix` are chosen by the injected platform, not the host). */
+  export interface PlatformPath {
+    basename(path: string): string;
+    dirname(path: string): string;
+    join(...paths: string[]): string;
+    resolve(...paths: string[]): string;
+    relative(from: string, to: string): string;
+    isAbsolute(path: string): boolean;
+    parse(path: string): { root: string };
+    readonly sep: string;
+  }
+  export const win32: PlatformPath;
+  export const posix: PlatformPath;
+}
+
+declare module 'node:os' {
+  export function homedir(): string;
+}
+
+declare module 'node:child_process' {
+  export interface SpawnSyncResult {
+    status: number | null;
+    signal: string | null;
+    stdout: string;
+    stderr: string;
+    error?: Error;
+  }
+  export function spawnSync(command: string, args: readonly string[], options: {
+    shell: false;
+    encoding: 'utf8';
+    windowsHide?: boolean;
+    timeout?: number;
+    input?: string;
+    env?: Record<string, string | undefined>;
+  }): SpawnSyncResult;
 }
 
 declare module 'node:sqlite' {

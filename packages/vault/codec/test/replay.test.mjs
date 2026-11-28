@@ -458,3 +458,42 @@ test('close, return, next fails KEY on a never-started iterator; the other close
     }
   }
 });
+
+test('P-3 (V-3b item 1): streamBlob refuses a sealed pack whose size changed after capture', t => {
+  const vault = setup(t);
+  vault.write(writer => {
+    writer.appendBatch([event('TEST ONLY size'), blob('TEST ONLY sealed size blob')]);
+    writer.closeSegment();
+  });
+  const source = vault.capture();
+  const item = consume(source.replay()).items.find(entry => entry.type === 'blob');
+  assert.equal(Buffer.concat([...source.streamBlob(item.location)]).toString(), 'TEST ONLY sealed size blob');
+  writable(vault.directory);
+  appendFileSync(join(vault.directory, 'segments', '000001', item.location.stream), Buffer.from('TEST ONLY tail'));
+  assert.throws(() => source.streamBlob(item.location).next(), { code: 'FILE_SIZE' });
+});
+
+test('streamBlob reads empty, small and multi-frame blobs, and two interleaved iterators never share a scanner', t => {
+  const vault = setup(t);
+  vault.write(writer => {
+    writer.appendBatch([blob(''), blob('TEST ONLY small'), blob('x'.repeat(FRAME_BYTES + 5)), blob('y'.repeat(FRAME_BYTES * 2 + 7))]);
+  });
+  const source = vault.capture();
+  const blobs = consume(source.replay()).items.filter(entry => entry.type === 'blob');
+  assert.deepEqual(blobs.map(entry => Buffer.concat([...source.streamBlob(entry.location)]).length),
+    [0, 15, FRAME_BYTES + 5, FRAME_BYTES * 2 + 7]);
+  // Interleave two multi-frame iterators: a chunk of `a` (not copied) must survive a read of `b`. With one shared
+  // frame buffer, `b`'s read would overwrite it.
+  const a = source.streamBlob(blobs[2].location);
+  const b = source.streamBlob(blobs[3].location);
+  const got = { a: [], b: [] };
+  for (let done = { a: false, b: false }; !done.a || !done.b;) {
+    const nextA = done.a ? { done: true } : a.next();
+    const nextB = done.b ? { done: true } : b.next();
+    if (nextA.done) done.a = true; else got.a.push(Buffer.from(nextA.value.toString()));
+    if (!nextA.done) assert.ok(nextA.value.every(byte => byte === 0x78), 'a chunk of a is intact after a read of b');
+    if (nextB.done) done.b = true; else got.b.push(Buffer.from(nextB.value));
+  }
+  assert.equal(Buffer.concat(got.a).toString(), 'x'.repeat(FRAME_BYTES + 5));
+  assert.equal(Buffer.concat(got.b).toString(), 'y'.repeat(FRAME_BYTES * 2 + 7));
+});

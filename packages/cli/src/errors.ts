@@ -81,6 +81,47 @@ const IMPORT_MESSAGES: Readonly<Record<string, string>> = {
   RESOLVER_MODIFIED_ITEM: 'an item changed while it was classified; nothing more was imported',
 };
 
+/** P-3 second copy, export and reminders. Fixed texts: the drive path is never echoed. */
+const SECOND_COPY_MESSAGES: Readonly<Record<string, string>> = {
+  FILESYSTEM_UNSUPPORTED: 'the drive uses FAT32 (or another FAT file system), which cannot hold a second copy; reformat it as exFAT, NTFS or ext4',
+  WRITE_PROTECTED: 'the drive is write-protected; switch the write-protect off for the session, then switch it on again',
+  ROLLBACK_DETECTED: 'STOP: the second copy is older than the last seal recorded for it, or newer than this vault (a rolled-back or swapped drive); nothing was changed',
+  TAMPER_DETECTED: 'STOP: the second copy and this vault hold different chains; nothing was changed',
+  VAULT_MISMATCH: 'the folder holds a copy of a different vault',
+  NOT_A_COPY: 'the folder is not a second copy of a vault; run `foundry vault copy init <folder>` first',
+  TARGET_NOT_EMPTY: 'the folder is not empty and is not a second copy of this vault',
+  TARGET_UNSUITABLE: 'the folder cannot hold a second copy (a drive root, or inside or around the vault)',
+  COPY_BUSY: 'another program is writing to the second copy',
+  COPY_VERIFY_FAILED: 'the second copy failed its keyless check; nothing was changed',
+  WORKING_VAULT_DAMAGED: 'this vault failed its check while it was copied; run `foundry vault verify`',
+  OUTPUT_EXISTS: 'the output file already exists; choose a new file name',
+  REGISTER: 'the second-copy register in the Foundry folder is damaged',
+  COPY_UNKNOWN: 'no registered second copy matches; run `foundry vault copy init <folder>`, or give --copy <label>',
+  COPY_AMBIGUOUS: 'more than one second copy is registered; give --copy <label>',
+  INVALID_LABEL: 'the label must be 1 to 32 letters, digits, dots, dashes or underscores, and new',
+  INVALID_CADENCE: 'the cadence must be daily, weekly, monthly or manual',
+  SCHEDULER_UNSUPPORTED: 'reminders can be scheduled on Windows and Linux only',
+  SCHEDULER_FAILED: 'the scheduler did not accept the reminder',
+  COPY_MISMATCH: 'the folder holds a different second copy than the one selected (its copy id differs); give --copy <label>, '
+    + 'or take it over with `foundry vault copy init <folder> --adopt`',
+  ISO_TOO_MANY_EXTENTS: 'a vault file is too large for the disc image (more than 100 sections of 4 GiB)',
+  OUTPUT_UNSUITABLE: 'the output file cannot go inside the vault or the second copy; choose a folder outside both',
+  KEYRING_INVALID: 'the keyring is damaged or belongs to another vault, so it was not put on the image; nothing was written',
+  COPY_UNVERIFIABLE: 'the second copy cannot be compared with a seal recorded on this device (no readable register, no '
+    + 'matching record, or never sealed); check it with --anchor <compact anchor>',
+};
+
+/** Fixed texts for a second-copy error with one particular fixed reason (`code:reason`), in place of the code's text. */
+const SECOND_COPY_REASON_MESSAGES: Readonly<Record<string, string>> = {
+  'COPY_MISMATCH:adopt-again': 'an unfinished `copy init --adopt` of this folder was found, and the folder has no copy id '
+    + 'that ties it to that run; to finish the takeover, run `foundry vault copy init <folder> --adopt` again',
+  'TARGET_NOT_EMPTY:pending-identity': 'the folder holds a COPY.json.pending file that no unfinished `copy init` on this '
+    + 'device wrote; it was left in place: check what it is, delete it by hand if it is not needed, then run the command again',
+  'COPY_UNVERIFIABLE:needs-replay': 'the second-copy register on this device may be behind the vault\'s events, so its '
+    + 'recorded seal cannot be trusted for this check; run `foundry vault seal <folder>` (it rebuilds the register '
+    + 'first), or check the copy with --anchor <compact anchor>',
+};
+
 const RECOVERY_FORMAT = new Set([
   'Invalid recovery key format.', 'Recovery key checksum mismatch.', 'Invalid recovery key padding.',
 ]);
@@ -120,6 +161,16 @@ export function mapError(error: unknown, context: { erasedInImport?: boolean } =
   }
   if (named(error, 'ImportError')) {
     return { code: error.code, message: IMPORT_MESSAGES[error.code] ?? 'the import reported an error', exit: 2 };
+  }
+  if (named(error, 'SecondCopyError')) {
+    // The reason is a fixed code (for example the vault check code); it never carries input text.
+    const reason = (error as { reason?: unknown }).reason;
+    const detail = error.code === 'COPY_VERIFY_FAILED' || error.code === 'WORKING_VAULT_DAMAGED'
+      ? (typeof reason === 'string' && /^[A-Z_]{1,32}$/u.test(reason) ? ` (${reason})` : '')
+      : '';
+    const text = (typeof reason === 'string' ? SECOND_COPY_REASON_MESSAGES[`${error.code}:${reason}`] : undefined)
+      ?? SECOND_COPY_MESSAGES[error.code] ?? 'the second-copy step failed';
+    return { code: error.code, message: text + detail, exit: 2 };
   }
   if (isRecoveryFormatError(error)) {
     return { code: 'RECOVERY_KEY_FORMAT', message: 'the recovery key is not in the expected format', exit: 2 };

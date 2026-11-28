@@ -44,6 +44,18 @@ test('commands, default timeouts, --timeout bounds and filters', () => {
     'vault verify': 3600,
     'import': 21600,
     'index rebuild': 21600,
+    // P-3 second-copy commands.
+    // Keyed since fix round 1: it may replay the vault to rebuild a missing register.
+    'vault copy init': 600,
+    'vault verify-copy': 3600,
+    'vault status': 120,
+    'vault schedule set': 120,
+    'vault schedule status': 120,
+    'vault schedule remove': 120,
+    'vault reminder': 3600,
+    'vault seal': 21600,
+    'vault session': 21600,
+    'vault export-iso': 21600,
   });
   for (const [argv, command] of [
     [['init'], 'init'],

@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { createHash, createHmac } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { check, integer, sha256 } from './bytes.ts';
+import { check, clearPlaintext, integer, sha256 } from './bytes.ts';
 import { collectionIdKey, decodeKeyring } from './keyring.ts';
 import type { Unlock } from './keyring.ts';
 import { streamOrdinal } from './manifest.ts';
@@ -246,7 +246,8 @@ export function openVaultReplay(directory: string, credential: Unlock, { anchor 
                 try {
                   event = JSON.parse(bytes.toString()) as Record<string, unknown>;
                 } finally {
-                  bytes.fill(0);
+                  // V-3b review item 2: wipe, and release a dedicated allocation of 64 KiB or more at once.
+                  clearPlaintext(bytes);
                 }
                 if (!withdrawalsOnly || withdrawalKinds.has(event.kind)) {
                   yield { type: 'event', seq: Number(record.context), event, keyId, location };
@@ -293,6 +294,10 @@ export function openVaultReplay(directory: string, credential: Unlock, { anchor 
       check(encodedLength <= stream.bytes - offset, 'LENGTH');
       const fd = openCapturedStream(directory, stream, openSegment);
       try {
+        // V-3b review item 1: the same size rule as replay(). A sealed stream has exactly its captured length; the
+        // open segment's stream may only have grown since the capture.
+        const size = fstatSync(fd).size;
+        check(stream.segment === openSegment ? size >= stream.bytes : size === stream.bytes, 'FILE_SIZE');
         const record = diskRecord(fd, offset, offset + encodedLength, Buffer.alloc(HEADER_BYTES));
         check(record && record.end === offset + encodedLength, 'LENGTH');
         check(record.type === 2);
@@ -300,6 +305,8 @@ export function openVaultReplay(directory: string, credential: Unlock, { anchor 
         check(!closed, 'KEY');
         const key = unlocked.collectionEncryptionKey(record.keyId);
         try {
+          // One scanner per call (never shared between two iterators), with main's full-size frame buffer: V-3b item 3
+          // (a buffer sized to the record) measured worse on Linux and was undone (R18-8, D1).
           const frames = new StreamScanner().frameChunks(fd, record, undefined, { vaultId: vault.vault_id, key });
           for (const chunk of frames) {
             check(!closed, 'KEY');

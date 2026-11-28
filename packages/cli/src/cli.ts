@@ -3,7 +3,8 @@
  *
  * The main thread parses arguments (secret guard first), refuses a terminal on stdin for the `--*-stdin` flags,
  * starts the wall-clock deadline, resolves the Foundry home, takes the lock, reads secrets and then runs the command
- * body in ONE worker thread while it acts as the watchdog. Secrets are read without blocking the main thread
+ * body in ONE worker thread while it acts as the watchdog (`vault seal` and `vault session` first run their keyless,
+ * read-only drive check in a worker of its own, before the lock, R19-7). Secrets are read without blocking the main thread
  * (terminal prompts and `readStdinText` are asynchronous), so the deadline also covers a stdin pipe that never sends
  * EOF. (A blocking `readSync` cannot be used for this, in this thread or in a worker: on Node 24 for Windows a
  * worker blocked in it stops both `process.exit` and `worker.terminate()`.)
@@ -18,7 +19,8 @@
  * File-system errors of the home folder and the lock print a fixed message with the error code, never the path, also
  * under `--debug` (`files.ts`). `H/vault` or `H/index` as a symbolic link or junction is refused (`LINKED_FOLDER`).
  * `init` refuses any `.init-*` folder in H and never deletes a folder it did not just create (`commands.ts`).
- * No child process is started; no thread outlives the command.
+ * No child process is started, except by the P-3 second-copy commands: the file-system probe (`fsutil` on Windows)
+ * and the `vault schedule` scheduler programs, always with `shell: false`. No thread outlives the command.
  *
  * Location rule (design 4.1), first match wins: `--vault <dir>`, then `FOUNDRY_HOME`, then `<home directory>/Foundry`.
  * The home `H` holds `H/vault/`, `H/index/` and `H/foundry.lock`.
@@ -118,6 +120,14 @@ async function readSecrets(run: Run, fd: number, terminal: PromptIo, secrets: Co
   track: (read: StdinRead) => void, trackPrompt: (pending: Cancellable) => void): Promise<CommandRequest['credential']> {
   switch (run.command) {
     case 'vault verify':
+    // P-3: keyless second-copy commands (only `vault copy init`, `vault seal` and `vault session` read a key).
+    case 'vault status':
+    case 'vault reminder':
+    case 'vault export-iso':
+    case 'vault verify-copy':
+    case 'vault schedule set':
+    case 'vault schedule status':
+    case 'vault schedule remove':
       return undefined;
     case 'init':
       secrets.newPassphrase = run.passphraseStdin ? await readOneSecret(fd, track) : await promptNew(terminal, trackPrompt);
@@ -329,16 +339,6 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
   };
 
   const work = async (): Promise<number> => {
-    // Fixed text for file-system errors here: the path may hold a secret pasted into --vault or FOUNDRY_HOME.
-    withFixedFileErrors(() => {
-      checkHome(run, home);
-      if (run.command === 'init') mkdirSync(home, { recursive: true, mode: 0o700 });
-      lock = acquireLock(join(home, LOCK_NAME), run.command, io.err);
-      checkHome(run, home); // again under the lock
-    });
-    const credential = await readSecrets(run, stdinFd, terminal, secrets, read => { pendingRead = read; }, trackPrompt);
-    pendingRead = undefined;
-    pendingPrompt = undefined;
     const request: CommandRequest = {
       command: run.command,
       home,
@@ -356,9 +356,42 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
       childPrompts: run.childPrompts,
       reveal: run.reveal,
       filters: run.filters,
-      credential: isKeyed(run.command) ? credential : undefined,
+      target: run.target,
+      output: run.output,
+      label: run.label,
+      copyLabel: run.copyLabel,
+      anchorSvg: run.anchorSvg,
+      qrInvert: run.qrInvert,
+      includeKeyring: run.includeKeyring,
+      cadence: run.cadence,
+      verifyChain: run.verifyChain,
+      adopt: run.adopt,
+      anchor: run.anchor,
+      credential: undefined,
       secrets,
     };
+    // R19-4: `vault verify-copy --anchor` trusts only the printed anchor, so it needs no Foundry home (no home
+    // preflight, no lock): a person with only the drive and the anchor can run it.
+    const anchorOnly = run.command === 'vault verify-copy' && run.anchor !== undefined;
+    // Fixed text for file-system errors here: the path may hold a secret pasted into --vault or FOUNDRY_HOME.
+    if (!anchorOnly) withFixedFileErrors(() => checkHome(run, home));
+    if (run.command === 'vault seal' || run.command === 'vault session') {
+      // R19-7: the keyless, read-only drive check runs before the working-home lock and before any probe file.
+      const checked = { ...request, preflight: true };
+      const code = options.inline ? await executeCommand(checked, io, options.testHooks) : await runInWorker(checked, options.testHooks ?? {}, io, handle);
+      if (code !== 0 || finished) return code === 0 ? 2 : code;
+    }
+    if (!anchorOnly) {
+      withFixedFileErrors(() => {
+        if (run.command === 'init') mkdirSync(home, { recursive: true, mode: 0o700 });
+        lock = acquireLock(join(home, LOCK_NAME), run.command, io.err);
+        checkHome(run, home); // again under the lock
+      });
+    }
+    const credential = await readSecrets(run, stdinFd, terminal, secrets, read => { pendingRead = read; }, trackPrompt);
+    pendingRead = undefined;
+    pendingPrompt = undefined;
+    request.credential = isKeyed(run.command) ? credential : undefined;
     if (finished) return 2;
     return options.inline ? executeCommand(request, io, options.testHooks) : runInWorker(request, options.testHooks ?? {}, io, handle);
   };
