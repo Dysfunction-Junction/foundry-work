@@ -244,9 +244,13 @@ test('an interrupted copy init is recognised and completed; a foreign or other-r
   // before the lock and keeps its COPY.json; the first one inspects again under the lock and writes nothing.
   const raced = join(vault.root, 'raced');
   let inner;
-  assert.throws(() => vault.init(raced, { copyId: OTHER, afterInspection: () => { inner = vault.init(raced); } }), changed);
+  let afterInner;
+  assert.throws(() => vault.init(raced, {
+    copyId: OTHER, afterInspection: () => { inner = vault.init(raced); afterInner = tree(raced); },
+  }), changed);
   assert.equal(inner.created, true);
   const racedTree = tree(raced);
+  assert.deepEqual(racedTree, afterInner, 'the first initializer wrote nothing');
   assert.equal(readCopyIdentity(raced, identity.vaultId), ID);
   assert.equal(existsSync(join(raced, 'COPY.json.pending')), false);
   assert.equal(verifyVault(raced, asCopy).position.segment, 0);
