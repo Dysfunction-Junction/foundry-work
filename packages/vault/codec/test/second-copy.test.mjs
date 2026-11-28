@@ -7,13 +7,14 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { verifyVault, VaultWriter } from '../src/index.ts';
 import {
-  addCopyRecord, COPY_REGISTERED, COPY_SEALED, copyRegisteredBody, copyRegisterStatus, copySealedBody, diskRelation,
+  addCopyRecord, COPY_REGISTERED, COPY_SEALED, copyInitRefusal, copyRegisteredBody, copyRegisterStatus, copySealedBody, diskRelation,
   emptyRegister, fsutilType, initSecondCopy, inspectCopyTarget, loadCopyRegister, MAX_REGISTER_BYTES, mountInfoType,
   openSecondCopySession, pathInside, probeFileSystem, readCopyIdentity, readCopyRegister, recordSeal, registerFromEvents,
-  MAX_ROOT_ENTRIES, MAX_SEGMENT_ENTRIES, replayCopyRegister, selectCopy, setSegmentEntryCapForTest, verifySecondCopy,
+  MAX_ROOT_ENTRIES, MAX_SEGMENT_ENTRIES, replayCopyRegister, SecondCopyError, selectCopy, setSegmentEntryCapForTest, verifySecondCopy,
   writeCopyRegister,
 } from '../src/second-copy.ts';
 import { blob, cases, event, fixture, identity, keyId, keyringPath } from './vault-fixture.mjs';
@@ -330,6 +331,133 @@ test('copy init holds the drive lock: a second init is COPY_BUSY, and lock files
   assert.throws(() => vault.init(lockAndHead, { checkpoint: at('init-after-lock') }), error => error === stop);
   writeFileSync(join(lockAndHead, 'HEAD.json'), '{}');
   assert.throws(() => vault.init(lockAndHead), { code: 'TARGET_NOT_EMPTY' });
+});
+
+/** TEST ONLY: hold the drive lock of `folder` as another initializer would (released by the returned function). */
+function holdLock(folder) {
+  const held = new DatabaseSync(join(folder, LOCK));
+  held.exec('BEGIN IMMEDIATE');
+  return () => held.close();
+}
+
+test('a copy init refusal is decided again under the drive lock: COPY_BUSY first, then CHANGED, then the refusal (R23-1)', t => {
+  const vault = setup(t);
+  const changed = { code: 'COPY_VERIFY_FAILED', reason: 'CHANGED' };
+  const refuse = (target, expected, reason, extra = {}) => copyInitRefusal(vault.working, target, {
+    probe: ntfs, expected, refusal: new SecondCopyError('COPY_MISMATCH', reason), ...extra,
+  });
+  // A complete copy of this vault with another record's id (`adopt-required`).
+  vault.init();
+  const complete = { state: 'copy', copyId: ID };
+  let before = tree(vault.drive);
+  assert.deepEqual([refuse(vault.drive, complete, 'adopt-required').code, refuse(vault.drive, complete, 'adopt-required').reason],
+    ['COPY_MISMATCH', 'adopt-required']);
+  assert.deepEqual(tree(vault.drive), before);
+  // Another initializer holds the lock: COPY_BUSY wins over the refusal; nothing is written.
+  // (The holder's own journal file exists only while it holds the lock, so the folder is compared after release.)
+  let release = holdLock(vault.drive);
+  try {
+    assert.throws(() => refuse(vault.drive, complete, 'adopt-required'), { code: 'COPY_BUSY' });
+  } finally {
+    release();
+  }
+  assert.deepEqual(tree(vault.drive), before);
+  // Another record's interrupted init (`interrupted-init`): the same order.
+  const interrupted = join(vault.root, 'interrupted');
+  const stop = new Error('TEST ONLY pulled');
+  assert.throws(() => vault.init(interrupted, { copyId: OTHER, checkpoint: name => { if (name === 'init-after-identity') throw stop; } }),
+    error => error === stop);
+  const half = { state: 'interrupted', copyId: OTHER };
+  before = tree(interrupted);
+  release = holdLock(interrupted);
+  try {
+    assert.throws(() => refuse(interrupted, half, 'interrupted-init'), { code: 'COPY_BUSY' });
+  } finally {
+    release();
+  }
+  assert.deepEqual(tree(interrupted), before);
+  assert.equal(refuse(interrupted, half, 'interrupted-init').reason, 'interrupted-init');
+  assert.deepEqual(tree(interrupted), before);
+  // Under the lock the folder is not what the caller decided on: CHANGED, nothing written.
+  before = tree(vault.drive);
+  assert.throws(() => refuse(vault.drive, { state: 'copy', copyId: OTHER }, 'adopt-required'), changed);
+  assert.throws(() => refuse(vault.drive, complete, 'adopt-required', {
+    checkpoint: () => writeFileSync(join(vault.drive, 'TEST-ONLY-new.txt'), 'TEST ONLY'),
+  }), changed);
+  rmSync(join(vault.drive, 'TEST-ONLY-new.txt'));
+  assert.deepEqual(tree(vault.drive), before);
+  // R23-2: VAULT_MISMATCH in the locked inspection keeps its own code.
+  const otherVault = join(vault.root, 'other-vault');
+  cpSync(vault.drive, otherVault, { recursive: true });
+  assert.throws(() => refuse(otherVault, complete, 'adopt-required', {
+    checkpoint: () => writeFileSync(join(otherVault, 'COPY.json'), `{"copy_id":"${ID}","format":"foundry-copy/1","vault_id":"${'e5'.repeat(16)}"}`),
+  }), { code: 'VAULT_MISMATCH' });
+  // R23-3: a folder that is gone is CHANGED and is not created again (no folder, no lock file).
+  const gone = join(vault.root, 'gone');
+  assert.throws(() => refuse(gone, complete, 'adopt-required'), changed);
+  assert.throws(() => refuse(gone, half, 'interrupted-init'), changed);
+  assert.equal(existsSync(gone), false);
+  // The caller found no folder either (a resumable plain intent with another label): the refusal, no folder created.
+  assert.equal(refuse(gone, { state: 'empty', copyId: undefined }, 'label').reason, 'label');
+  assert.equal(existsSync(gone), false);
+});
+
+test('with the caller\'s inspection given, a folder changed before the lock is CHANGED and a vanished one is not created (R23-2, R23-3)', t => {
+  const vault = setup(t);
+  const changed = { code: 'COPY_VERIFY_FAILED', reason: 'CHANGED' };
+  const empty = { state: 'empty', copyId: undefined };
+  // R23-2: an unrelated file appeared in the empty folder after the caller's inspection: CHANGED before the lock.
+  const filled = join(vault.root, 'filled');
+  mkdirSync(filled);
+  writeFileSync(join(filled, 'TEST-ONLY-unrelated.txt'), 'TEST ONLY');
+  assert.throws(() => vault.init(filled, { expected: empty }), changed);
+  assert.deepEqual(readdirSync(filled), ['TEST-ONLY-unrelated.txt'], 'no lock file, nothing written');
+  // Without the caller's inspection the code is the folder's own, as before.
+  assert.throws(() => vault.init(filled), { code: 'TARGET_NOT_EMPTY' });
+  // A foreign pending identity is a change since the caller's inspection too.
+  const pending = join(vault.root, 'pending');
+  mkdirSync(pending);
+  writeFileSync(join(pending, 'COPY.json.pending'), 'TEST ONLY');
+  assert.throws(() => vault.init(pending, { expected: empty }), changed);
+  assert.deepEqual(readdirSync(pending), ['COPY.json.pending']);
+  // Codes that name the vault or the medium pass through: a copy of another vault is VAULT_MISMATCH.
+  vault.init();
+  const otherVault = join(vault.root, 'other-vault');
+  cpSync(vault.drive, otherVault, { recursive: true });
+  writeFileSync(join(otherVault, 'COPY.json'), `{"copy_id":"${ID}","format":"foundry-copy/1","vault_id":"${'e5'.repeat(16)}"}`);
+  assert.throws(() => vault.init(otherVault, { copyId: OTHER, adopt: true, expected: { state: 'copy', copyId: ID } }),
+    { code: 'VAULT_MISMATCH' });
+  // R23-3: the adopt path's folder is removed after the inspection (a pulled drive): CHANGED, and it stays absent.
+  const adoptGone = join(vault.root, 'adopt-gone');
+  for (const expected of [{ state: 'copy', copyId: ID }, undefined]) {
+    cpSync(vault.drive, adoptGone, { recursive: true });
+    assert.throws(() => vault.init(adoptGone, {
+      copyId: OTHER, adopt: true, ...(expected ? { expected } : {}), afterInspection: () => rmSync(adoptGone, { recursive: true }),
+    }), changed);
+    assert.equal(existsSync(adoptGone), false);
+  }
+  // The same for an interrupted init that is resumed.
+  const halfGone = join(vault.root, 'half-gone');
+  const stop = new Error('TEST ONLY pulled');
+  assert.throws(() => vault.init(halfGone, { checkpoint: name => { if (name === 'init-after-identity') throw stop; } }), error => error === stop);
+  assert.throws(() => vault.init(halfGone, {
+    expected: { state: 'interrupted', copyId: ID }, afterInspection: () => rmSync(halfGone, { recursive: true }),
+  }), changed);
+  assert.equal(existsSync(halfGone), false);
+  // The empty path still creates a missing folder.
+  const fresh = join(vault.root, 'fresh', 'nested');
+  assert.equal(vault.init(fresh, { expected: empty }).created, true);
+});
+
+test('a no-op rerun on a writable complete copy takes no lock: LOCK stays absent (A-45, R23-4)', t => {
+  const vault = setup(t);
+  vault.init();
+  for (const name of [LOCK, `${LOCK}-journal`, `${LOCK}-wal`, `${LOCK}-shm`]) rmSync(join(vault.drive, name), { force: true });
+  const before = tree(vault.drive);
+  const again = vault.init();
+  assert.deepEqual([again.created, again.resumed], [false, true]);
+  assert.equal(existsSync(join(vault.drive, LOCK)), false);
+  assert.deepEqual(tree(vault.drive), before);
 });
 
 test('copy init on a read-only folder is WRITE_PROTECTED and writes nothing; a no-op rerun takes no lock (A-45)',

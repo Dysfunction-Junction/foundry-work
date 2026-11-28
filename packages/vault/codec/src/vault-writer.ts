@@ -28,7 +28,12 @@ type VaultIdentity = Pick<ReturnType<typeof create>, 'vaultId' | 'createdAt' | '
 
 function prepareEmptyLayout(directory: string): void {
   const segments = join(directory, 'segments');
-  mkdirSync(segments, { recursive: true, mode: 0o700 });
+  // R23-3: not recursive, so a vanished `directory` is an error here and is never created again beneath it.
+  try {
+    mkdirSync(segments, { mode: 0o700 });
+  } catch (error) {
+    if ((error as { code?: unknown } | null)?.code !== 'EEXIST') throw error;
+  }
   check(statIfPresent(segments)?.isDirectory() && readdirSync(segments, { withFileTypes: true }).length === 0
     && !statIfPresent(join(directory, 'open')), 'INVENTORY');
   if (statIfPresent(join(directory, HEAD))) check(headMatches(readHead(directory), GENESIS), 'HEAD');
@@ -73,7 +78,7 @@ export function initializeVault(directory: string, identity: VaultIdentity): voi
  * the drive lock through the identity write (A-45). Not part of the package's public entry points.
  */
 export function initializeVaultLocked(directory: string, identity: VaultIdentity): void {
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  // R23-3: the caller's folder already exists (it holds the lock file); nothing above it is created here.
   initialize(directory, identity);
 }
 

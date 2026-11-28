@@ -1099,6 +1099,13 @@ async function copyInitCommand(ctx: Context): Promise<void> {
     const ownPending = live === undefined ? {} : { ownPendingCopyId: live.copy_id };
     // Keyless and read-only: placement, file system, and what the folder holds.
     const inspected = vault.inspectCopyTarget(ctx.paths.vault, target, { ...targetOptions(ctx), ...ownPending });
+    // R23-1 (A-45): a refusal for an existing folder is decided again under the drive lock before it is returned
+    // (`WRITE_PROTECTED` or `COPY_BUSY` first, then `CHANGED`); nothing is registered or written.
+    const refuse = (reason: 'label' | 'adopt-again' | 'adopt-required' | 'interrupted-init') => vault.copyInitRefusal(
+      ctx.paths.vault, target, {
+        ...targetOptions(ctx), ...ownPending, expected: { state: inspected.state, copyId: inspected.copyId },
+        refusal: new vault.SecondCopyError('COPY_MISMATCH', reason),
+      });
     let copy: CopyRegisterValue['copies'][number];
     let adoptedFrom: string | null | undefined;
     let registered = false;
@@ -1108,16 +1115,16 @@ async function copyInitCommand(ctx: Context): Promise<void> {
       : inspected.state === 'empty');
     if (known) {
       // This record's own folder (complete, or an interrupted init): finish it, no new record.
-      if (label !== undefined && vault.assertCopyLabel(label) !== known.label) throw new vault.SecondCopyError('COPY_MISMATCH', 'label');
+      if (label !== undefined && vault.assertCopyLabel(label) !== known.label) throw refuse('label');
       copy = known;
       if (live?.copy_id === known.copy_id && live.adopt) adoptedFrom = live.previous_copy_id;
     } else if (live && resumable) {
       // The intent's record (registered, or not yet) for this target: finish it with the same id and label.
-      if (label !== undefined && vault.assertCopyLabel(label) !== live.label) throw new vault.SecondCopyError('COPY_MISMATCH', 'label');
+      if (label !== undefined && vault.assertCopyLabel(label) !== live.label) throw refuse('label');
       // R20-2 (37): a pending adoption of a folder without `COPY.json` is bound only to the path, and another
       // identity-less copy of this vault could be mounted there now, so finishing it needs `--adopt` again.
       if (live.adopt && live.previous_copy_id === null && !ctx.request.adopt) {
-        throw new vault.SecondCopyError('COPY_MISMATCH', 'adopt-again');
+        throw refuse('adopt-again');
       }
       if (live.adopt) adoptedFrom = live.previous_copy_id;
       if (boundRecord) {
@@ -1127,13 +1134,13 @@ async function copyInitCommand(ctx: Context): Promise<void> {
         registered = true;
       }
     } else if (inspected.state === 'copy') {
-      if (!ctx.request.adopt) throw new vault.SecondCopyError('COPY_MISMATCH', 'adopt-required');
+      if (!ctx.request.adopt) throw refuse('adopt-required');
       adoptedFrom = inspected.copyId ?? null;
       ({ register, copy } = vault.addCopyRecord(register, label, nowOf(ctx)));
       registered = true;
     } else if (inspected.state === 'interrupted') {
       // Another record's (or device's) unfinished init: not this device's to finish.
-      throw new vault.SecondCopyError('COPY_MISMATCH', 'interrupted-init');
+      throw refuse('interrupted-init');
     } else {
       // A new drive always gets a new record: a label already in the register is refused (INVALID_LABEL).
       ({ register, copy } = vault.addCopyRecord(register, label, nowOf(ctx)));

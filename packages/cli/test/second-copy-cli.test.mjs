@@ -6,6 +6,7 @@ import {
   unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { verifyVault } from 'vault';
 import { parseCommandLine } from '../dist/args.js';
@@ -401,6 +402,55 @@ test('copy init re-inspects the folder under the drive lock: a copy put there af
   assert.deepEqual([register.copies.length, register.copies.at(-1).label, register.copies.at(-1).head],
     [registerBefore.copies.length + 1, 'second', null]);
   assert.equal(existsSync(join(home, INIT_INTENT_NAME)), true);
+});
+
+test('a refusal for an existing folder is decided under the drive lock: a held lock gives COPY_BUSY, nothing registered (R23-1)', async t => {
+  const dir = scratch(t);
+  const { home } = await initVault(dir);
+  const one = join(dir, 'one');
+  assert.equal((await copyInit(dir, home, one, ['--label', 'first'])).code, 0);
+  const vaultId = JSON.parse(readFileSync(join(home, 'vault', 'VAULT.json'), 'utf8')).vault_id;
+  const unknownIdentity = `{"copy_id":"${'c9'.repeat(16)}","format":"foundry-copy/1","vault_id":"${vaultId}"}`;
+  /** Every top-level entry of the folder, with the bytes of each file (the lock files included). */
+  const snapshot = folder => readdirSync(folder, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))
+    .map(entry => [entry.name, entry.isFile() ? readFileSync(join(folder, entry.name)).toString('hex') : 'folder']);
+  // Another initializer holds the drive lock: TEST ONLY, the same lock a `copy init` or a session takes.
+  const holdLock = folder => {
+    const held = new DatabaseSync(join(folder, '.writer.lock.sqlite'));
+    held.exec('BEGIN IMMEDIATE');
+    return () => held.close();
+  };
+  // `adopt-required`: a complete copy of this vault with an id this device does not know, no --adopt.
+  const foreign = join(dir, 'foreign');
+  cpSync(one, foreign, { recursive: true });
+  writeFileSync(join(foreign, 'COPY.json'), unknownIdentity);
+  // `interrupted-init`: another device's unfinished init (only its COPY.json).
+  const interrupted = join(dir, 'interrupted');
+  mkdirSync(interrupted);
+  writeFileSync(join(interrupted, 'COPY.json'), unknownIdentity);
+  for (const [folder, extra] of [[foreign, ['--label', 'second']], [interrupted, []]]) {
+    const register = readFileSync(join(home, REGISTER_NAME));
+    const before = snapshot(folder);
+    const release = holdLock(folder);
+    let busy;
+    try {
+      busy = await copyInit(dir, home, folder, extra);
+    } finally {
+      release();
+    }
+    assert.equal(busy.code, 2);
+    assert.match(busy.stderr, /another program is writing to the second copy \[COPY_BUSY\]\n$/u);
+    // Nothing is registered, no intent is written, and the folder is unchanged apart from the lock's own file.
+    assert.deepEqual(readFileSync(join(home, REGISTER_NAME)), register);
+    assert.equal(existsSync(join(home, INIT_INTENT_NAME)), false);
+    assert.deepEqual(snapshot(folder).filter(([name]) => !name.startsWith('.writer.lock')),
+      before.filter(([name]) => !name.startsWith('.writer.lock')));
+    // Without the other initializer the same command gets its refusal; still nothing is registered.
+    const refused = await copyInit(dir, home, folder, extra);
+    assert.match(refused.stderr, /\[COPY_MISMATCH\]\n$/u);
+    assert.deepEqual(readFileSync(join(home, REGISTER_NAME)), register);
+    assert.equal(existsSync(join(home, INIT_INTENT_NAME)), false);
+  }
 });
 
 test('--adopt that replaces a live intent never removes that intent\'s pending identity (37 remainder, A-45)', async t => {

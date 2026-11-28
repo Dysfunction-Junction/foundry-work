@@ -1119,13 +1119,25 @@ export interface CopyInitResult {
   disk: DiskRelation;
 }
 
-/** A-45: the folder under the drive lock is still what was decided on; any error or difference is `CHANGED`. */
-function lockedInspection(workingVault: string, target: string, options: InitOptions,
-  expected: { state: CopyTargetState['state']; copyId: string | undefined }): CopyTargetState {
+type ExpectedTarget = { state: CopyTargetState['state']; copyId: string | undefined };
+
+/**
+ * R23-2: errors that keep their own code when the folder is inspected again for `copy init` (they name the medium or
+ * the vault, not a change of the folder). Of these, `inspectCopyTarget` can throw only `VAULT_MISMATCH` (through
+ * `targetMetadata` and `readCopyIdentity`); the others are listed so that the rule holds if that ever changes.
+ */
+const INSPECTION_PASS_THROUGH: readonly string[] = ['WRITE_PROTECTED', 'COPY_BUSY', 'ROLLBACK_DETECTED', 'TAMPER_DETECTED', 'VAULT_MISMATCH'];
+
+/**
+ * A-45: the folder under the drive lock is still what was decided on; any difference, and any error other than the
+ * R23-2 pass-through codes, is `CHANGED`.
+ */
+function lockedInspection(workingVault: string, target: string, options: InspectTargetOptions, expected: ExpectedTarget): CopyTargetState {
   let locked: CopyTargetState;
   try {
     locked = inspectCopyTarget(workingVault, target, options);
-  } catch {
+  } catch (error) {
+    if (error instanceof SecondCopyError && INSPECTION_PASS_THROUGH.includes(error.code)) throw error;
     throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
   }
   if (locked.state !== expected.state || locked.copyId !== expected.copyId) {
@@ -1134,20 +1146,88 @@ function lockedInspection(workingVault: string, target: string, options: InitOpt
   return locked;
 }
 
+/** R23-3: the target folder is there (`lstat`: a folder, not a link; the inspection refuses links already). */
+function targetIsFolder(target: string): boolean {
+  return statIfPresent(target)?.isDirectory() === true;
+}
+
+/**
+ * R23-3: the drive lock in a folder that must already exist. Nothing is created: a missing folder is `CHANGED`
+ * (a pulled drive must not get a new folder or lock file on the file system beneath its mount point). The lock
+ * open on a folder that vanished after the check reports "unable to open" (`WRITE_PROTECTED`): the folder is
+ * checked again then, and its absence is `CHANGED` too.
+ */
+function lockExistingTarget(target: string) {
+  if (!targetIsFolder(target)) throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+  try {
+    return takeTargetLock(target);
+  } catch (error) {
+    if (!targetIsFolder(target)) throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+    throw error;
+  }
+}
+
+export interface RefusalOptions extends InspectTargetOptions {
+  /** What the caller's own inspection found (the state and copy id its refusal was decided on). */
+  expected: ExpectedTarget;
+  /** The refusal the caller decided on (the CLI's `COPY_MISMATCH` for an existing folder). */
+  refusal: SecondCopyError;
+  /** TEST ONLY: runs while the drive lock is held, before the folder is inspected again. */
+  checkpoint?: (point: 'refusal-after-lock') => void;
+}
+
+/**
+ * R23-1 (A-45): a `copy init` refusal that the caller decided from its own inspection (`COPY_MISMATCH`
+ * `adopt-required`, `interrupted-init`, `label`, `adopt-again`) is decided again under the drive lock before it is
+ * returned. Under the lock, in this order: `WRITE_PROTECTED` or `COPY_BUSY` from the lock; then the folder is
+ * inspected again (another state or copy id is `CHANGED`); then the refusal is returned for the caller to throw.
+ * Nothing is written apart from the lock's own files, and no folder is created: a missing folder is `CHANGED`, except
+ * when the caller's inspection found no folder either (`expected.state` `empty`: there is nothing to lock, and
+ * nothing changed), where the refusal is returned at once.
+ */
+export function copyInitRefusal(workingVault: string, target: string, options: RefusalOptions): SecondCopyError {
+  workingVault = resolve(workingVault);
+  target = resolve(target);
+  const { expected, refusal, checkpoint, ...inspect } = options;
+  if (expected.state === 'empty' && statIfPresent(target) === undefined) return refusal;
+  writeProtected(() => {
+    const lock = lockExistingTarget(target);
+    try {
+      checkpoint?.('refusal-after-lock');
+      lockedInspection(workingVault, target, inspect, expected);
+    } finally {
+      lock.close();
+    }
+  });
+  return refusal;
+}
+
 /**
  * Prepare a folder as the Mode B second copy of record `copyId`. Keyless. `COPY.json` is written first, then the
  * vault layout (`initializeVault`'s work, which completes its own interrupted run), so a retry recognises Foundry's
  * own unfinished folder. A copy of this vault with another id is refused (`COPY_MISMATCH`) unless `adopt` is set.
  * A-45: every path that writes takes the drive lock (`LOCK`, as the vault session does) once the folder exists,
  * inspects the folder again under it and holds it through the identity write and the vault layout. The no-op path
- * (the folder already is this record's complete copy) writes nothing and takes no lock.
+ * (the folder already is this record's complete copy) writes nothing and takes no lock. R23-3: only the empty path
+ * with no folder creates it; on every other path a missing folder is `CHANGED` and nothing is created.
  */
 export function initSecondCopy(workingVault: string, target: string, options: InitOptions): CopyInitResult {
   const platform = options.platform ?? hostPlatform;
   workingVault = resolve(workingVault);
   target = resolve(target);
   const working = metadata(workingVault);
-  const first = inspectCopyTarget(workingVault, target, options);
+  let first: CopyTargetState;
+  try {
+    first = inspectCopyTarget(workingVault, target, options);
+  } catch (error) {
+    // R23-2: with the caller's inspection as the reference, a folder that is no longer empty (or no longer Foundry's
+    // own) is a change since that inspection. Every other code (the medium, the vault, the placement) keeps its own.
+    if (options.expected !== undefined && error instanceof SecondCopyError
+      && (error.code === 'TARGET_NOT_EMPTY' || error.code === 'COPY_MISMATCH')) {
+      throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+    }
+    throw error;
+  }
   const expected = options.expected ?? { state: first.state, copyId: first.copyId };
   if (first.state !== expected.state || first.copyId !== expected.copyId) {
     throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
@@ -1165,9 +1245,10 @@ export function initSecondCopy(workingVault: string, target: string, options: In
   let adoptedFrom: string | null | undefined;
   let inspected = first;
   writeProtected(() => {
-    // The empty path creates the folder; on the other paths it already exists.
-    mkdirSync(target, { recursive: true, mode: 0o700 });
-    const lock = takeTargetLock(target);
+    // R23-3: only the empty path with no folder creates it. On every other path the folder must still be there: a
+    // missing one is `CHANGED`, and nothing (no folder, no lock file) is created.
+    if (first.state === 'empty' && statIfPresent(target) === undefined) mkdirSync(target, { recursive: true, mode: 0o700 });
+    const lock = lockExistingTarget(target);
     try {
       options.checkpoint?.('init-after-lock');
       inspected = lockedInspection(workingVault, target, options, expected);
