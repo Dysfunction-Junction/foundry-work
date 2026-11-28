@@ -71,7 +71,7 @@ import {
 } from './vault-directory.ts';
 import type { VaultAnchor, VaultMetadata } from './vault-directory.ts';
 import { openVaultReplay } from './vault-replay.ts';
-import { initializeVault, VaultWriter } from './vault-writer.ts';
+import { initializeVaultLocked, VaultWriter } from './vault-writer.ts';
 
 export type SecondCopyErrorCode =
   | 'FILESYSTEM_UNSUPPORTED' | 'WRITE_PROTECTED' | 'ROLLBACK_DETECTED' | 'TAMPER_DETECTED' | 'VAULT_MISMATCH'
@@ -902,9 +902,12 @@ function pendingIdentity(target: string, vaultId: string, ownPendingCopyId: stri
   return bytes.length <= own.length && own.subarray(0, bytes.length).equals(bytes) ? 'ours' : 'foreign';
 }
 
-/** R21-3b: immediately before `COPY.json.pending` is removed, it is checked again; a foreign one stays in place. */
-function removeOwnPendingIdentity(target: string, vaultId: string, ownPendingCopyId: string | undefined): void {
-  const state = pendingIdentity(target, vaultId, ownPendingCopyId);
+/**
+ * R21-3b: immediately before `COPY.json.pending` is removed, it is checked again; a foreign one stays in place.
+ * A-45 (37): the id that authorizes the removal is `InitOptions.removablePendingCopyId`, never the classify id.
+ */
+function removeOwnPendingIdentity(target: string, vaultId: string, removablePendingCopyId: string | undefined): void {
+  const state = pendingIdentity(target, vaultId, removablePendingCopyId);
   if (state === 'foreign') throw new SecondCopyError('TARGET_NOT_EMPTY', 'pending-identity');
   if (state === 'ours') removeRegularFile(join(target, COPY_IDENTITY_PENDING));
 }
@@ -914,11 +917,11 @@ function removeOwnPendingIdentity(target: string, vaultId: string, ownPendingCop
  * only when it is this device's own (R21-3b). `fresh` (the empty-folder path): `COPY.json` must still be absent
  * just before the rename, so a second initializer that also saw the folder empty never replaces the first one's id.
  */
-function writeCopyIdentity(target: string, vaultId: string, copyId: string, ownPendingCopyId: string | undefined, fresh: boolean): void {
+function writeCopyIdentity(target: string, vaultId: string, copyId: string, removablePendingCopyId: string | undefined, fresh: boolean): void {
   hex(copyId, 16);
   const bytes = identityBytes(vaultId, copyId);
   const pending = join(target, COPY_IDENTITY_PENDING);
-  removeOwnPendingIdentity(target, vaultId, ownPendingCopyId);
+  removeOwnPendingIdentity(target, vaultId, removablePendingCopyId);
   writePending(pending, bytes);
   if (fresh) {
     let present = true;
@@ -929,8 +932,11 @@ function writeCopyIdentity(target: string, vaultId: string, copyId: string, ownP
       present = false;
     }
     if (present) {
-      // Only the file this call just wrote is removed; the other initializer's COPY.json stays.
-      try { unlinkSync(pending); } catch { /* keep the refusal */ }
+      // Only the file this call just wrote is removed (A-45: its bytes are checked again first); the other
+      // initializer's COPY.json, and a pending file that is no longer ours, stay.
+      try {
+        if (readIdentityFile(target, COPY_IDENTITY_PENDING)?.equals(bytes)) unlinkSync(pending);
+      } catch { /* keep the refusal */ }
       throw new SecondCopyError('COPY_MISMATCH', 'interrupted-init');
     }
   }
@@ -1007,9 +1013,11 @@ export function clearInitIntent(path: string): void {
 // ---------------------------------------------------------------------------------------------------------------
 // `vault copy init`.
 
+/** The drive lock's own files (the session's and, since A-45, `copy init`'s). */
+const LOCK_FILES = [LOCK, LOCK + '-journal', LOCK + '-wal', LOCK + '-shm'];
+
 /** What an interrupted `copy init` may leave in the folder before `VAULT.json` exists. */
-const INIT_FILES = [COPY_IDENTITY, COPY_IDENTITY_PENDING, HEAD, HEAD_PENDING, VAULT_METADATA + '.pending', LOCK,
-  LOCK + '-journal', LOCK + '-wal', LOCK + '-shm'];
+const INIT_FILES = [COPY_IDENTITY, COPY_IDENTITY_PENDING, HEAD, HEAD_PENDING, VAULT_METADATA + '.pending', ...LOCK_FILES];
 
 export interface CopyTargetState {
   /** `empty`: no folder, or an empty one. `interrupted`: Foundry's own unfinished `copy init`. `copy`: a copy of this vault. */
@@ -1059,9 +1067,13 @@ export function inspectCopyTarget(workingVault: string, target: string, options:
   if (!own) throw new SecondCopyError('TARGET_NOT_EMPTY');
   const copyId = readCopyIdentity(target, working.vault_id);
   if (copyId !== undefined) return { state: 'interrupted', copyId, fileSystem };
+  // A-45: `copy init` takes the drive lock before `COPY.json` exists, so its lock files (regular files only) can be
+  // all that a crash leaves; they do not make the folder non-empty.
+  const rest = entries.filter(entry => !(entry.isFile() && LOCK_FILES.includes(entry.name)));
+  if (rest.length === 0) return { state: 'empty', copyId: undefined, fileSystem };
   // `COPY.json` is written first, so without it only its own pending file can be Foundry's: and only when this
   // device's live init intent for this target expects it (R21-3a, 37). Any other one is left in place.
-  if (entries.every(entry => entry.name === COPY_IDENTITY_PENDING)) {
+  if (rest.every(entry => entry.name === COPY_IDENTITY_PENDING)) {
     if (pendingIdentity(target, working.vault_id, options.ownPendingCopyId) === 'ours') {
       return { state: 'empty', copyId: undefined, fileSystem };
     }
@@ -1075,9 +1087,24 @@ export interface InitOptions extends InspectTargetOptions {
   copyId: string;
   /** Take over a copy of this vault whose `COPY.json` names another (or no) id: it gets `copyId` (R18-3). */
   adopt?: boolean;
-  /** TEST ONLY crash point after `COPY.json` is written, before the vault layout. */
-  checkpoint?: (point: 'init-after-identity') => void;
-  /** TEST ONLY: runs after the folder is inspected and before anything is written (another initializer's gap). */
+  /**
+   * A-45: what the caller's own inspection of the folder found (the CLI's, made before it wrote its intent and
+   * register). Under the drive lock the folder is inspected again; another state or copy id is `COPY_VERIFY_FAILED
+   * CHANGED` before anything is written. Without it, this call's own inspection before the lock is the reference.
+   */
+  expected?: { state: CopyTargetState['state']; copyId: string | undefined };
+  /**
+   * A-45 (37): the copy id whose `COPY.json.pending` this call may remove (the CLI sets it only when the record it
+   * finishes is its live intent's record). `ownPendingCopyId` only classifies the folder; it never authorizes a
+   * removal. Without this field a pending file is never removed.
+   */
+  removablePendingCopyId?: string;
+  /**
+   * TEST ONLY crash points: `init-after-lock` right after the drive lock is taken (before the folder is inspected
+   * again), `init-after-identity` after `COPY.json` is written, before the vault layout.
+   */
+  checkpoint?: (point: 'init-after-lock' | 'init-after-identity') => void;
+  /** TEST ONLY: runs after the first inspection and before the drive lock is taken (another initializer's gap). */
   afterInspection?: () => void;
 }
 
@@ -1092,47 +1119,160 @@ export interface CopyInitResult {
   disk: DiskRelation;
 }
 
+type ExpectedTarget = { state: CopyTargetState['state']; copyId: string | undefined };
+
+/**
+ * R23-2: errors that keep their own code when the folder is inspected again for `copy init` (they name the medium or
+ * the vault, not a change of the folder). Of these, `inspectCopyTarget` can throw only `VAULT_MISMATCH` (through
+ * `targetMetadata` and `readCopyIdentity`); the others are listed so that the rule holds if that ever changes.
+ */
+const INSPECTION_PASS_THROUGH: readonly string[] = ['WRITE_PROTECTED', 'COPY_BUSY', 'ROLLBACK_DETECTED', 'TAMPER_DETECTED', 'VAULT_MISMATCH'];
+
+/**
+ * A-45: the folder under the drive lock is still what was decided on; any difference, and any error other than the
+ * R23-2 pass-through codes, is `CHANGED`.
+ */
+function lockedInspection(workingVault: string, target: string, options: InspectTargetOptions, expected: ExpectedTarget): CopyTargetState {
+  let locked: CopyTargetState;
+  try {
+    locked = inspectCopyTarget(workingVault, target, options);
+  } catch (error) {
+    if (error instanceof SecondCopyError && INSPECTION_PASS_THROUGH.includes(error.code)) throw error;
+    throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+  }
+  if (locked.state !== expected.state || locked.copyId !== expected.copyId) {
+    throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+  }
+  return locked;
+}
+
+/** R23-3: the target folder is there (`lstat`: a folder, not a link; the inspection refuses links already). */
+function targetIsFolder(target: string): boolean {
+  return statIfPresent(target)?.isDirectory() === true;
+}
+
+/**
+ * R23-3: the drive lock in a folder that must already exist. Nothing is created: a missing folder is `CHANGED`
+ * (a pulled drive must not get a new folder or lock file on the file system beneath its mount point). The lock
+ * open on a folder that vanished after the check reports "unable to open" (`WRITE_PROTECTED`): the folder is
+ * checked again then, and its absence is `CHANGED` too.
+ */
+function lockExistingTarget(target: string) {
+  if (!targetIsFolder(target)) throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+  try {
+    return takeTargetLock(target);
+  } catch (error) {
+    if (!targetIsFolder(target)) throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+    throw error;
+  }
+}
+
+export interface RefusalOptions extends InspectTargetOptions {
+  /** What the caller's own inspection found (the state and copy id its refusal was decided on). */
+  expected: ExpectedTarget;
+  /** The refusal the caller decided on (the CLI's `COPY_MISMATCH` for an existing folder). */
+  refusal: SecondCopyError;
+  /** TEST ONLY: runs while the drive lock is held, before the folder is inspected again. */
+  checkpoint?: (point: 'refusal-after-lock') => void;
+}
+
+/**
+ * R23-1 (A-45): a `copy init` refusal that the caller decided from its own inspection (`COPY_MISMATCH`
+ * `adopt-required`, `interrupted-init`, `label`, `adopt-again`) is decided again under the drive lock before it is
+ * returned. Under the lock, in this order: `WRITE_PROTECTED` or `COPY_BUSY` from the lock; then the folder is
+ * inspected again (another state or copy id is `CHANGED`); then the refusal is returned for the caller to throw.
+ * Nothing is written apart from the lock's own files, and no folder is created: a missing folder is `CHANGED`, except
+ * when the caller's inspection found no folder either (`expected.state` `empty`: there is nothing to lock, and
+ * nothing changed), where the refusal is returned at once.
+ */
+export function copyInitRefusal(workingVault: string, target: string, options: RefusalOptions): SecondCopyError {
+  workingVault = resolve(workingVault);
+  target = resolve(target);
+  const { expected, refusal, checkpoint, ...inspect } = options;
+  if (expected.state === 'empty' && statIfPresent(target) === undefined) return refusal;
+  writeProtected(() => {
+    const lock = lockExistingTarget(target);
+    try {
+      checkpoint?.('refusal-after-lock');
+      lockedInspection(workingVault, target, inspect, expected);
+    } finally {
+      lock.close();
+    }
+  });
+  return refusal;
+}
+
 /**
  * Prepare a folder as the Mode B second copy of record `copyId`. Keyless. `COPY.json` is written first, then the
- * vault layout (`initializeVault`, which completes its own interrupted run), so a retry recognises Foundry's own
- * unfinished folder. A copy of this vault with another id is refused (`COPY_MISMATCH`) unless `adopt` is set.
+ * vault layout (`initializeVault`'s work, which completes its own interrupted run), so a retry recognises Foundry's
+ * own unfinished folder. A copy of this vault with another id is refused (`COPY_MISMATCH`) unless `adopt` is set.
+ * A-45: every path that writes takes the drive lock (`LOCK`, as the vault session does) once the folder exists,
+ * inspects the folder again under it and holds it through the identity write and the vault layout. The no-op path
+ * (the folder already is this record's complete copy) writes nothing and takes no lock. R23-3: only the empty path
+ * with no folder creates it; on every other path a missing folder is `CHANGED` and nothing is created.
  */
 export function initSecondCopy(workingVault: string, target: string, options: InitOptions): CopyInitResult {
   const platform = options.platform ?? hostPlatform;
   workingVault = resolve(workingVault);
   target = resolve(target);
   const working = metadata(workingVault);
-  const inspected = inspectCopyTarget(workingVault, target, options);
+  let first: CopyTargetState;
+  try {
+    first = inspectCopyTarget(workingVault, target, options);
+  } catch (error) {
+    // R23-2: with the caller's inspection as the reference, a folder that is no longer empty (or no longer Foundry's
+    // own) is a change since that inspection. Every other code (the medium, the vault, the placement) keeps its own.
+    if (options.expected !== undefined && error instanceof SecondCopyError
+      && (error.code === 'TARGET_NOT_EMPTY' || error.code === 'COPY_MISMATCH')) {
+      throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+    }
+    throw error;
+  }
+  const expected = options.expected ?? { state: first.state, copyId: first.copyId };
+  if (first.state !== expected.state || first.copyId !== expected.copyId) {
+    throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+  }
+  const disk = () => diskRelation(workingVault, target, platform);
+  if (first.state === 'copy' && first.copyId === options.copyId) {
+    return { created: false, resumed: true, adoptedFrom: undefined, fileSystem: first.fileSystem, disk: disk() };
+  }
   options.afterInspection?.();
+  const identity = {
+    vaultId: working.vault_id, createdAt: working.created_at, signingPublicKey: Buffer.from(working.signing_public_key, 'base64'),
+  };
   let created = false;
   let resumed = false;
   let adoptedFrom: string | null | undefined;
+  let inspected = first;
   writeProtected(() => {
-    if (inspected.state === 'empty') {
-      mkdirSync(target, { recursive: true, mode: 0o700 });
-      writeCopyIdentity(target, working.vault_id, options.copyId, options.ownPendingCopyId, true);
-      options.checkpoint?.('init-after-identity');
-      initializeVault(target, {
-        vaultId: working.vault_id, createdAt: working.created_at, signingPublicKey: Buffer.from(working.signing_public_key, 'base64'),
-      });
-      created = true;
-    } else if (inspected.state === 'interrupted') {
-      if (inspected.copyId !== options.copyId) throw new SecondCopyError('COPY_MISMATCH', 'interrupted-init');
-      removeOwnPendingIdentity(target, working.vault_id, options.ownPendingCopyId);
-      initializeVault(target, {
-        vaultId: working.vault_id, createdAt: working.created_at, signingPublicKey: Buffer.from(working.signing_public_key, 'base64'),
-      });
-      resumed = true;
-    } else if (inspected.copyId === options.copyId) {
-      resumed = true;
-    } else if (options.adopt) {
-      adoptedFrom = inspected.copyId ?? null;
-      writeCopyIdentity(target, working.vault_id, options.copyId, options.ownPendingCopyId, false);
-    } else {
-      throw new SecondCopyError('COPY_MISMATCH', 'adopt-required');
+    // R23-3: only the empty path with no folder creates it. On every other path the folder must still be there: a
+    // missing one is `CHANGED`, and nothing (no folder, no lock file) is created.
+    if (first.state === 'empty' && statIfPresent(target) === undefined) mkdirSync(target, { recursive: true, mode: 0o700 });
+    const lock = lockExistingTarget(target);
+    try {
+      options.checkpoint?.('init-after-lock');
+      inspected = lockedInspection(workingVault, target, options, expected);
+      if (inspected.state === 'empty') {
+        writeCopyIdentity(target, working.vault_id, options.copyId, options.removablePendingCopyId, true);
+        options.checkpoint?.('init-after-identity');
+        initializeVaultLocked(target, identity);
+        created = true;
+      } else if (inspected.state === 'interrupted') {
+        if (inspected.copyId !== options.copyId) throw new SecondCopyError('COPY_MISMATCH', 'interrupted-init');
+        removeOwnPendingIdentity(target, working.vault_id, options.removablePendingCopyId);
+        initializeVaultLocked(target, identity);
+        resumed = true;
+      } else if (options.adopt) {
+        adoptedFrom = inspected.copyId ?? null;
+        writeCopyIdentity(target, working.vault_id, options.copyId, options.removablePendingCopyId, false);
+      } else {
+        throw new SecondCopyError('COPY_MISMATCH', 'adopt-required');
+      }
+    } finally {
+      lock.close();
     }
   });
-  return { created, resumed, adoptedFrom, fileSystem: inspected.fileSystem, disk: diskRelation(workingVault, target, platform) };
+  return { created, resumed, adoptedFrom, fileSystem: inspected.fileSystem, disk: disk() };
 }
 
 // ---------------------------------------------------------------------------------------------------------------

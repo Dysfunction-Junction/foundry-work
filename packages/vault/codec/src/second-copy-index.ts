@@ -8,7 +8,7 @@ export * from './index.ts';
 export {
   addCopyRecord, assertCadence, assertCopyLabel, CADENCE_DAYS, CADENCES, canonicalPath, checkFileSystem,
   checkSecondCopySession, clearInitIntent, copyTargetKey, readInitIntent, verifySecondCopy, writeInitIntent, COPY_REGISTERED,
-  COPY_SEALED, copyRegisteredBody, copyRegisterStatus, copySealedBody, defaultRunner, diskRelation, emptyRegister,
+  COPY_SEALED, copyInitRefusal, copyRegisteredBody, copyRegisterStatus, copySealedBody, defaultRunner, diskRelation, emptyRegister,
   fatFileSystems, initSecondCopy, inspectCopyTarget, loadCopyRegister, MAX_REGISTER_BYTES, newCopyId,
   openSecondCopySession, OVERDUE_DAYS, pathInside, probeFileSystem, readCopyIdentity, readCopyRegister, recordSeal,
   registerFromEvents, replayCopyRegister, SecondCopyError, selectCopy, writeCopyRegister,
@@ -16,7 +16,7 @@ export {
 export type {
   Cadence, CommandResult, CommandRunner, CopyCheck, CopyCheckpoint, CopyInitIntent, CopySync, CopyEvent, CopyHead, CopyInitResult, CopyRecord, CopyRegister,
   CopyStatus, CopyTargetState, DiskRelation, FileSystemProbe, FileSystemReport, InitOptions, RegisterState,
-  RegisterStatus, SealResult, SecondCopyErrorCode, SessionOptions, SessionReport, TargetOptions,
+  RefusalOptions, RegisterStatus, SealResult, SecondCopyErrorCode, SessionOptions, SessionReport, TargetOptions,
 } from './second-copy.ts';
 export { anchorPayload, anchorQr, anchorQrSvg, anchorQrText, anchorText, chainAnchor, parseAnchor } from './anchor.ts';
 export { encodeQr, renderQrSvg, renderQrText } from './qr.ts';

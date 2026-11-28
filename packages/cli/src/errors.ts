@@ -117,6 +117,11 @@ const SECOND_COPY_REASON_MESSAGES: Readonly<Record<string, string>> = {
     + 'that ties it to that run; to finish the takeover, run `foundry vault copy init <folder> --adopt` again',
   'TARGET_NOT_EMPTY:pending-identity': 'the folder holds a COPY.json.pending file that no unfinished `copy init` on this '
     + 'device wrote; it was left in place: check what it is, delete it by hand if it is not needed, then run the command again',
+  // R6 item 3 / A-45: true for a session that stopped after its recovery removed unfinished folders, and for a
+  // `copy init` that stopped under the drive lock after this device wrote its init intent and register.
+  'COPY_VERIFY_FAILED:CHANGED': 'the second copy changed after it was checked (another program or session used it in '
+    + 'between), so the command stopped before it wrote any new copy data to it (unfinished folders left by an '
+    + 'interrupted session may already have been removed); run the command again',
   'COPY_UNVERIFIABLE:needs-replay': 'the second-copy register on this device may be behind the vault\'s events, so its '
     + 'recorded seal cannot be trusted for this check; run `foundry vault seal <folder>` (it rebuilds the register '
     + 'first), or check the copy with --anchor <compact anchor>',

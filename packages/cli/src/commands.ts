@@ -124,6 +124,8 @@ export interface TestHooks {
   reminderEnv?: Readonly<Record<string, string | undefined>>;
   /** P-3: `vault copy init` stops after the register write and before the folder is written (a pulled drive). */
   failCopyInitAfterRegister?: boolean;
+  /** P-3b, inline only: runs inside `copy init` after the codec's first inspection, before the drive lock (A-45). */
+  copyInitAfterInspection?: () => void;
   /** P-3: make the `--anchor-svg` write fail after the seal is committed. */
   failAnchorSvgWrite?: boolean;
   reminderBusExists?: (path: string) => boolean;
@@ -1093,9 +1095,17 @@ async function copyInitCommand(ctx: Context): Promise<void> {
     const boundRecord = bound && register.copies.find(entry => entry.copy_id === bound.copy_id);
     const live = bound && !(boundRecord && boundRecord.head !== null) ? bound : undefined;
     // R21-3b (37): only a live intent's record can own a `COPY.json.pending` in the folder (checked in the codec).
+    // This id only CLASSIFIES the folder (here and again under the drive lock); removal is authorized below.
     const ownPending = live === undefined ? {} : { ownPendingCopyId: live.copy_id };
     // Keyless and read-only: placement, file system, and what the folder holds.
     const inspected = vault.inspectCopyTarget(ctx.paths.vault, target, { ...targetOptions(ctx), ...ownPending });
+    // R23-1 (A-45): a refusal for an existing folder is decided again under the drive lock before it is returned
+    // (`WRITE_PROTECTED` or `COPY_BUSY` first, then `CHANGED`); nothing is registered or written.
+    const refuse = (reason: 'label' | 'adopt-again' | 'adopt-required' | 'interrupted-init') => vault.copyInitRefusal(
+      ctx.paths.vault, target, {
+        ...targetOptions(ctx), ...ownPending, expected: { state: inspected.state, copyId: inspected.copyId },
+        refusal: new vault.SecondCopyError('COPY_MISMATCH', reason),
+      });
     let copy: CopyRegisterValue['copies'][number];
     let adoptedFrom: string | null | undefined;
     let registered = false;
@@ -1105,16 +1115,16 @@ async function copyInitCommand(ctx: Context): Promise<void> {
       : inspected.state === 'empty');
     if (known) {
       // This record's own folder (complete, or an interrupted init): finish it, no new record.
-      if (label !== undefined && vault.assertCopyLabel(label) !== known.label) throw new vault.SecondCopyError('COPY_MISMATCH', 'label');
+      if (label !== undefined && vault.assertCopyLabel(label) !== known.label) throw refuse('label');
       copy = known;
       if (live?.copy_id === known.copy_id && live.adopt) adoptedFrom = live.previous_copy_id;
     } else if (live && resumable) {
       // The intent's record (registered, or not yet) for this target: finish it with the same id and label.
-      if (label !== undefined && vault.assertCopyLabel(label) !== live.label) throw new vault.SecondCopyError('COPY_MISMATCH', 'label');
+      if (label !== undefined && vault.assertCopyLabel(label) !== live.label) throw refuse('label');
       // R20-2 (37): a pending adoption of a folder without `COPY.json` is bound only to the path, and another
       // identity-less copy of this vault could be mounted there now, so finishing it needs `--adopt` again.
       if (live.adopt && live.previous_copy_id === null && !ctx.request.adopt) {
-        throw new vault.SecondCopyError('COPY_MISMATCH', 'adopt-again');
+        throw refuse('adopt-again');
       }
       if (live.adopt) adoptedFrom = live.previous_copy_id;
       if (boundRecord) {
@@ -1124,13 +1134,13 @@ async function copyInitCommand(ctx: Context): Promise<void> {
         registered = true;
       }
     } else if (inspected.state === 'copy') {
-      if (!ctx.request.adopt) throw new vault.SecondCopyError('COPY_MISMATCH', 'adopt-required');
+      if (!ctx.request.adopt) throw refuse('adopt-required');
       adoptedFrom = inspected.copyId ?? null;
       ({ register, copy } = vault.addCopyRecord(register, label, nowOf(ctx)));
       registered = true;
     } else if (inspected.state === 'interrupted') {
       // Another record's (or device's) unfinished init: not this device's to finish.
-      throw new vault.SecondCopyError('COPY_MISMATCH', 'interrupted-init');
+      throw refuse('interrupted-init');
     } else {
       // A new drive always gets a new record: a label already in the register is refused (INVALID_LABEL).
       ({ register, copy } = vault.addCopyRecord(register, label, nowOf(ctx)));
@@ -1152,8 +1162,14 @@ async function copyInitCommand(ctx: Context): Promise<void> {
     }
     vault.writeCopyRegister(path, { ...register, needs_replay: false });
     if (ctx.hooks.failCopyInitAfterRegister) throw Object.assign(new Error('TEST ONLY drive pulled'), { code: 'EIO', syscall: 'open' });
+    // A-45 (37): a pending file may be removed only for the live intent's own record. When a new record replaced the
+    // intent above (`addCopyRecord` with a new id: a new drive or `--adopt` of a foreign copy), nothing is removed.
+    const removable = live !== undefined && live.copy_id === copy.copy_id ? { removablePendingCopyId: live.copy_id } : {};
+    // A-45: under the drive lock the codec checks that the folder is still what this inspection found.
     const result = vault.initSecondCopy(ctx.paths.vault, target, {
-      ...targetOptions(ctx), ...ownPending, copyId: copy.copy_id, adopt: adoptedFrom !== undefined,
+      ...targetOptions(ctx), ...ownPending, ...removable, copyId: copy.copy_id, adopt: adoptedFrom !== undefined,
+      expected: { state: inspected.state, copyId: inspected.copyId },
+      ...(ctx.hooks.copyInitAfterInspection ? { afterInspection: ctx.hooks.copyInitAfterInspection } : {}),
     });
     // The folder is done: the intent for this record is finished.
     if (registered || intent?.copy_id === copy.copy_id) vault.clearInitIntent(intentPath);

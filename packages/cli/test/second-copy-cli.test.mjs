@@ -6,11 +6,13 @@ import {
   unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { verifyVault } from 'vault';
 import { parseCommandLine } from '../dist/args.js';
 import { executeCommand } from '../dist/cli.js';
 import { INIT_INTENT_NAME, REGISTER_NAME } from '../dist/commands.js';
+import { mapError } from '../dist/errors.js';
 import { cleanEnv, initVault, PASSPHRASE, runInline, scratch, takeoutFolder } from './helpers.mjs';
 
 const ntfs = () => ({ type: 'ntfs', method: 'injected' });
@@ -368,6 +370,121 @@ test('a lone COPY.json.pending is resumed only for the live intent\'s own record
   const adopted = await copyInit(dir, home, foreign, ['--adopt', '--json']);
   assert.equal(adopted.code, 0, adopted.stderr);
   assert.deepEqual([JSON.parse(adopted.stdout).label, JSON.parse(adopted.stdout).adoptedFrom], ['adopted', oldId]);
+});
+
+test('copy init re-inspects the folder under the drive lock: a copy put there after the check stops with CHANGED (A-45)', async t => {
+  const dir = scratch(t);
+  const { home } = await initVault(dir);
+  const one = join(dir, 'one');
+  assert.equal((await copyInit(dir, home, one, ['--label', 'first'])).code, 0);
+  const firstId = JSON.parse(readFileSync(join(one, 'COPY.json'), 'utf8')).copy_id;
+  const registerBefore = JSON.parse(readFileSync(join(home, REGISTER_NAME), 'utf8'));
+  // The CLI decides `empty` (no folder); before the codec takes the drive lock, a complete copy appears there.
+  const raced = join(dir, 'raced');
+  const run = await copyInit(dir, home, raced, ['--label', 'second'], {
+    secondCopyProbe: ntfs, copyInitAfterInspection: () => cpSync(one, raced, { recursive: true }),
+  });
+  assert.equal(run.code, 2);
+  assert.match(run.stderr,
+    /^foundry: the second copy changed after it was checked .*before it wrote any new copy data to it .*; run the command again \(CHANGED\) \[COPY_VERIFY_FAILED\]\n$/u);
+  assert.ok(!run.stderr.includes('nothing was changed'), 'the text never claims that nothing changed');
+  // The same fixed text serves a session that stopped after its recovery removed unfinished folders (review r6 item 3).
+  const sessionChanged = mapError(Object.assign(new Error('TEST ONLY'), { name: 'SecondCopyError', code: 'COPY_VERIFY_FAILED', reason: 'CHANGED' }));
+  assert.match(sessionChanged.message, /unfinished folders left by an interrupted session may already have been removed/u);
+  assert.equal(sessionChanged.message, run.stderr.replace(/^foundry: /u, '').replace(/ \[COPY_VERIFY_FAILED\]\n$/u, ''));
+  // The folder keeps the other copy's identity; nothing of the new record was written to it.
+  assert.equal(JSON.parse(readFileSync(join(raced, 'COPY.json'), 'utf8')).copy_id, firstId);
+  assert.equal(existsSync(join(raced, 'COPY.json.pending')), false);
+  // What the CLI wrote before the call stays: the new record (never sealed) in the register and its init intent.
+  const register = JSON.parse(readFileSync(join(home, REGISTER_NAME), 'utf8'));
+  assert.equal(register.needs_replay, false);
+  assert.deepEqual(register.copies.slice(0, -1), registerBefore.copies);
+  assert.deepEqual([register.copies.length, register.copies.at(-1).label, register.copies.at(-1).head],
+    [registerBefore.copies.length + 1, 'second', null]);
+  assert.equal(existsSync(join(home, INIT_INTENT_NAME)), true);
+});
+
+test('a refusal for an existing folder is decided under the drive lock: a held lock gives COPY_BUSY, nothing registered (R23-1)', async t => {
+  const dir = scratch(t);
+  const { home } = await initVault(dir);
+  const one = join(dir, 'one');
+  assert.equal((await copyInit(dir, home, one, ['--label', 'first'])).code, 0);
+  const vaultId = JSON.parse(readFileSync(join(home, 'vault', 'VAULT.json'), 'utf8')).vault_id;
+  const unknownIdentity = `{"copy_id":"${'c9'.repeat(16)}","format":"foundry-copy/1","vault_id":"${vaultId}"}`;
+  /** Every top-level entry of the folder, with the bytes of each file (the lock files included). */
+  const snapshot = folder => readdirSync(folder, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))
+    .map(entry => [entry.name, entry.isFile() ? readFileSync(join(folder, entry.name)).toString('hex') : 'folder']);
+  // Another initializer holds the drive lock: TEST ONLY, the same lock a `copy init` or a session takes.
+  const holdLock = folder => {
+    const held = new DatabaseSync(join(folder, '.writer.lock.sqlite'));
+    held.exec('BEGIN IMMEDIATE');
+    return () => held.close();
+  };
+  // `adopt-required`: a complete copy of this vault with an id this device does not know, no --adopt.
+  const foreign = join(dir, 'foreign');
+  cpSync(one, foreign, { recursive: true });
+  writeFileSync(join(foreign, 'COPY.json'), unknownIdentity);
+  // `interrupted-init`: another device's unfinished init (only its COPY.json).
+  const interrupted = join(dir, 'interrupted');
+  mkdirSync(interrupted);
+  writeFileSync(join(interrupted, 'COPY.json'), unknownIdentity);
+  for (const [folder, extra] of [[foreign, ['--label', 'second']], [interrupted, []]]) {
+    const register = readFileSync(join(home, REGISTER_NAME));
+    const before = snapshot(folder);
+    const release = holdLock(folder);
+    let busy;
+    try {
+      busy = await copyInit(dir, home, folder, extra);
+    } finally {
+      release();
+    }
+    assert.equal(busy.code, 2);
+    assert.match(busy.stderr, /another program is writing to the second copy \[COPY_BUSY\]\n$/u);
+    // Nothing is registered, no intent is written, and the folder is unchanged apart from the lock's own file.
+    assert.deepEqual(readFileSync(join(home, REGISTER_NAME)), register);
+    assert.equal(existsSync(join(home, INIT_INTENT_NAME)), false);
+    assert.deepEqual(snapshot(folder).filter(([name]) => !name.startsWith('.writer.lock')),
+      before.filter(([name]) => !name.startsWith('.writer.lock')));
+    // Without the other initializer the same command gets its refusal; still nothing is registered.
+    const refused = await copyInit(dir, home, folder, extra);
+    assert.match(refused.stderr, /\[COPY_MISMATCH\]\n$/u);
+    assert.deepEqual(readFileSync(join(home, REGISTER_NAME)), register);
+    assert.equal(existsSync(join(home, INIT_INTENT_NAME)), false);
+  }
+});
+
+test('--adopt that replaces a live intent never removes that intent\'s pending identity (37 remainder, A-45)', async t => {
+  const dir = scratch(t);
+  const { home } = await initVault(dir);
+  const copies = () => JSON.parse(readFileSync(join(home, REGISTER_NAME), 'utf8')).copies;
+  const vaultId = JSON.parse(readFileSync(join(home, 'vault', 'VAULT.json'), 'utf8')).vault_id;
+  const identityOf = copyId => `{"copy_id":"${copyId}","format":"foundry-copy/1","vault_id":"${vaultId}"}`;
+  const one = join(dir, 'one');
+  assert.equal((await copyInit(dir, home, one, ['--label', 'first'])).code, 0);
+  // Live intent A for the target: registered, never sealed, the folder not yet written (a pulled drive).
+  const target = join(dir, 'target');
+  const pulled = await copyInit(dir, home, target, ['--label', 'intent-a'], { secondCopyProbe: ntfs, failCopyInitAfterRegister: true });
+  assert.match(pulled.stderr, /\[IO\]\n$/u);
+  const intentA = copies().at(-1).copy_id;
+  // The target now holds a valid copy of this vault with an id this device does not know, plus A's pending bytes.
+  cpSync(one, target, { recursive: true });
+  const unknownId = 'c9'.repeat(16);
+  writeFileSync(join(target, 'COPY.json'), identityOf(unknownId));
+  writeFileSync(join(target, 'COPY.json.pending'), identityOf(intentA));
+  // `--adopt` registers a new record B (it replaces the intent); A's pending file is refused and left in place.
+  const adopt = await copyInit(dir, home, target, ['--label', 'record-b', '--adopt']);
+  assert.equal(adopt.code, 2);
+  assert.match(adopt.stderr, /COPY\.json\.pending file .* left in place: .* \[TARGET_NOT_EMPTY\]\n$/u);
+  assert.equal(readFileSync(join(target, 'COPY.json.pending'), 'utf8'), identityOf(intentA));
+  assert.equal(JSON.parse(readFileSync(join(target, 'COPY.json'), 'utf8')).copy_id, unknownId);
+  const recordB = copies().find(entry => entry.label === 'record-b');
+  assert.ok(recordB && recordB.copy_id !== intentA);
+  assert.equal(JSON.parse(readFileSync(join(home, INIT_INTENT_NAME), 'utf8')).copy_id, recordB.copy_id);
+  // Once the file is removed by hand, the retry finishes the takeover with record B.
+  unlinkSync(join(target, 'COPY.json.pending'));
+  const finished = await copyInit(dir, home, target, ['--adopt', '--json']);
+  assert.equal(finished.code, 0, finished.stderr);
+  assert.deepEqual([JSON.parse(finished.stdout).copyId, JSON.parse(finished.stdout).adoptedFrom], [recordB.copy_id, unknownId]);
 });
 
 test('a rolled-back drive stops the session with ROLLBACK_DETECTED and changes nothing', async t => {
