@@ -24,10 +24,11 @@ export type { QrCode, QrErrorCorrection, QrOptions } from './qr.ts';
 export { exportVaultIso, MAX_EXTENT_BYTES, MAX_FILE_SECTIONS, writeIsoImage } from './iso9660.ts';
 export type { ExportIsoResult, IsoDirectoryInput, IsoEntryInput, IsoFileInput, WriteIsoOptions } from './iso9660.ts';
 export {
-  cronCommand, cronLine, installReminder, notifyDesktop, reminderArgs, reminderName, reminderStatus, removeReminder,
-  runReminder, systemdUnits, systemdWord, WINDOWS_CONSOLE, WINDOWS_PROMPT, windowsConsoleArguments, windowsTaskXml,
+  cronCommand, cronLine, installReminder, notifyDesktop, reminderArgs, reminderName, ReminderRemovalError, reminderStatus,
+  removeReminder, runReminder, systemdUnits, systemdWord, WINDOWS_CONSOLE, WINDOWS_PROMPT, windowsConsoleArguments, windowsTaskXml,
 } from './schedule.ts';
 export type {
-  ReminderDelivery, ReminderInstallResult, ReminderJob, ReminderJobStatus, ReminderRemoveResult, ReminderResult,
+  ReminderDelivery, ReminderInstallResult, ReminderJob, ReminderJobStatus, ReminderRemoval, ReminderRemovalState,
+  ReminderRemoveResult, ReminderResult,
   ScheduledCadence, SchedulerEnvironment, SchedulerMethod,
 } from './schedule.ts';

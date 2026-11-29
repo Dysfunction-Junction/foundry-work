@@ -440,39 +440,97 @@ function removeSystemdUnits(name: string, env: SchedulerEnvironment, run: Comman
   return true;
 }
 
-function removeCronLine(name: string, run: CommandRunner): boolean {
+/**
+ * Remove the marked cron line of `name`. `seen.found` is set when the table held the line and `seen.written` just
+ * before the `crontab -` write, so a caller knows a write was attempted even when it then failed (R25-1).
+ */
+function removeCronLine(name: string, run: CommandRunner, seen?: { found: boolean; written: boolean }): boolean {
   const lines = readCrontab(run);
   if (lines === undefined || !lines.some(line => line.endsWith(`# ${name}`))) return false;
+  if (seen) {
+    seen.found = true;
+    seen.written = true;
+  }
   writeCrontab(run, lines.filter(line => !line.endsWith(`# ${name}`)));
   return true;
 }
 
-/** True while a systemd unit file or the marked cron line of `name` is still there. */
-function jobStillPresent(name: string, env: SchedulerEnvironment, run: CommandRunner): boolean {
-  const directory = systemdDirectory(env);
-  return statIfPresent(join(directory, `${name}.timer`)) !== undefined
-    || statIfPresent(join(directory, `${name}.service`)) !== undefined
-    || readCrontab(run)?.some(line => line.endsWith(`# ${name}`)) === true;
+/**
+ * The state of one Linux method after a removal (R25-1): `removed` (there before, gone now), `absent` (never there),
+ * `remains` (still there) or `unconfirmed` (could not be read back).
+ */
+export type ReminderRemovalState = 'removed' | 'absent' | 'remains' | 'unconfirmed';
+
+export interface ReminderRemoval {
+  systemd: ReminderRemovalState;
+  cron: ReminderRemovalState;
 }
 
 /**
- * Remove both Linux methods (finding 48). Both are attempted even when the first one fails, so a stale systemd unit
- * never keeps a live cron line in place; then any job still present is reported, never reported as removed.
+ * A Linux removal that did not end with both methods `removed` or `absent` (R25-1). The code stays
+ * `SCHEDULER_FAILED` and the `name` stays `SecondCopyError`, so every existing caller maps it as before; `removal`
+ * says which job remains or could not be confirmed, so the CLI can reconcile the register (R25-2).
+ */
+export class ReminderRemovalError extends SecondCopyError {
+  readonly removal: Readonly<ReminderRemoval>;
+
+  constructor(removal: ReminderRemoval, reason: string) {
+    super('SCHEDULER_FAILED', reason);
+    this.removal = Object.freeze({ ...removal });
+    this.message = `SCHEDULER_FAILED: ${reason} (systemd: ${removal.systemd}, cron: ${removal.cron})`;
+  }
+}
+
+/**
+ * Remove both Linux methods (findings 48, R25-1). Both are attempted even when the first one fails, so a stale
+ * systemd unit never keeps a live cron line in place. Then each method is read back on its own and given one
+ * `ReminderRemovalState`; the removal succeeds only when both are `removed` or `absent`. The cron readback: the marked
+ * line present is `remains`; a readable table without it is `removed` (it was there before) or `absent`; a failed read
+ * is `unconfirmed`; a missing `crontab` (ENOENT) is `unconfirmed` after a write in this call (the daemon may still hold
+ * the job), else `absent`. Without a config home the systemd units cannot be checked, which is `unconfirmed`.
  */
 function removeLinux(name: string, env: SchedulerEnvironment, run: CommandRunner): SchedulerMethod[] {
-  const removed: SchedulerMethod[] = [];
+  const unitPresent = (): boolean | undefined => {
+    if (!env.configHome) return undefined;
+    const directory = systemdDirectory(env);
+    return statIfPresent(join(directory, `${name}.timer`)) !== undefined
+      || statIfPresent(join(directory, `${name}.service`)) !== undefined;
+  };
+  const systemdBefore = unitPresent();
+  const cronSeen = { found: false, written: false };
   let failure: { error: unknown } | undefined;
-  const attempt = (method: SchedulerMethod, work: () => boolean) => {
+  const attempt = (work: () => unknown) => {
     try {
-      if (work()) removed.push(method);
+      work();
     } catch (error) {
       failure ??= { error };
     }
   };
-  attempt('systemd', () => removeSystemdUnits(name, env, run));
-  attempt('cron', () => removeCronLine(name, run));
-  if (failure !== undefined) throw failure.error;
-  if (jobStillPresent(name, env, run)) throw new SecondCopyError('SCHEDULER_FAILED', 'removal-unconfirmed');
+  attempt(() => removeSystemdUnits(name, env, run));
+  attempt(() => removeCronLine(name, run, cronSeen));
+  // An error that is not a scheduler refusal (for example a file system error deleting a unit) keeps its own error.
+  if (failure !== undefined && !(failure.error instanceof SecondCopyError)) throw failure.error;
+  const systemdAfter = unitPresent();
+  const systemd: ReminderRemovalState = systemdAfter === undefined ? 'unconfirmed'
+    : systemdAfter ? 'remains' : systemdBefore ? 'removed' : 'absent';
+  let cron: ReminderRemovalState;
+  try {
+    const lines = readCrontab(run);
+    if (lines === undefined) cron = cronSeen.written ? 'unconfirmed' : 'absent';
+    else if (lines.some(line => line.endsWith(`# ${name}`))) cron = 'remains';
+    else cron = cronSeen.found ? 'removed' : 'absent';
+  } catch (error) {
+    if (!(error instanceof SecondCopyError)) throw error;
+    cron = 'unconfirmed';
+  }
+  const done = (state: ReminderRemovalState) => state === 'removed' || state === 'absent';
+  if (!done(systemd) || !done(cron)) {
+    const reason = failure !== undefined ? (failure.error as SecondCopyError).reason : undefined;
+    throw new ReminderRemovalError({ systemd, cron }, reason ?? 'removal-unconfirmed');
+  }
+  const removed: SchedulerMethod[] = [];
+  if (systemd === 'removed') removed.push('systemd');
+  if (cron === 'removed') removed.push('cron');
   return removed;
 }
 

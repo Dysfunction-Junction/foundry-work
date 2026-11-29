@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
-  cronCommand, cronLine, installReminder, notifyDesktop, reminderArgs, reminderName, reminderStatus, removeReminder,
-  runReminder, systemdUnits, systemdWord, utf16leWithBom, WINDOWS_CONSOLE, windowsConsoleArguments, windowsTaskXml,
+  cronCommand, cronLine, installReminder, notifyDesktop, reminderArgs, reminderName, ReminderRemovalError, reminderStatus,
+  removeReminder, runReminder, systemdUnits, systemdWord, utf16leWithBom, WINDOWS_CONSOLE, windowsConsoleArguments, windowsTaskXml,
 } from '../src/schedule.ts';
 import { addCopyRecord, readCopyRegister, recordSeal, writeCopyRegister } from '../src/second-copy.ts';
 import { fixture, identity } from './vault-fixture.mjs';
@@ -370,6 +370,88 @@ test('removal attempts both Linux methods and reports the one that failed (findi
     : { status: 0, stdout: '', stderr: '' });
   assert.throws(() => removeReminder(unconfirmedHome, { platform: 'linux', run: ignoredWrite, configHome: unconfirmedConfig }),
     { code: 'SCHEDULER_FAILED', reason: 'removal-unconfirmed' });
+});
+
+/** A crontab runner for the readback tests: the first `crontab -l` returns `first`, every later one `later`. */
+function cronReadback(first, later) {
+  const calls = [];
+  let reads = 0;
+  const run = (command, args, input) => {
+    calls.push({ argv: [command, ...args], input });
+    if (command !== 'crontab') return { status: 0, stdout: '', stderr: '' };
+    if (args[0] === '-l') return reads++ === 0 ? first : later;
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  return { run, calls };
+}
+
+test('R25-1: a systemd-only host whose crontab is missing from the start removes cleanly', t => {
+  const config = scratch(t);
+  const home = join(config, 'home');
+  const system = fakeSystem({ crontab: false });
+  installReminder(job(home), { platform: 'linux', run: system.run, configHome: config });
+  const removed = removeReminder(home, { platform: 'linux', run: system.run, configHome: config });
+  assert.deepEqual(removed.removed, ['systemd']);
+  assert.ok(system.calls.every(call => !(call.argv[0] === 'crontab' && call.argv[1] === '-')), 'no crontab write');
+});
+
+test('R25-1: systemd disable fails and the cron line is removed: both states are reported', t => {
+  const config = scratch(t);
+  const home = join(config, 'home');
+  const set = installReminder(job(home), { platform: 'linux', run: fakeSystem().run, configHome: config });
+  const failing = fakeSystem({ failDisable: true, existingCron: `${cronLine(job(home))}\n` });
+  failing.active.add(`${set.name}.timer`);
+  assert.throws(() => removeReminder(home, { platform: 'linux', run: failing.run, configHome: config }), error => {
+    assert.ok(error instanceof ReminderRemovalError);
+    assert.equal(error.name, 'SecondCopyError', 'the CLI maps it like every second-copy error');
+    assert.equal(error.code, 'SCHEDULER_FAILED');
+    assert.equal(error.reason, 'systemd-disable');
+    assert.deepEqual(error.removal, { systemd: 'remains', cron: 'removed' });
+    assert.equal(error.message, 'SCHEDULER_FAILED: systemd-disable (systemd: remains, cron: removed)');
+    return true;
+  });
+  assert.equal(failing.crontab().includes(set.name), false);
+});
+
+test('R25-1: crontab - returns 0 but the readback still holds the marked line: cron remains', t => {
+  const config = scratch(t);
+  const home = join(config, 'home');
+  const line = { status: 0, stdout: `${cronLine(job(home))}\n`, stderr: '' };
+  const system = cronReadback(line, line);
+  assert.throws(() => removeReminder(home, { platform: 'linux', run: system.run, configHome: config }), error => {
+    assert.ok(error instanceof ReminderRemovalError);
+    assert.equal(error.reason, 'removal-unconfirmed');
+    assert.deepEqual(error.removal, { systemd: 'absent', cron: 'remains' });
+    return true;
+  });
+  assert.ok(system.calls.some(call => call.argv[0] === 'crontab' && call.argv[1] === '-'), 'the write happened');
+});
+
+test('R25-1: after a cron write, a readback that finds no crontab program (ENOENT) is unconfirmed', t => {
+  const config = scratch(t);
+  const home = join(config, 'home');
+  const system = cronReadback({ status: 0, stdout: `${cronLine(job(home))}\n`, stderr: '' },
+    { status: null, stdout: '', stderr: '', errorCode: 'ENOENT' });
+  assert.throws(() => removeReminder(home, { platform: 'linux', run: system.run, configHome: config }), error => {
+    assert.ok(error instanceof ReminderRemovalError);
+    assert.equal(error.reason, 'removal-unconfirmed');
+    assert.deepEqual(error.removal, { systemd: 'absent', cron: 'unconfirmed' });
+    return true;
+  });
+});
+
+test('R25-1: the cron line is removed but the readback times out: cron is unconfirmed', t => {
+  const config = scratch(t);
+  const home = join(config, 'home');
+  const system = cronReadback({ status: 0, stdout: `${cronLine(job(home))}\n`, stderr: '' },
+    { status: null, stdout: '', stderr: '', errorCode: 'ETIMEDOUT' });
+  assert.throws(() => removeReminder(home, { platform: 'linux', run: system.run, configHome: config }), error => {
+    assert.ok(error instanceof ReminderRemovalError);
+    assert.equal(error.reason, 'removal-unconfirmed');
+    assert.deepEqual(error.removal, { systemd: 'absent', cron: 'unconfirmed' });
+    assert.equal(error.message, 'SCHEDULER_FAILED: removal-unconfirmed (systemd: absent, cron: unconfirmed)');
+    return true;
+  });
 });
 
 test('Linux notification: notify-send with explicit argv only when a session bus is reachable', () => {
