@@ -1384,12 +1384,17 @@ export interface SessionReport {
 
 const KEYRING_ENTRY = /^keyring\.json(?:\.lock\.sqlite(?:-journal|-wal|-shm)?|\.pending-[0-9a-f]{32})?$/u;
 
-/** Every entry of the drive's `keyring/` folder must be a regular file with a name a keyring writer uses. */
+/**
+ * Every entry of the drive's `keyring/` folder must be a regular file with a name a keyring writer uses. The count is
+ * checked first (39), as for a committed segment, so an over-cap folder is `TOO_MANY_ENTRIES` even when a malformed
+ * entry comes before the cap.
+ */
 function checkDriveKeyring(target: string): void {
   const folder = join(target, 'keyring');
   const stat = statIfPresent(folder);
   if (!stat) return;
   check(stat.isDirectory(), 'INVENTORY');
+  eachSegmentEntry(folder, () => {});
   eachSegmentEntry(folder, entry => check(entry.isFile() && KEYRING_ENTRY.test(entry.name), 'INVENTORY'));
 }
 
@@ -1409,12 +1414,16 @@ function segmentFolders(target: string): number[] {
   return numbers.sort((a, b) => a - b);
 }
 
-/** The highest segment folder when it has no manifest. Its contents must be what an interrupted copy leaves. */
+/**
+ * The highest segment folder when it has no manifest. Its contents must be what an interrupted copy leaves. The count
+ * is checked first (39), so an over-cap folder is `TOO_MANY_ENTRIES` even when a malformed entry comes before the cap.
+ */
 function findPartialSegment(target: string, folders: readonly number[]): number | undefined {
   const last = folders.at(-1);
   if (last === undefined) return undefined;
   const folder = join(target, 'segments', segmentName(last));
   if (statIfPresent(join(folder, MANIFEST))) return undefined;
+  eachSegmentEntry(folder, () => {});
   eachSegmentEntry(folder, entry => {
     const allowed = entry.isFile() && (entry.name === SIGNATURE || entry.name === MANIFEST_PENDING
       || /^(?:events|pack)-[0-9]{4,16}\.fvr$/u.test(entry.name));
@@ -1425,8 +1434,13 @@ function findPartialSegment(target: string, folders: readonly number[]): number 
 
 const SEGMENT_ENTRY = /^(?:MANIFEST\.json(?:\.pending)?|MANIFEST\.sig|(?:events|pack)-[0-9]{4,16}\.fvr)$/u;
 
-/** An uncommitted segment folder may hold only regular files with the names a copy writes (it is never read). */
+/**
+ * An uncommitted segment folder may hold only regular files with the names a copy writes (it is never read). The
+ * count is checked first (39), so an over-cap folder is `TOO_MANY_ENTRIES` even when a malformed entry comes before
+ * the cap.
+ */
 function checkUncommitted(folder: string): void {
+  eachSegmentEntry(folder, () => {});
   eachSegmentEntry(folder, entry => check(entry.isFile() && SEGMENT_ENTRY.test(entry.name), 'INVENTORY'));
 }
 

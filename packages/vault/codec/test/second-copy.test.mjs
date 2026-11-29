@@ -1312,6 +1312,40 @@ test('a drive folder with more entries than a valid one can hold stops with a fi
   assert.deepEqual(tree(committed.drive), before);
 });
 
+test('an over-cap keyring, partial or uncommitted folder is TOO_MANY_ENTRIES before any entry is validated (39)', t => {
+  const tooMany = { code: 'COPY_VERIFY_FAILED', reason: 'TOO_MANY_ENTRIES' };
+  const fill = (folder, count, name) => {
+    for (let n = readdirSync(folder).length; n < count; n++) writeFileSync(join(folder, name(n)), 'TEST ONLY');
+  };
+  // A cap one above every folder that is already there, so only the folder under test is over it.
+  const overCap = (...folders) => {
+    const cap = Math.max(...folders.map(folder => readdirSync(folder).length)) + 1;
+    setSegmentEntryCapForTest(cap);
+    return cap;
+  };
+  t.after(() => setSegmentEntryCapForTest(undefined));
+  // (1) The drive's keyring folder: its valid file stays, and enough malformed ones are added to pass the cap. A
+  // malformed entry comes before the cap however the file system orders the entries (only one name is valid).
+  const keyring = sealedAtTwo(t);
+  let cap = overCap(join(keyring.vault.drive, 'keyring'), segmentDir(keyring.vault.drive, 1), segmentDir(keyring.vault.drive, 2));
+  fill(join(keyring.vault.drive, 'keyring'), cap + 1, n => `TEST-ONLY-${n}`);
+  assert.throws(() => verifySecondCopy(keyring.vault.drive, { anchor: keyring.sealed.anchor }), tooMany, 'keyring');
+  // (2) A legacy partial segment (the highest folder, no manifest): every entry is malformed.
+  const partial = sealedAtTwo(t);
+  cap = overCap(join(partial.vault.drive, 'keyring'), segmentDir(partial.vault.drive, 1), segmentDir(partial.vault.drive, 2));
+  mkdirSync(segmentDir(partial.vault.drive, 3));
+  fill(segmentDir(partial.vault.drive, 3), cap + 1, n => `TEST-ONLY-${n}`);
+  assert.throws(() => verifySecondCopy(partial.vault.drive, { anchor: partial.sealed.anchor }), tooMany, 'partial');
+  // (3) An uncommitted segment folder after the session's verified base: every entry is malformed.
+  const uncommitted = sealedAtTwo(t);
+  cap = overCap(join(uncommitted.vault.drive, 'keyring'), segmentDir(uncommitted.vault.drive, 1), segmentDir(uncommitted.vault.drive, 2));
+  writeFileSync(join(uncommitted.vault.drive, 'SESSION.json'),
+    `{"format":"foundry-copy-session/1","manifest_sha256":"${uncommitted.sealed.head.hash}","segment":2}`);
+  mkdirSync(segmentDir(uncommitted.vault.drive, 3));
+  fill(segmentDir(uncommitted.vault.drive, 3), cap + 1, n => `TEST-ONLY-${n}`);
+  assert.throws(() => verifySecondCopy(uncommitted.vault.drive, { anchor: uncommitted.sealed.anchor }), tooMany, 'uncommitted');
+});
+
 test('a short or stale pending head is discarded and HEAD.json is rebuilt from the verified chain', t => {
   const vault = setup(t);
   vault.append([event('TEST ONLY one')], true);
