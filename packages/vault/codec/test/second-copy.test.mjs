@@ -816,6 +816,22 @@ function sealedAtTwo(t) {
   return { vault, sealed: result };
 }
 
+/** TEST ONLY: segment folder `segment` holding a MANIFEST.json one byte over its size bound (never valid). */
+function oversizedManifest(drive, segment) {
+  mkdirSync(segmentDir(drive, segment), { recursive: true });
+  writeFileSync(join(segmentDir(drive, segment), 'MANIFEST.json'), Buffer.alloc(1024 * 1024 + 1, 0x20));
+}
+
+/** TEST ONLY: run `work` with `path` unreadable (mode 000); the mode is restored whatever happens. */
+function withUnreadable(path, work) {
+  chmodSync(path, 0o000);
+  try {
+    work();
+  } finally {
+    chmodSync(path, 0o600);
+  }
+}
+
 /** TEST ONLY: a well-formed SESSION.json that names `segment` with a hash no segment has. */
 const wrongSession = segment => `{"format":"foundry-copy-session/1","manifest_sha256":"${'d'.repeat(64)}","segment":${segment}}`;
 
@@ -895,12 +911,13 @@ test('an unreadable COPY.json or SESSION.json never hides a rollback; without on
       });
       assert.deepEqual(tree(lost.vault.drive), before, `${name}: nothing written`);
       // Not truncated: the same OS error as before P-3c (the CLI's [IO] text), before the lock. With SESSION.json
-      // unreadable, an uncommitted folder above the seal is not read (the scan stops at the recorded seal).
+      // unreadable, a folder above the seal is not read (the scan stops at the recorded seal): R24-3, its manifest is
+      // over the size bound, so any look at it (the size check, the partial classification, the scan) would refuse the
+      // drive with INVENTORY instead of the OS error.
       const whole = sealedAtTwo(t);
       if (name === 'SESSION.json') {
         writeFileSync(join(whole.vault.drive, 'SESSION.json'), wrongSession(2));
-        mkdirSync(segmentDir(whole.vault.drive, 3));
-        writeFileSync(join(segmentDir(whole.vault.drive, 3), 'events-0001.fvr'), 'TEST ONLY unfinished');
+        oversizedManifest(whole.vault.drive, 3);
       }
       before = tree(whole.vault.drive);
       unreadable(join(whole.vault.drive, name), () => {
@@ -912,6 +929,51 @@ test('an unreadable COPY.json or SESSION.json never hides a rollback; without on
         assert.throws(() => verifySecondCopy(whole.vault.drive, { anchor: whole.sealed.anchor }), { code: 'EACCES' }, name);
       });
       assert.deepEqual(tree(whole.vault.drive), before, `${name}: nothing written`);
+    }
+  });
+
+test('with SESSION.json unreadable the scan stops at the recorded seal, also at genesis and without a register (P-3c R24-3, A2)',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 }, t => {
+    // Genesis (recorded seal 0): a copy that was never sealed, an interrupted first session's SESSION.json and a
+    // segment 1 folder whose manifest is over its bound. The bound is segment 1, so nothing above the seal is read.
+    const fresh = setup(t);
+    fresh.append([event('TEST ONLY one')], true);
+    fresh.init();
+    writeFileSync(join(fresh.drive, 'SESSION.json'), wrongSession(0));
+    oversizedManifest(fresh.drive, 1);
+    let before = tree(fresh.drive);
+    withUnreadable(join(fresh.drive, 'SESSION.json'), () => {
+      assert.throws(() => fresh.session({ recorded: null }), { code: 'EACCES' }, 'genesis');
+    });
+    assert.deepEqual(tree(fresh.drive), before, 'genesis: nothing written');
+    // No register (the CLI's pre-lock check with no register passes no recorded seal and no copy id): the bound is
+    // genesis too, so the sealed folders and the oversized one above them are not read.
+    const { vault } = sealedAtTwo(t);
+    writeFileSync(join(vault.drive, 'SESSION.json'), wrongSession(2));
+    oversizedManifest(vault.drive, 3);
+    before = tree(vault.drive);
+    withUnreadable(join(vault.drive, 'SESSION.json'), () => {
+      assert.throws(() => vault.session({ recorded: undefined, copyId: undefined }), { code: 'EACCES' }, 'no register');
+    });
+    assert.deepEqual(tree(vault.drive), before, 'no register: nothing written');
+  });
+
+test('a deferred COPY.json or SESSION.json read fault comes before a HEAD.json read fault (P-3c R24-3, A4)',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 }, t => {
+    for (const name of ['COPY.json', 'SESSION.json']) {
+      const { vault, sealed } = sealedAtTwo(t);
+      // The HEAD.json fault marker (a regular file over its 128-byte bound), as in the A1 test.
+      writeFileSync(join(vault.drive, 'HEAD.json'), `{"manifest_sha256":"${'0'.repeat(64)}","segment":2${' '.repeat(80)}}`);
+      if (name === 'SESSION.json') writeFileSync(join(vault.drive, 'SESSION.json'), wrongSession(2));
+      const before = tree(vault.drive);
+      withUnreadable(join(vault.drive, name), () => {
+        assert.throws(() => vault.session({ recorded: sealed.head }), { code: 'EACCES' }, name);
+        assert.throws(() => verifySecondCopy(vault.drive, { workingVault: vault.working, recorded: sealed.head, copyId: ID }),
+          { code: 'EACCES' }, name);
+      });
+      assert.deepEqual(tree(vault.drive), before, `${name}: nothing written`);
+      // With the deferred fault gone, the HEAD read fault is what remains.
+      assert.throws(() => vault.session({ recorded: sealed.head }), { code: 'COPY_VERIFY_FAILED', reason: 'HEAD' }, name);
     }
   });
 
