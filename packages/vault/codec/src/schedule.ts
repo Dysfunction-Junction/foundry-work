@@ -265,13 +265,17 @@ function removeIfPresent(path: string): boolean {
 }
 
 /**
- * Lines of the current crontab, or `undefined` when `crontab` cannot be run at all (finding 22). Only exit 1 with
- * "no crontab for" on stderr is a confirmed empty table; any other failure throws, so a later write never replaces
- * a table that could not be read.
+ * Lines of the current crontab, or `undefined` when `crontab` is not installed (finding 22). Only exit 1 with
+ * "no crontab for" on stderr is a confirmed empty table; any other non-zero exit throws. Finding 48: a timed-out or
+ * otherwise failed start keeps its failure and throws too, so it is never read as "no crontab" (a later write must
+ * not replace a table that could not be read); only a missing program is treated as an unavailable scheduler.
  */
 function readCrontab(run: CommandRunner): string[] | undefined {
   const result = run('crontab', ['-l']);
-  if (result.status === null) return undefined;
+  if (result.status === null) {
+    if (result.errorCode === 'ENOENT') return undefined;
+    throw new SecondCopyError('SCHEDULER_FAILED', 'crontab-read');
+  }
   if (result.status === 1 && /no crontab for/iu.test(result.stderr)) return [];
   if (result.status !== 0) throw new SecondCopyError('SCHEDULER_FAILED', 'crontab-read');
   return result.stdout.split('\n').filter(line => line.length > 0);
@@ -421,10 +425,11 @@ function removeSystemdUnits(name: string, env: SchedulerEnvironment, run: Comman
   if (!ok(run('systemctl', ['--user', 'disable', '--now', `${name}.timer`]))) {
     throw new SecondCopyError('SCHEDULER_FAILED', 'systemd-disable');
   }
-  // `is-active` exits 0 only for an active unit.
-  if (ok(run('systemctl', ['--user', 'is-active', '--quiet', `${name}.timer`]))) {
-    throw new SecondCopyError('SCHEDULER_FAILED', 'systemd-still-active');
-  }
+  // `is-active` exits 0 only for an active unit and 3 only for an inactive one. Finding 48: any other non-zero exit,
+  // or a failed start (status null), is "unknown" and is never reported as inactive or removed.
+  const state = run('systemctl', ['--user', 'is-active', '--quiet', `${name}.timer`]);
+  if (state.status === 0) throw new SecondCopyError('SCHEDULER_FAILED', 'systemd-still-active');
+  if (state.status !== 3) throw new SecondCopyError('SCHEDULER_FAILED', 'systemd-state-unknown');
   removeIfPresent(timer);
   removeIfPresent(service);
   run('systemctl', ['--user', 'daemon-reload']);
@@ -438,10 +443,33 @@ function removeCronLine(name: string, run: CommandRunner): boolean {
   return true;
 }
 
+/** True while a systemd unit file or the marked cron line of `name` is still there. */
+function jobStillPresent(name: string, env: SchedulerEnvironment, run: CommandRunner): boolean {
+  const directory = systemdDirectory(env);
+  return statIfPresent(join(directory, `${name}.timer`)) !== undefined
+    || statIfPresent(join(directory, `${name}.service`)) !== undefined
+    || readCrontab(run)?.some(line => line.endsWith(`# ${name}`)) === true;
+}
+
+/**
+ * Remove both Linux methods (finding 48). Both are attempted even when the first one fails, so a stale systemd unit
+ * never keeps a live cron line in place; then any job still present is reported, never reported as removed.
+ */
 function removeLinux(name: string, env: SchedulerEnvironment, run: CommandRunner): SchedulerMethod[] {
   const removed: SchedulerMethod[] = [];
-  if (removeSystemdUnits(name, env, run)) removed.push('systemd');
-  if (removeCronLine(name, run)) removed.push('cron');
+  let failure: SecondCopyError | undefined;
+  const attempt = (method: SchedulerMethod, work: () => boolean) => {
+    try {
+      if (work()) removed.push(method);
+    } catch (error) {
+      if (!(error instanceof SecondCopyError)) throw error;
+      failure ??= error;
+    }
+  };
+  attempt('systemd', () => removeSystemdUnits(name, env, run));
+  attempt('cron', () => removeCronLine(name, run));
+  if (failure !== undefined) throw failure;
+  if (jobStillPresent(name, env, run)) throw new SecondCopyError('SCHEDULER_FAILED', 'removal-unconfirmed');
   return removed;
 }
 

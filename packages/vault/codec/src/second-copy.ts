@@ -130,16 +130,24 @@ export interface CommandResult {
   status: number | null;
   stdout: string;
   stderr: string;
+  /**
+   * A spawn failure's errno code when the program did not run: `ENOENT` for a missing program, `ETIMEDOUT` for the
+   * runner's timeout (finding 48). Absent when the program ran.
+   */
+  errorCode?: string;
 }
 
 export type CommandRunner = (command: string, args: readonly string[], input?: string) => CommandResult;
 
-/** Runs a program with `shell: false`. A program that cannot be started gives status `null`. */
+/** Runs a program with `shell: false`. A program that cannot be started gives status `null` and its errno code. */
 export const defaultRunner: CommandRunner = (command, args, input) => {
   const result = spawnSync(command, args, {
     shell: false, encoding: 'utf8', windowsHide: true, timeout: 30_000, ...(input === undefined ? {} : { input }),
   });
-  if (result.error) return { status: null, stdout: '', stderr: '' };
+  if (result.error) {
+    const code = (result.error as { code?: unknown }).code;
+    return { status: null, stdout: '', stderr: '', ...(typeof code === 'string' ? { errorCode: code } : {}) };
+  }
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 };
 

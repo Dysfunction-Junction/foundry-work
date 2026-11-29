@@ -20,11 +20,12 @@ function scratch(t) {
 
 /**
  * A fake system. systemd tracks which timers are active; the crontab is kept in memory; Task Scheduler answers the
- * CSV task list. Failure switches: `failEnable`, `failDisable`, `stayActive`, `crontabReadError`, `queryError`.
+ * CSV task list. Failure switches: `failEnable`, `failDisable`, `stayActive`, `isActiveUnknown`,
+ * `crontabReadError`, `crontabSpawnTimeout`, `queryError`.
  */
 function fakeSystem({
   systemd = true, crontab = true, schtasks = true, existingCron = '', failEnable = false, failDisable = false,
-  stayActive = false, crontabReadError = false, queryError = false,
+  stayActive = false, isActiveUnknown = false, crontabReadError = false, crontabSpawnTimeout = false, queryError = false,
 } = {}) {
   const calls = [];
   let table = existingCron;
@@ -44,11 +45,16 @@ function fakeSystem({
         if (failDisable) return { status: 1, stdout: '', stderr: 'TEST ONLY busy' };
         if (!stayActive) active.delete(unit);
       }
-      if (verb === 'is-active') return { status: active.has(unit) ? 0 : 3, stdout: '', stderr: '' };
+      if (verb === 'is-active') {
+        if (isActiveUnknown) return { status: 1, stdout: '', stderr: 'TEST ONLY query failed' };
+        return { status: active.has(unit) ? 0 : 3, stdout: '', stderr: '' };
+      }
       return { status: 0, stdout: '', stderr: '' };
     }
     if (command === 'crontab') {
-      if (!crontab) return { status: null, stdout: '', stderr: '' };
+      // A missing program is ENOENT; a failed start keeps its own error (finding 48).
+      if (!crontab) return { status: null, stdout: '', stderr: '', errorCode: 'ENOENT' };
+      if (crontabSpawnTimeout) return { status: null, stdout: '', stderr: '', errorCode: 'ETIMEDOUT' };
       if (args[0] === '-l') {
         if (crontabReadError) return { status: 1, stdout: '', stderr: 'TEST ONLY cannot open spool' };
         return table ? { status: 0, stdout: table, stderr: '' } : { status: 1, stdout: '', stderr: 'no crontab for test-only' };
@@ -283,6 +289,64 @@ test('the cron line runs the exact argv through a real POSIX shell', { skip: pro
   const result = spawnSync('/bin/sh', ['-c', cronCommand(argv)], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), AWKWARD);
+});
+
+test('a crontab that timed out or failed to start is never read as "no crontab" (finding 48)', t => {
+  const config = scratch(t);
+  const home = join(config, 'home');
+  const system = fakeSystem({ systemd: false, crontabSpawnTimeout: true, existingCron: '0 3 * * * /usr/bin/true # TEST ONLY keep\n' });
+  // Not "no scheduler": the failed start keeps its error, and nothing is written.
+  assert.throws(() => installReminder(job(home), { platform: 'linux', run: system.run, configHome: config }),
+    { code: 'SCHEDULER_FAILED', reason: 'crontab-read' });
+  assert.throws(() => reminderStatus(home, { platform: 'linux', run: system.run, configHome: config }),
+    { code: 'SCHEDULER_FAILED', reason: 'crontab-read' });
+  assert.throws(() => removeReminder(home, { platform: 'linux', run: system.run, configHome: config }),
+    { code: 'SCHEDULER_FAILED', reason: 'crontab-read' });
+  assert.ok(system.calls.every(call => !(call.argv[0] === 'crontab' && call.argv[1] === '-')), 'no crontab write');
+  assert.equal(system.crontab(), '0 3 * * * /usr/bin/true # TEST ONLY keep\n');
+  // A missing program (ENOENT) is still the unavailable scheduler.
+  const missing = fakeSystem({ systemd: false, crontab: false });
+  assert.throws(() => installReminder(job(home), { platform: 'linux', run: missing.run, configHome: config }),
+    { code: 'SCHEDULER_FAILED', reason: 'no-scheduler' });
+});
+
+test('removal reports an unknown timer state as a failure, never as inactive or removed (finding 48)', t => {
+  const config = scratch(t);
+  const home = join(config, 'home');
+  const unitDir = join(config, 'systemd', 'user');
+  const good = fakeSystem();
+  installReminder(job(home), { platform: 'linux', run: good.run, configHome: config });
+  const before = readdirSync(unitDir).sort();
+  // Exit 1 is neither active (0) nor inactive (3): the units stay and the removal fails.
+  const unknown = fakeSystem({ isActiveUnknown: true });
+  assert.throws(() => removeReminder(home, { platform: 'linux', run: unknown.run, configHome: config }),
+    { code: 'SCHEDULER_FAILED', reason: 'systemd-state-unknown' });
+  assert.deepEqual(readdirSync(unitDir).sort(), before);
+  // A spawn error (status null) is unknown too, when it is the state query that failed.
+  const spawnError = (command, args) => (args[1] === 'is-active'
+    ? { status: null, stdout: '', stderr: '' }
+    : command === 'crontab' ? { status: 1, stdout: '', stderr: 'no crontab for test-only' } : { status: 0, stdout: '', stderr: '' });
+  assert.throws(() => removeReminder(home, { platform: 'linux', run: spawnError, configHome: config }),
+    { code: 'SCHEDULER_FAILED', reason: 'systemd-state-unknown' });
+  assert.deepEqual(readdirSync(unitDir).sort(), before);
+});
+
+test('removal attempts both Linux methods and reports the one that failed (finding 48)', t => {
+  const config = scratch(t);
+  const home = join(config, 'home');
+  const unitDir = join(config, 'systemd', 'user');
+  const good = fakeSystem();
+  const set = installReminder(job(home), { platform: 'linux', run: good.run, configHome: config });
+  // A stale systemd unit and a live cron line of the same home: the cron line is still removed when disabling the
+  // timer fails, and the remaining unit is reported.
+  const cronLineOfHome = cronLine(job(home));
+  const failing = fakeSystem({ failDisable: true, existingCron: `${cronLineOfHome}\n` });
+  failing.active.add(`${set.name}.timer`);
+  assert.throws(() => removeReminder(home, { platform: 'linux', run: failing.run, configHome: config }),
+    { code: 'SCHEDULER_FAILED', reason: 'systemd-disable' });
+  assert.ok(failing.calls.some(call => call.argv[0] === 'crontab' && call.argv[1] === '-'), 'the cron line was attempted');
+  assert.equal(failing.crontab().includes(set.name), false, 'the cron line was removed even though systemd failed');
+  assert.deepEqual(readdirSync(unitDir).sort(), [`${set.name}.service`, `${set.name}.timer`], 'the units still need a person');
 });
 
 test('Linux notification: notify-send with explicit argv only when a session bus is reachable', () => {
