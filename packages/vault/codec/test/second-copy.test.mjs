@@ -453,6 +453,86 @@ test('folder presence from the caller\'s inspection is compared once, before the
   assert.equal(readCopyIdentity(created, identity.vaultId), ID);
 });
 
+test('a folder that appeared after the caller\'s check takes the lock path before any state or copy id is compared (P-3c R24-1)', t => {
+  const vault = setup(t);
+  const changed = { code: 'COPY_VERIFY_FAILED', reason: 'CHANGED' };
+  const absent = { state: 'empty', copyId: undefined, present: false };
+  const stop = new Error('TEST ONLY pulled');
+  // A second initializer created the folder, wrote its COPY.json and still holds the drive lock (its run stopped
+  // after the identity write; the lock is then held as that initializer would hold it).
+  for (const copyId of [OTHER, ID]) {
+    const appeared = join(vault.root, `appeared-${copyId.slice(0, 2)}`);
+    assert.throws(() => vault.init(appeared, { copyId, checkpoint: name => { if (name === 'init-after-identity') throw stop; } }),
+      error => error === stop);
+    assert.equal(inspectCopyTarget(vault.working, appeared, { probe: ntfs }).state, 'interrupted');
+    const before = tree(appeared);
+    const release = holdLock(appeared);
+    try {
+      // The CLI saw no folder: COPY_BUSY from the lock, not CHANGED from a comparison before it.
+      assert.throws(() => vault.init(appeared, { expected: absent }), { code: 'COPY_BUSY' }, copyId);
+      assert.throws(() => copyInitRefusal(vault.working, appeared, {
+        probe: ntfs, expected: absent, refusal: new SecondCopyError('COPY_MISMATCH', 'label'),
+      }), { code: 'COPY_BUSY' }, copyId);
+    } finally {
+      release();
+    }
+    assert.deepEqual(tree(appeared), before, `${copyId}: nothing written by the first initializer`);
+    // Once the lock is free, the locked re-inspection decides: the folder is not the empty one the CLI decided on.
+    assert.throws(() => vault.init(appeared, { expected: absent }), changed, copyId);
+    assert.deepEqual(tree(appeared), before, `${copyId}: nothing written`);
+  }
+  // A complete copy of this record that appeared: the lock path too (no no-op before the lock), CHANGED under it.
+  const complete = join(vault.root, 'complete');
+  vault.init(complete);
+  const before = tree(complete);
+  const release = holdLock(complete);
+  try {
+    assert.throws(() => vault.init(complete, { expected: absent }), { code: 'COPY_BUSY' });
+  } finally {
+    release();
+  }
+  assert.throws(() => vault.init(complete, { expected: absent }), changed);
+  assert.deepEqual(tree(complete), before);
+  // An empty folder that appeared while the other initializer holds its lock: COPY_BUSY as before.
+  const emptyHeld = join(vault.root, 'empty-held');
+  mkdirSync(emptyHeld);
+  const releaseEmpty = holdLock(emptyHeld);
+  try {
+    assert.throws(() => vault.init(emptyHeld, { expected: absent }), { code: 'COPY_BUSY' });
+  } finally {
+    releaseEmpty();
+  }
+});
+
+test('a folder seen by any check before mkdirSync and gone at the last one is CHANGED and is not created (P-3c R24-2)', t => {
+  const vault = setup(t);
+  const changed = { code: 'COPY_VERIFY_FAILED', reason: 'CHANGED' };
+  const absent = { state: 'empty', copyId: undefined, present: false };
+  // The CLI saw no folder, the codec's own inspection saw an empty one, and it is removed before the last look.
+  for (const remove of ['afterInspection', 'init-before-create']) {
+    const flicker = join(vault.root, `flicker-${remove}`);
+    mkdirSync(flicker);
+    const gone = () => rmdirSync(flicker);
+    assert.throws(() => vault.init(flicker, {
+      expected: absent,
+      ...(remove === 'afterInspection' ? { afterInspection: gone } : { checkpoint: point => { if (point === remove) gone(); } }),
+    }), changed, remove);
+    assert.equal(existsSync(flicker), false, `${remove}: nothing created`);
+  }
+  // The CLI saw an empty folder that is gone at the codec's inspection: CHANGED, nothing created (B1, unchanged).
+  const vanished = join(vault.root, 'vanished');
+  assert.throws(() => vault.init(vanished, { expected: { state: 'empty', copyId: undefined, present: true } }), changed);
+  assert.equal(existsSync(vanished), false);
+  // No check saw a folder: the empty path creates it.
+  const fresh = join(vault.root, 'fresh');
+  let seenAtCheckpoint;
+  assert.equal(vault.init(fresh, {
+    expected: absent, checkpoint: point => { if (point === 'init-before-create') seenAtCheckpoint = existsSync(fresh); },
+  }).created, true);
+  assert.equal(seenAtCheckpoint, false);
+  assert.equal(readCopyIdentity(fresh, identity.vaultId), ID);
+});
+
 test('a COPY_BUSY lock error stays COPY_BUSY when the folder is gone by the time it is handled (P-3c B2)', t => {
   const vault = setup(t);
   vault.init();

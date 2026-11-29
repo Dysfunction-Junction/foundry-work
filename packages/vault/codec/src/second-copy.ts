@@ -1113,10 +1113,11 @@ export interface InitOptions extends InspectTargetOptions {
    */
   removablePendingCopyId?: string;
   /**
-   * TEST ONLY crash points: `init-after-lock` right after the drive lock is taken (before the folder is inspected
-   * again), `init-after-identity` after `COPY.json` is written, before the vault layout.
+   * TEST ONLY crash points: `init-before-create` right before the last presence look (before the lock and any
+   * `mkdirSync`), `init-after-lock` right after the drive lock is taken (before the folder is inspected again),
+   * `init-after-identity` after `COPY.json` is written, before the vault layout.
    */
-  checkpoint?: (point: 'init-after-lock' | 'init-after-identity') => void;
+  checkpoint?: (point: 'init-before-create' | 'init-after-lock' | 'init-after-identity') => void;
   /** TEST ONLY: runs after the first inspection and before the drive lock is taken (another initializer's gap). */
   afterInspection?: () => void;
 }
@@ -1136,14 +1137,15 @@ export interface CopyInitResult {
 export type ExpectedTarget = { state: CopyTargetState['state']; copyId: string | undefined; present: boolean };
 
 /**
- * P-3c B1 (A-46): the one presence comparison, before the drive lock and before any folder is created. A folder the
- * caller's inspection found that is gone now is `CHANGED`. A folder it did not find that is there now keeps the
+ * P-3c B1, R24-2 (A-46): the last presence look, before the drive lock and before any folder is created. `seen` is
+ * the OR of every earlier observation (the caller's inspection and, in `initSecondCopy`, the codec's own): a folder
+ * that any of them found and that is gone now is `CHANGED`. A folder none of them found that is there now keeps the
  * earlier path (the drive lock, then the locked re-inspection), so another initializer that holds the lock is still
  * `COPY_BUSY`. Returns whether the folder is there.
  */
-function samePresence(target: string, expected: ExpectedTarget): boolean {
+function samePresence(target: string, seen: boolean): boolean {
   const present = statIfPresent(target) !== undefined;
-  if (expected.present && !present) throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+  if (seen && !present) throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
   return present;
 }
 
@@ -1220,14 +1222,15 @@ export interface RefusalOptions extends InspectTargetOptions {
  * inspected again (another state or copy id is `CHANGED`); then the refusal is returned for the caller to throw.
  * Nothing is written apart from the lock's own files, and no folder is created: a missing folder is `CHANGED`, except
  * when the caller's inspection found no folder either (`expected.present` false: there is nothing to lock, and
- * nothing changed), where the refusal is returned at once. P-3c B1: presence is compared once, before the lock
- * (`samePresence`): a folder the caller saw that is gone now is `CHANGED`.
+ * nothing changed), where the refusal is returned at once. P-3c B1, R24-2: presence is compared once, before the
+ * lock (`samePresence`); the caller's inspection is the only earlier observation here, so the lockless refusal is
+ * returned only when it saw no folder and none is there now, and a folder it saw that is gone now is `CHANGED`.
  */
 export function copyInitRefusal(workingVault: string, target: string, options: RefusalOptions): SecondCopyError {
   workingVault = resolve(workingVault);
   target = resolve(target);
   const { expected, refusal, checkpoint, ...inspect } = options;
-  if (!samePresence(target, expected)) return refusal;
+  if (!samePresence(target, expected.present)) return refusal;
   writeProtected(() => {
     const lock = lockExistingTarget(target);
     try {
@@ -1267,11 +1270,17 @@ export function initSecondCopy(workingVault: string, target: string, options: In
     throw error;
   }
   const expected = options.expected ?? { state: first.state, copyId: first.copyId, present: first.present };
-  if (first.state !== expected.state || first.copyId !== expected.copyId) {
+  // P-3c R24-1 (A-46): a folder the caller did not see that is there at this inspection (another initializer created
+  // it) takes the lock path at once: no state or copy-id comparison and no no-op before the lock, so an initializer
+  // that holds the lock is `COPY_BUSY`; the locked re-inspection compares state and copy id with `expected`.
+  const appeared = !expected.present && first.present;
+  if (!appeared && (first.state !== expected.state || first.copyId !== expected.copyId)) {
     throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
   }
+  // R24-2: every observation before the `mkdirSync` (the caller's, this one); any that saw a folder counts.
+  const seen = expected.present || first.present;
   const disk = () => diskRelation(workingVault, target, platform);
-  if (first.state === 'copy' && first.copyId === options.copyId) {
+  if (!appeared && first.state === 'copy' && first.copyId === options.copyId) {
     return { created: false, resumed: true, adoptedFrom: undefined, fileSystem: first.fileSystem, disk: disk() };
   }
   options.afterInspection?.();
@@ -1284,10 +1293,12 @@ export function initSecondCopy(workingVault: string, target: string, options: In
   let inspected = first;
   writeProtected(() => {
     // R23-3: only the empty path with no folder creates it. On every other path the folder must still be there: a
-    // missing one is `CHANGED`, and nothing (no folder, no lock file) is created. P-3c B1: presence is compared once,
-    // here (`samePresence`, before the lock and the `mkdirSync`): a folder the reference inspection found that is gone
-    // now is `CHANGED`, so only a target absent at both checks is created.
-    if (!samePresence(target, expected) && first.state === 'empty') mkdirSync(target, { recursive: true, mode: 0o700 });
+    // missing one is `CHANGED`, and nothing (no folder, no lock file) is created. P-3c B1, R24-2: presence is compared
+    // once, here (`samePresence`, the last look before the lock and the `mkdirSync`): a folder that the caller's
+    // inspection or this call's own inspection found and that is gone now is `CHANGED`, so only a target that no
+    // observation ever found is created.
+    options.checkpoint?.('init-before-create');
+    if (!samePresence(target, seen) && first.state === 'empty') mkdirSync(target, { recursive: true, mode: 0o700 });
     const lock = lockExistingTarget(target);
     try {
       options.checkpoint?.('init-after-lock');
