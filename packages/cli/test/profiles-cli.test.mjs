@@ -616,3 +616,4 @@ test('C3 (round 2): a mail whose archive label is sensitivity:public is personal
 
 // P-2a (A-48): the erase command tests live in their own module; importing it here runs them under this file.
 await import('./erase-cli.test.mjs');
+await import('./erase-gates.test.mjs');
