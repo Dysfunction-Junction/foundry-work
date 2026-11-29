@@ -2,9 +2,9 @@ import { Buffer } from 'node:buffer';
 import { createHmac, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { check } from './bytes.ts';
+import { check, VaultFormatError } from './bytes.ts';
 import { publishKeyring, syncDirectory } from './keyring-file.ts';
-import { appendKeyringEntries, readKeyring, unlockKeyring, vaultKey } from './keyring.ts';
+import { appendKeyringEntries, destroyKeyringEntries, readKeyring, unlockKeyring, vaultKey } from './keyring.ts';
 import type { KeyringAddition, Unlock } from './keyring.ts';
 import type { UnlockedKeyring } from './record-file.ts';
 
@@ -63,16 +63,41 @@ function deriveId(nk: Buffer, profileKeyId: string, name: string): string {
 }
 
 /**
- * The active profile labelled `profileLabel`. More than one: KEY. None while any destroyed profile entry exists: ERASED
- * (a destroyed profile has no label, so it might be this one). None otherwise: undefined.
+ * A-48 (P-2a): what the caller knows from the vault's `key.destroyed` events (the profiles store derives both sets).
+ * `profiles` holds erased profile labels, `collections` erased collection names (keyring names, `<profile>/...`).
+ * A set that is given replaces the conservative rule below; a caller that passes nothing keeps it.
  */
-function findProfile(entries: Entries, labels: ReadonlyMap<string, string>, profileLabel: string): string | undefined {
+export interface ErasedTargets {
+  readonly profiles?: ReadonlySet<string>;
+  readonly collections?: ReadonlySet<string>;
+}
+
+/**
+ * The active profile labelled `profileLabel`. More than one: KEY.
+ * A label in `erased.profiles`: ERASED, even while its keys are still active (step 1 of an erasure is done, step 2 not
+ * yet: Architecture 5.7, "the importer refuses to bring it back").
+ * None found and no `erased.profiles` given: ERASED while any destroyed profile entry exists (a destroyed profile has no
+ * label, so it might be this one), else undefined. None found with `erased.profiles` given: undefined (a new label).
+ */
+function findProfile(
+  entries: Entries, labels: ReadonlyMap<string, string>, profileLabel: string, erased?: ErasedTargets,
+): string | undefined {
+  check(!erased?.profiles?.has(profileLabel), 'ERASED');
   const matches = entries.filter(entry => entry.kind === 'profile' && entry.state === 'active'
     && labels.get(entry.key_id) === profileLabel);
   check(matches.length <= 1, 'KEY');
   if (matches.length === 1) return matches[0]!.key_id;
-  check(!entries.some(entry => entry.kind === 'profile' && entry.state === 'destroyed'), 'ERASED');
+  if (erased?.profiles === undefined) {
+    check(!entries.some(entry => entry.kind === 'profile' && entry.state === 'destroyed'), 'ERASED');
+  }
   return undefined;
+}
+
+/** A name in `erased.collections`: ERASED (step 1 done; the key may still be active). */
+function refuseErasedNames(names: readonly string[], erased?: ErasedTargets): void {
+  const collections = erased?.collections;
+  if (collections === undefined) return;
+  for (const name of names) check(!collections.has(name), 'ERASED');
 }
 
 /**
@@ -119,11 +144,16 @@ function resolveNames(
  * A-41: make sure the profile labelled `profileLabel` and one collection key per name exist, creating what is missing in
  * ONE atomic keyring publish (one version step). Nothing missing: no write. Returns IDs only, never key bytes. The
  * caller holds the vault's command lock; a concurrent writer makes publishKeyring fail and nothing is retried.
+ * A-48: `erased` (from the vault's `key.destroyed` events) refuses an erased profile or collection with ERASED before
+ * any file read, so no key is created for it; see `findProfile` for the label rule.
  */
 export function ensureCollectionKeys(
   keyringPath: string, vaultId: string, credential: Unlock, profileLabel: string, names: readonly string[],
+  erased?: ErasedTargets,
 ): EnsureCollectionKeysResult {
   const requested = validateRequest(profileLabel, names);
+  check(!erased?.profiles?.has(profileLabel), 'ERASED');
+  refuseErasedNames(requested, erased);
   const previous = readFileSync(keyringPath);
   const ring = readKeyring(previous, vaultId);
   const unlocked = unlockKeyring(ring, credential);
@@ -135,7 +165,7 @@ export function ensureCollectionKeys(
   };
   try {
     const entries = ring.keys;
-    let profileKeyId = findProfile(entries, unlocked.labels, profileLabel);
+    let profileKeyId = findProfile(entries, unlocked.labels, profileLabel, erased);
     const additions: KeyringAddition[] = [];
     if (profileKeyId === undefined) {
       const ids = new Set(entries.map(entry => entry.key_id));
@@ -167,14 +197,161 @@ export function ensureCollectionKeys(
 /**
  * A-41: the ID of the active collection key for `name` in the profile labelled `profileLabel`, or undefined when the
  * profile or the key does not exist yet. Pure: reads no file and does not zero the caller's keys. Destroyed key or
- * erased-profile rule: ERASED. Ambiguous label or broken rule marker: KEY.
+ * erased-profile rule: ERASED. Ambiguous label or broken rule marker: KEY. A-48: `erased` as for ensureCollectionKeys
+ * (an erased profile or collection is ERASED even while its key is still active).
  */
-export function collectionKeyId(unlocked: UnlockedKeyring, profileLabel: string, name: string): string | undefined {
+export function collectionKeyId(
+  unlocked: UnlockedKeyring, profileLabel: string, name: string, erased?: ErasedTargets,
+): string | undefined {
   validText(profileLabel);
   validName(name);
+  refuseErasedNames([name], erased);
   const { keyring, labels, masterKey } = unlocked;
-  const profileKeyId = findProfile(keyring.keys, labels, profileLabel);
+  const profileKeyId = findProfile(keyring.keys, labels, profileLabel, erased);
   if (profileKeyId === undefined) return undefined;
   const { ids, absent } = resolveNames(keyring.keys, masterKey, keyring.vault_id, profileKeyId, [name]);
   return absent.length === 0 ? ids.get(name) : undefined;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A-48 (P-2a): erasure of a profile or a collection by key destruction (Architecture 5.7, step 2).
+
+/** The owner profile. Every erasure event lives under its `system` collection, so it is never erased (A-48). */
+export const OWNER_PROFILE_LABEL = 'me';
+/** The keyring name of every profile's own structure collection (A-43). It goes only with its whole profile. */
+export const SYSTEM_COLLECTION_NAME = 'system';
+
+/**
+ * What to erase: a whole profile (`{ profile }`), or one collection of it (`{ profile, collection }`, where
+ * `collection` is the full keyring and event name, `<profile>/...`, R14).
+ */
+export type ErasureTarget = { readonly profile: string; readonly collection?: string };
+
+export type EraseRefusal = 'owner-profile' | 'system-collection' | 'unknown-target';
+
+/** ERASE_NOT_ALLOWED with a fixed reason (never input text). */
+export class EraseNotAllowedError extends VaultFormatError {
+  readonly reason: EraseRefusal;
+
+  constructor(reason: EraseRefusal) {
+    super('ERASE_NOT_ALLOWED', reason);
+    this.reason = reason;
+  }
+}
+
+/**
+ * Validate a target before any file read. A profile target `me` is refused (`owner-profile`): every erasure event lives
+ * under `me`/`system`, and it must stay readable for ever or the restore rule (Architecture 5.7) breaks. A collection
+ * target `<profile>/system` (or bare `system`) is refused (`system-collection`): a profile's own structure collection
+ * goes only with the whole profile. A collection must start with `<profile>/` and name at least one more segment (KEY).
+ */
+export function assertErasable(target: unknown): asserts target is ErasureTarget {
+  check(target !== null && typeof target === 'object', 'KEY');
+  const { profile, collection } = target as { profile?: unknown; collection?: unknown };
+  validText(profile);
+  if (collection === undefined) {
+    if (profile === OWNER_PROFILE_LABEL) throw new EraseNotAllowedError('owner-profile');
+    return;
+  }
+  validName(collection);
+  if (collection === SYSTEM_COLLECTION_NAME || collection === `${profile}/${SYSTEM_COLLECTION_NAME}`) {
+    throw new EraseNotAllowedError('system-collection');
+  }
+  check(collection.startsWith(`${profile}/`) && collection.length > profile.length + 1, 'KEY');
+}
+
+/**
+ * A-48: the ONLY function that maps an erasure target to the keyring entries to destroy. Every erasure lookup goes
+ * through it.
+ * - Profile target: the active profile key with that label and every collection key whose parent is that profile key
+ *   (its data collections, its `system` collection and the A-41 rule marker), active or already destroyed.
+ * - Collection target: the collection key under the A-41 ID rule for the full name under the active profile key.
+ * Today there is one ID per collection, because no command rotates collection keys. P-2c (rekey) extends this
+ * function to also return every historical ID of the collection (its lineage), so one erasure destroys them all; no
+ * caller may compute erasure IDs any other way.
+ *
+ * Returns [] when no active profile has the label but some destroyed profile entry exists: a destroyed profile has no
+ * label, so the keyring alone cannot say whether this target was already destroyed. The caller decides from the
+ * vault's `key.destroyed` events (step 2 done when the event exists; unknown target otherwise).
+ * Unknown target (no such profile and no destroyed profile at all, or no key for the collection name): ERASE_NOT_ALLOWED
+ * `unknown-target`. Two active profiles with the label, or an entry of another kind or parent under the derived ID: KEY.
+ * Pure: reads no file and does not zero the caller's keys.
+ */
+export function erasureKeyIds(unlocked: UnlockedKeyring, target: ErasureTarget): string[] {
+  assertErasable(target);
+  const { keyring, labels, masterKey } = unlocked;
+  const entries = keyring.keys;
+  const matches = entries.filter(entry => entry.kind === 'profile' && entry.state === 'active'
+    && labels.get(entry.key_id) === target.profile);
+  check(matches.length <= 1, 'KEY');
+  if (matches.length === 0) {
+    if (entries.some(entry => entry.kind === 'profile' && entry.state === 'destroyed')) return [];
+    throw new EraseNotAllowedError('unknown-target');
+  }
+  const profileKeyId = matches[0]!.key_id;
+  if (target.collection === undefined) {
+    return [profileKeyId, ...entries.filter(entry => entry.kind === 'collection' && entry.parent === profileKeyId)
+      .map(entry => entry.key_id)].sort();
+  }
+  const nk = vaultKey(masterKey, keyring.vault_id, ID_LABEL);
+  let id: string;
+  try {
+    id = deriveId(nk, profileKeyId, target.collection);
+  } finally {
+    nk.fill(0);
+  }
+  const entry = entries.find(candidate => candidate.key_id === id);
+  if (!entry) throw new EraseNotAllowedError('unknown-target');
+  check(entry.kind === 'collection' && entry.parent === profileKeyId, 'KEY');
+  return [id];
+}
+
+export interface DestroyErasureKeysResult {
+  /** `erasureKeyIds` of the keyring this call read. */
+  keyIds: string[];
+  /** Entries this call changed from active to destroyed (0: nothing to do, no write). */
+  destroyed: number;
+  /** The keyring version after this call: the new version when it published, else the version it read. */
+  version: number;
+}
+
+let erasureKeysObserver: ((keys: { masterKey: Buffer; keys: readonly Buffer[] }) => void) | undefined;
+
+/** @internal Test-only hook observing the unlocked key buffers of destroyErasureKeys (to check they are zeroed). */
+export function setErasureKeysObserverForTest(
+  observer: ((keys: { masterKey: Buffer; keys: readonly Buffer[] }) => void) | undefined,
+): void {
+  erasureKeysObserver = observer;
+}
+
+/**
+ * A-48, Architecture 5.7 step 2: mark every entry of `erasureKeyIds(current keyring, target)` destroyed in ONE keyring
+ * publish (pending file, fsync, rename, MAC), like `retireIndexKey`. Already destroyed entries are a no-op, so a
+ * repeated call writes nothing. The IDs are recomputed from the keyring read here, so a resumed erasure also destroys
+ * a key created after its `key.destroyed` event. Validation (and the me / system refusals) run before any file read.
+ * Every unlocked key buffer is zeroed before return. The caller holds the vault writer lock.
+ */
+export function destroyErasureKeys(
+  keyringPath: string, vaultId: string, credential: Unlock, target: ErasureTarget,
+): DestroyErasureKeysResult {
+  assertErasable(target);
+  const previous = readFileSync(keyringPath);
+  const ring = readKeyring(previous, vaultId);
+  const unlocked = unlockKeyring(ring, credential);
+  try {
+    erasureKeysObserver?.({ masterKey: unlocked.masterKey, keys: [...unlocked.keys.values()] });
+    const keyIds = erasureKeyIds(unlocked, target);
+    const active = keyIds.filter(id => ring.keys.find(entry => entry.key_id === id)?.state === 'active');
+    const next = destroyKeyringEntries(ring, unlocked.masterKey, active);
+    if (next === undefined) {
+      syncDirectory(dirname(keyringPath));
+      return { keyIds, destroyed: 0, version: ring.version };
+    }
+    publishKeyring(keyringPath, next, previous);
+    return { keyIds, destroyed: active.length, version: ring.version + 1 };
+  } finally {
+    for (const key of unlocked.keys.values()) key.fill(0);
+    unlocked.masterKey.fill(0);
+    unlocked.labels.clear();
+  }
 }

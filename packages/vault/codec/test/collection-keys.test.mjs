@@ -10,10 +10,11 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { getKdfCallCountForTest, resetKdfCallCountForTest } from '../src/keyring.ts';
+import { setErasureKeysObserverForTest } from '../src/collection-keys.ts';
 import { formatRecoveryKey } from '../src/recovery.ts';
 import {
-  collectionKeyId, create, decodeKeyring, decodeRecord, decodeRecoveryKey, encodeKeyring, encodeRecord,
-  ensureCollectionKeys, rekeyAll, unlockVault,
+  collectionKeyId, create, decodeKeyring, decodeRecord, decodeRecoveryKey, destroyErasureKeys, encodeKeyring, encodeRecord,
+  ensureCollectionKeys, erasureKeyIds, rekeyAll, unlockVault,
 } from '../src/index.ts';
 
 const PASSPHRASE = 'TEST ONLY collection keys passphrase';
@@ -346,4 +347,175 @@ test('the same name under two profiles gives two IDs, and two names give two IDs
   assert.deepEqual([...unlocked.labels.values()].sort(), ['me', 'work']);
   assert.equal(collectionKeyId(unlocked, 'work', 'x/2024'), work.keyIds.get('x/2024'));
   assert.equal(collectionKeyId(unlocked, 'work', 'y/2024'), undefined);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// P-2a (A-48): erasureKeyIds, destroyErasureKeys and the erased-label rule. TEST ONLY synthetic labels and names.
+
+/** A keyring with `me` (one data collection) and `partner` (system, two data collections), built without a real KDF. */
+function erasureRing(t) {
+  const ring = buildRing(t, [signing()]);
+  const me = ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'me', ['system', 'me/test-source/2024']);
+  const partner = ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'partner',
+    ['system', 'partner/test-source/2023', 'partner/test-source/2024']);
+  return { ...ring, me, partner };
+}
+
+const stateOf = (ring, id) => parse(ring.path).keys.find(entry => entry.key_id === id)?.state;
+
+test('P-2a erasureKeyIds: a profile target is the profile key and every collection key under it (marker included)', t => {
+  const ring = erasureRing(t);
+  const unlocked = unlock(ring);
+  const P = ring.partner.profileKeyId;
+  const ids = erasureKeyIds(unlocked, { profile: 'partner' });
+  const expected = [P, ...unlocked.keyring.keys.filter(entry => entry.kind === 'collection' && entry.parent === P)
+    .map(entry => entry.key_id)].sort();
+  assert.deepEqual(ids, expected);
+  assert.equal(ids.length, 1 + 1 + 3, 'profile + marker + system + two data collections');
+  assert.ok(ids.includes(expectedId(unlocked.masterKey, ring.vaultId, P, MARKER)));
+  assert.deepEqual(erasureKeyIds(unlocked, { profile: 'partner', collection: 'partner/test-source/2023' }),
+    [ring.partner.keyIds.get('partner/test-source/2023')]);
+  assert.ok(unlocked.masterKey.some(byte => byte !== 0), 'pure: the caller keeps its keys');
+});
+
+test('P-2a destroyErasureKeys (profile): exactly the right entries in one publish; idempotent; the keyring verifies and unlocks', t => {
+  const ring = erasureRing(t);
+  const before = parse(ring.path);
+  const ids = erasureKeyIds(unlock(ring), { profile: 'partner' });
+  const result = destroyErasureKeys(ring.path, ring.vaultId, ring.credential, { profile: 'partner' });
+  assert.deepEqual(result.keyIds, ids);
+  assert.equal(result.destroyed, ids.length);
+  const after = parse(ring.path);
+  assert.equal(after.version, before.version + 1, 'one version step');
+  assert.equal(result.version, after.version);
+  assert.equal(after.keys.length, before.keys.length, 'destroyed entries keep their identity');
+  for (const entry of before.keys) {
+    const now = after.keys.find(key => key.key_id === entry.key_id);
+    if (ids.includes(entry.key_id)) {
+      assert.deepEqual(Object.keys(now).sort(), ['destroyed_at', 'key_id', 'kind', 'parent', 'state', 'wrapped']);
+      assert.deepEqual([now.kind, now.parent, now.state, now.wrapped], [entry.kind, entry.parent, 'destroyed', null]);
+      assert.match(now.destroyed_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/u);
+    } else {
+      assert.equal(JSON.stringify(now), JSON.stringify(entry), 'every other entry is byte-identical');
+    }
+  }
+  assert.deepEqual(after.kdf, before.kdf);
+  assert.deepEqual(after.master, before.master);
+  // The keyring still verifies (MAC) and unlocks; the owner's keys still decrypt.
+  const unlocked = unlock(ring);
+  assert.deepEqual([...unlocked.labels.values()], ['me']);
+  const meId = ring.me.keyIds.get('me/test-source/2024');
+  const plaintext = Buffer.from('TEST ONLY owner record');
+  const record = encodeRecord({ type: 2, keyId: meId, context: 0n }, plaintext, ring.vaultId, unlocked.collectionEncryptionKey(meId));
+  assert.deepEqual(decodeRecord(record, ring.vaultId, unlocked.collectionEncryptionKey(meId)).plaintext, plaintext);
+  assert.throws(() => unlocked.collectionEncryptionKey(ring.partner.keyIds.get('partner/test-source/2024')), { code: 'ERASED' });
+  // A second call finds nothing to destroy and writes nothing.
+  const bytes = readFileSync(ring.path);
+  const again = destroyErasureKeys(ring.path, ring.vaultId, ring.credential, { profile: 'partner' });
+  assert.deepEqual([again.destroyed, again.version, again.keyIds], [0, after.version, []]);
+  assert.deepEqual(readFileSync(ring.path), bytes, 'idempotent: no write');
+  // After the profile key is gone its label is unreadable: the keyring alone returns [] (the caller uses the events).
+  assert.deepEqual(erasureKeyIds(unlock(ring), { profile: 'partner' }), []);
+});
+
+test('P-2a destroyErasureKeys (collection): only that collection key; the profile and its other collections stay active', t => {
+  const ring = erasureRing(t);
+  const target = { profile: 'partner', collection: 'partner/test-source/2023' };
+  const id = ring.partner.keyIds.get('partner/test-source/2023');
+  const result = destroyErasureKeys(ring.path, ring.vaultId, ring.credential, target);
+  assert.deepEqual([result.keyIds, result.destroyed], [[id], 1]);
+  assert.equal(stateOf(ring, id), 'destroyed');
+  assert.equal(stateOf(ring, ring.partner.profileKeyId), 'active');
+  for (const name of ['system', 'partner/test-source/2024']) assert.equal(stateOf(ring, ring.partner.keyIds.get(name)), 'active');
+  const unlocked = unlock(ring);
+  assert.equal(collectionKeyId(unlocked, 'partner', 'partner/test-source/2024'), ring.partner.keyIds.get('partner/test-source/2024'));
+  assert.throws(() => collectionKeyId(unlocked, 'partner', 'partner/test-source/2023'), { code: 'ERASED' });
+  const bytes = readFileSync(ring.path);
+  assert.equal(destroyErasureKeys(ring.path, ring.vaultId, ring.credential, target).destroyed, 0);
+  assert.deepEqual(readFileSync(ring.path), bytes, 'idempotent');
+  assert.deepEqual(erasureKeyIds(unlocked, target), [id], 'a destroyed collection key is still listed');
+});
+
+test('P-2a refusals: me, <profile>/system and unknown targets fail ERASE_NOT_ALLOWED; nothing is written', t => {
+  const ring = erasureRing(t);
+  const refusals = [
+    [{ profile: 'me' }, 'owner-profile'],
+    [{ profile: 'me', collection: 'me/system' }, 'system-collection'],
+    [{ profile: 'partner', collection: 'partner/system' }, 'system-collection'],
+    [{ profile: 'partner', collection: 'system' }, 'system-collection'],
+    [{ profile: 'child' }, 'unknown-target'],
+    [{ profile: 'partner', collection: 'partner/test-source/1999' }, 'unknown-target'],
+  ];
+  for (const [target, reason] of refusals) {
+    assertFailsUnchanged(ring.path, () => destroyErasureKeys(ring.path, ring.vaultId, ring.credential, target),
+      'ERASE_NOT_ALLOWED', JSON.stringify(target));
+    assert.throws(() => destroyErasureKeys(ring.path, ring.vaultId, ring.credential, target), { reason });
+  }
+  // The me / system refusals run before any file read.
+  const missing = join(ring.path, '..', 'missing.json');
+  for (const target of [{ profile: 'me' }, { profile: 'partner', collection: 'partner/system' }]) {
+    assert.throws(() => destroyErasureKeys(missing, ring.vaultId, ring.credential, target), { code: 'ERASE_NOT_ALLOWED' });
+  }
+  // A collection outside its profile or a malformed target is KEY, also before any file read.
+  for (const target of [{ profile: 'partner', collection: 'me/test-source/2024' }, { profile: 'partner', collection: 'partner/' },
+    { profile: '' }, null, { profile: 'partner', collection: 'foundry:x' }]) {
+    assert.throws(() => destroyErasureKeys(missing, ring.vaultId, ring.credential, target), { code: 'KEY' }, JSON.stringify(target));
+  }
+});
+
+test('P-2a destroyErasureKeys zeroes every unlocked key buffer (test hook), on success and on refusal', t => {
+  const ring = erasureRing(t);
+  for (const target of [{ profile: 'partner', collection: 'partner/test-source/2023' }, { profile: 'child' }]) {
+    let seen;
+    setErasureKeysObserverForTest(keys => { seen = keys; });
+    try {
+      try {
+        destroyErasureKeys(ring.path, ring.vaultId, ring.credential, target);
+      } catch (error) {
+        assert.equal(error.code, 'ERASE_NOT_ALLOWED');
+      }
+    } finally {
+      setErasureKeysObserverForTest(undefined);
+    }
+    assert.ok(seen && seen.keys.length > 0, 'the hook saw the unlocked keys');
+    assert.ok(seen.masterKey.every(byte => byte === 0), 'master key zeroed');
+    for (const key of seen.keys) assert.ok(key.every(byte => byte === 0), 'every unwrapped key zeroed');
+  }
+});
+
+test('P-2a erased-label rule: after erasing partner, a new label works with the erased set and partner stays ERASED', t => {
+  const ring = erasureRing(t);
+  destroyErasureKeys(ring.path, ring.vaultId, ring.credential, { profile: 'partner' });
+  const erased = { profiles: new Set(['partner']), collections: new Set() };
+  // Without the set: the conservative rule (any destroyed profile makes an unknown label ERASED).
+  assertFailsUnchanged(ring.path, () => ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'child', ['system']),
+    'ERASED', 'no set given');
+  assert.throws(() => collectionKeyId(unlock(ring), 'child', 'child/test-source/2024'), { code: 'ERASED' });
+  // With the set: `child` is created as today; `partner` is refused.
+  const child = ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'child', ['system'], erased);
+  assert.equal(child.created, 1);
+  assert.equal(collectionKeyId(unlock(ring), 'child', 'system', erased), child.keyIds.get('system'));
+  assert.equal(collectionKeyId(unlock(ring), 'other', 'other/x/2024', erased), undefined);
+  assertFailsUnchanged(ring.path, () => ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'partner', ['system'], erased),
+    'ERASED', 'an erased label stays refused');
+  assert.throws(() => collectionKeyId(unlock(ring), 'partner', 'partner/test-source/2024', erased), { code: 'ERASED' });
+});
+
+test('P-2a step-1 window: an erased profile or collection whose keys are still active is ERASED and gets no key', t => {
+  const ring = erasureRing(t);
+  const profileGone = { profiles: new Set(['partner']) };
+  assertFailsUnchanged(ring.path, () => ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'partner',
+    ['partner/test-source/2025'], profileGone), 'ERASED', 'erased profile, active key');
+  assert.throws(() => collectionKeyId(unlock(ring), 'partner', 'partner/test-source/2024', profileGone), { code: 'ERASED' });
+  const collectionGone = { profiles: new Set(), collections: new Set(['partner/test-source/2023']) };
+  assertFailsUnchanged(ring.path, () => ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'partner',
+    ['partner/test-source/2025', 'partner/test-source/2023'], collectionGone), 'ERASED', 'erased collection in the request');
+  assert.throws(() => collectionKeyId(unlock(ring), 'partner', 'partner/test-source/2023', collectionGone), { code: 'ERASED' });
+  // The refusal runs before any file read; other names of the profile still work.
+  assert.throws(() => ensureCollectionKeys(join(ring.path, '..', 'missing.json'), ring.vaultId, ring.credential, 'partner',
+    ['partner/test-source/2023'], collectionGone), { code: 'ERASED' });
+  assert.equal(collectionKeyId(unlock(ring), 'partner', 'partner/test-source/2024', collectionGone),
+    ring.partner.keyIds.get('partner/test-source/2024'));
+  assert.equal(ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'partner', ['partner/test-source/2025'],
+    collectionGone).created, 1);
 });
