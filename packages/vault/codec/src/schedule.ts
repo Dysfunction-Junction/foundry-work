@@ -461,18 +461,17 @@ function jobStillPresent(name: string, env: SchedulerEnvironment, run: CommandRu
  */
 function removeLinux(name: string, env: SchedulerEnvironment, run: CommandRunner): SchedulerMethod[] {
   const removed: SchedulerMethod[] = [];
-  let failure: SecondCopyError | undefined;
+  let failure: { error: unknown } | undefined;
   const attempt = (method: SchedulerMethod, work: () => boolean) => {
     try {
       if (work()) removed.push(method);
     } catch (error) {
-      if (!(error instanceof SecondCopyError)) throw error;
-      failure ??= error;
+      failure ??= { error };
     }
   };
   attempt('systemd', () => removeSystemdUnits(name, env, run));
   attempt('cron', () => removeCronLine(name, run));
-  if (failure !== undefined) throw failure;
+  if (failure !== undefined) throw failure.error;
   if (jobStillPresent(name, env, run)) throw new SecondCopyError('SCHEDULER_FAILED', 'removal-unconfirmed');
   return removed;
 }

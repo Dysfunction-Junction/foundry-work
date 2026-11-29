@@ -361,6 +361,15 @@ test('removal attempts both Linux methods and reports the one that failed (findi
   assert.ok(failing.calls.some(call => call.argv[0] === 'crontab' && call.argv[1] === '-'), 'the cron line was attempted');
   assert.equal(failing.crontab().includes(set.name), false, 'the cron line was removed even though systemd failed');
   assert.deepEqual(readdirSync(unitDir).sort(), [`${set.name}.service`, `${set.name}.timer`], 'the units still need a person');
+  // Even when crontab write returns 0 without removing the line, the remaining job is reported.
+  const unconfirmedConfig = scratch(t);
+  const unconfirmedHome = join(unconfirmedConfig, 'home');
+  const unconfirmedLine = `${cronLine(job(unconfirmedHome))}\n`;
+  const ignoredWrite = (command, args) => (command === 'crontab' && args[0] === '-l'
+    ? { status: 0, stdout: unconfirmedLine, stderr: '' }
+    : { status: 0, stdout: '', stderr: '' });
+  assert.throws(() => removeReminder(unconfirmedHome, { platform: 'linux', run: ignoredWrite, configHome: unconfirmedConfig }),
+    { code: 'SCHEDULER_FAILED', reason: 'removal-unconfirmed' });
 });
 
 test('Linux notification: notify-send with explicit argv only when a session bus is reachable', () => {
