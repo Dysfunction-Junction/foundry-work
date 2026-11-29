@@ -74,11 +74,25 @@ export { isDefaultCollectionName } from './default-collection.ts';
 
 export { filterItemsForModelPrompt, isPromptEligible } from './prompt-policy.ts';
 
+export { assertErasureTarget, eraseTarget, erasureStatus } from './erasure.ts';
+export type {
+  EraseOptions,
+  EraseResult,
+  ErasureCheckpoint,
+  ErasureCopy,
+  ErasureIndex,
+  ErasureIndexGeneration,
+  ErasureState,
+  ErasureStatusOptions,
+  ErasureTarget,
+} from './erasure.ts';
+
 export {
   addProfile,
   addSensitivityRule,
   assertImportConsent,
   assertProfileVault,
+  erasedTargetsOf,
   hasActiveConsent,
   listCollections,
   listConsents,

@@ -19,7 +19,7 @@ import {
   openVaultReplay,
   VaultWriter,
 } from 'vault';
-import type { Unlock } from 'vault';
+import type { ErasedTargets, Unlock } from 'vault';
 import { ProfileError } from './errors.ts';
 import { PROFILE_IDS } from './types.ts';
 import type {
@@ -97,8 +97,9 @@ function appendSystemEvent(
   credential: Unlock,
   encryptUnderProfile: ProfileId,
   event: Readonly<Record<string, unknown>>,
+  erased?: ErasedTargets,
 ): { sequence: number; createdKey: boolean } {
-  const { sequences, createdKey } = appendSystemEvents(vaultDir, credential, encryptUnderProfile, [event]);
+  const { sequences, createdKey } = appendSystemEvents(vaultDir, credential, encryptUnderProfile, [event], erased);
   return { sequence: sequences[0]!, createdKey };
 }
 
@@ -108,7 +109,27 @@ function appendSystemEvents(
   credential: Unlock,
   encryptUnderProfile: ProfileId,
   events: readonly Readonly<Record<string, unknown>>[],
+  erased?: ErasedTargets,
 ): { sequences: number[]; createdKey: boolean } {
+  return withSystemEventWriter(vaultDir, credential, encryptUnderProfile, (append, createdKey) => (
+    { sequences: append(events), createdKey }
+  ), erased);
+}
+
+/**
+ * Open ONE vault writer session for `<profile>`'s `'system'` collection (its key is created first if missing, with the
+ * A-48 `erased` rule) and run `work` while the writer holds the vault writer lock. `append` stores events in batches of
+ * 1,024 and returns their sequences. Opening the writer first recovers an interrupted earlier append or seal. A-48:
+ * the erasure (`erasure.ts`) runs its steps 1 and 2 inside one such session. The writer and the unlocked keyring copy
+ * are released and zeroed on every path.
+ */
+export function withSystemEventWriter<T>(
+  vaultDir: string,
+  credential: Unlock,
+  encryptUnderProfile: ProfileId,
+  work: (append: (events: readonly Readonly<Record<string, unknown>>[]) => number[], createdKey: boolean) => T,
+  erased?: ErasedTargets,
+): T {
   const { metadataPath, keyringPath } = vaultPaths(vaultDir);
   const vaultId = decodeVaultMetadata(readFileSync(metadataPath)).vault_id;
   const ensured = ensureCollectionKeys(
@@ -117,6 +138,7 @@ function appendSystemEvents(
     credential,
     encryptUnderProfile,
     [SYSTEM_COLLECTION],
+    erased,
   );
   const keyId = ensured.keyIds.get(SYSTEM_COLLECTION);
   if (!keyId) {
@@ -126,19 +148,22 @@ function appendSystemEvents(
   const unlocked = decodeKeyring(readFileSync(keyringPath), credential, vaultId);
   let writer: VaultWriter | undefined;
   try {
-    writer = VaultWriter.open(vaultDir, unlocked);
-    const sequences: number[] = [];
-    for (let start = 0; start < events.length; start += SYSTEM_EVENTS_PER_BATCH) {
-      const slice = events.slice(start, start + SYSTEM_EVENTS_PER_BATCH);
-      const results = writer.appendBatch(slice.map(event => ({ type: 'event' as const, keyId, event })));
-      for (const res of results) {
-        if (!res || res.type !== 'event') {
-          throw new Error('Expected event append result from VaultWriter.');
+    const opened = writer = VaultWriter.open(vaultDir, unlocked);
+    const append = (events: readonly Readonly<Record<string, unknown>>[]): number[] => {
+      const sequences: number[] = [];
+      for (let start = 0; start < events.length; start += SYSTEM_EVENTS_PER_BATCH) {
+        const slice = events.slice(start, start + SYSTEM_EVENTS_PER_BATCH);
+        const results = opened.appendBatch(slice.map(event => ({ type: 'event' as const, keyId, event })));
+        for (const res of results) {
+          if (!res || res.type !== 'event') {
+            throw new Error('Expected event append result from VaultWriter.');
+          }
+          sequences.push(res.sequence);
         }
-        sequences.push(res.sequence);
       }
-    }
-    return { sequences, createdKey: ensured.created > 0 };
+      return sequences;
+    };
+    return work(append, ensured.created > 0);
   } finally {
     try {
       writer?.release();
@@ -146,6 +171,18 @@ function appendSystemEvents(
       clearUnlocked(unlocked);
     }
   }
+}
+
+/**
+ * The A-48 erased sets of a replayed state, in the codec's `ErasedTargets` shape. The profile set is given only when
+ * the `key.destroyed` events account for every destroyed profile entry in the keyring. A destroyed profile key that no
+ * event explains (written by something other than `eraseTarget`) leaves its label unknown, so the codec's conservative
+ * rule stays in force (an unknown label is ERASED) and the set is left out.
+ */
+export function erasedTargetsOf(state: VaultProfileState): ErasedTargets {
+  return state.destroyedProfileCount <= state.erasedProfiles.size
+    ? { profiles: state.erasedProfiles, collections: state.erasedCollections }
+    : { collections: state.erasedCollections };
 }
 
 function inferProfileFromCollection(collection: string): ProfileId | undefined {
@@ -213,6 +250,7 @@ export function loadVaultProfileState(
   }
 
   const erasedProfiles = new Set<ProfileId>();
+  const erasedCollections = new Set<string>();
   const activeConsents = new Map<ConsentSubjectProfileId, ConsentRecord>();
   const consentHistory: ConsentRecord[] = [];
   // P-1 fix round 1 (item 14): event sequence -> position in `consentHistory`, so replay stays linear.
@@ -346,6 +384,10 @@ export function loadVaultProfileState(
         }
       } else if (kind === 'key.destroyed') {
         const targetProfile = body?.profile;
+        // A-48: a collection erasure names only `collection` (its full `<profile>/...` name), never `profile`.
+        if (targetProfile === undefined && typeof body?.collection === 'string' && validateCollectionName(body.collection)) {
+          erasedCollections.add(body.collection);
+        }
         if (isProfileId(targetProfile)) {
           erasedProfiles.add(targetProfile);
           profilesMap.delete(targetProfile);
@@ -493,6 +535,8 @@ export function loadVaultProfileState(
     collections: orderedCollections,
     sensitivityRules: allSensitivityRules,
     destroyedProfileCount,
+    erasedProfiles,
+    erasedCollections,
     skippedEvents,
     lastEventSeq,
     preProfileItemEvents,
@@ -576,6 +620,8 @@ export function addProfile(
   // clears this profile's earlier scoped rules. Omitting the field keeps them (they are carried over above).
   if (suppliedRules !== undefined || effectiveRules.length > 0) body.sensitivity_rules = effectiveRules;
 
+  // A-48: the erased sets replace the codec's conservative label rule, so a new profile can be added after another
+  // one was erased; an erased profile itself stays refused (ERASED).
   const appended = appendSystemEvent(vaultDir, credential, profile, {
     ts,
     kind: 'profile.created',
@@ -583,7 +629,7 @@ export function addProfile(
     collection: SYSTEM_COLLECTION,
     sensitivity: profile === 'child' ? 'child' : 'personal',
     body,
-  });
+  }, erasedTargetsOf(current));
 
   return {
     profile,
@@ -868,6 +914,8 @@ export function addSensitivityRule(
   const rule = assertUserSensitivityRule(ruleInput);
   const targetProfile: ProfileId = rule.profile ?? OWNER_PROFILE;
   const ts = formatUtcTimestamp(options.now?.() ?? new Date());
+  // A-48: a rule for a profile other than `me` may create that profile's key; the erased sets decide (one replay).
+  const erased = targetProfile === OWNER_PROFILE ? undefined : erasedTargetsOf(loadVaultProfileState(vaultDir, credential));
 
   const appended = appendSystemEvent(vaultDir, credential, targetProfile, {
     ts,
@@ -879,7 +927,7 @@ export function addSensitivityRule(
       target_kind: 'sensitivity_rule',
       rule,
     },
-  });
+  }, erased);
 
   return { rule, ts, eventSeq: appended.sequence };
 }

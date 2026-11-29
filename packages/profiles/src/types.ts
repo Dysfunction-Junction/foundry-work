@@ -115,6 +115,13 @@ export interface VaultProfileState {
    */
   readonly sensitivityRules: readonly UserSensitivityRule[];
   readonly destroyedProfileCount: number;
+  /**
+   * A-48 (P-2a): profiles named by a `key.destroyed` event (body `{ profile }`). Hidden from the moment the event exists
+   * (Architecture 5.7 step 1), also while their keys are still active; passed to the codec's erased-label rule.
+   */
+  readonly erasedProfiles: ReadonlySet<ProfileId>;
+  /** A-48 (P-2a): collections named by a `key.destroyed` event (body `{ collection }`, the full `<profile>/...` name). */
+  readonly erasedCollections: ReadonlySet<string>;
   readonly skippedEvents: number;
   readonly lastEventSeq: number;
   /**

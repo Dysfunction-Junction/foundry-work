@@ -384,6 +384,35 @@ function withCapture<T>(opts: IndexStoreOptions, work: (ctx: Context, input: Cap
   });
 }
 
+/** The published state of an index folder's generation catalog (opaque key IDs and the replay stamp's last event). */
+export interface IndexGeneration {
+  active: string | null;
+  staged: string | null;
+  retiring: string | null;
+  lastSeq: number;
+}
+
+/**
+ * A-48 (P-2a): read the generation catalog of `directory` read-only, without a key and without the writer lock, for an
+ * erasure's derived step-3 state. Undefined when the folder or its catalog does not exist yet. A catalog of another
+ * vault is CONFIG.
+ */
+export function readIndexGeneration(directory: string, vaultId: string): IndexGeneration | undefined {
+  const path = join(resolve(directory), 'generations.sqlite');
+  if (!existsSync(path)) return undefined;
+  const catalog = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
+  try {
+    if (!catalog.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog'").get()) return undefined;
+    const row = catalog.prepare('SELECT 1 FROM catalog WHERE singleton=1').get();
+    if (!row) return undefined;
+    const state = readCatalog(catalog);
+    if (state.vault_id !== vaultId) throw new IndexError('CONFIG', 'Index directory belongs to a different vault or adapter.');
+    return { active: state.active, staged: state.staged, retiring: state.retiring, lastSeq: state.last_seq };
+  } finally {
+    catalog.close();
+  }
+}
+
 export function updateIndex(options: IndexStoreOptions): ProjectionResult {
   return withCapture(options, updateLocked);
 }
