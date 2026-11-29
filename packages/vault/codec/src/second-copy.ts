@@ -130,16 +130,24 @@ export interface CommandResult {
   status: number | null;
   stdout: string;
   stderr: string;
+  /**
+   * A spawn failure's errno code when the program did not run: `ENOENT` for a missing program, `ETIMEDOUT` for the
+   * runner's timeout (finding 48). Absent when the program ran.
+   */
+  errorCode?: string;
 }
 
 export type CommandRunner = (command: string, args: readonly string[], input?: string) => CommandResult;
 
-/** Runs a program with `shell: false`. A program that cannot be started gives status `null`. */
+/** Runs a program with `shell: false`. A program that cannot be started gives status `null` and its errno code. */
 export const defaultRunner: CommandRunner = (command, args, input) => {
   const result = spawnSync(command, args, {
     shell: false, encoding: 'utf8', windowsHide: true, timeout: 30_000, ...(input === undefined ? {} : { input }),
   });
-  if (result.error) return { status: null, stdout: '', stderr: '' };
+  if (result.error) {
+    const code = (result.error as { code?: unknown }).code;
+    return { status: null, stdout: '', stderr: '', ...(typeof code === 'string' ? { errorCode: code } : {}) };
+  }
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 };
 
@@ -1384,12 +1392,17 @@ export interface SessionReport {
 
 const KEYRING_ENTRY = /^keyring\.json(?:\.lock\.sqlite(?:-journal|-wal|-shm)?|\.pending-[0-9a-f]{32})?$/u;
 
-/** Every entry of the drive's `keyring/` folder must be a regular file with a name a keyring writer uses. */
+/**
+ * Every entry of the drive's `keyring/` folder must be a regular file with a name a keyring writer uses. The count is
+ * checked first (39), as for a committed segment, so an over-cap folder is `TOO_MANY_ENTRIES` even when a malformed
+ * entry comes before the cap.
+ */
 function checkDriveKeyring(target: string): void {
   const folder = join(target, 'keyring');
   const stat = statIfPresent(folder);
   if (!stat) return;
   check(stat.isDirectory(), 'INVENTORY');
+  eachSegmentEntry(folder, () => {});
   eachSegmentEntry(folder, entry => check(entry.isFile() && KEYRING_ENTRY.test(entry.name), 'INVENTORY'));
 }
 
@@ -1409,12 +1422,16 @@ function segmentFolders(target: string): number[] {
   return numbers.sort((a, b) => a - b);
 }
 
-/** The highest segment folder when it has no manifest. Its contents must be what an interrupted copy leaves. */
+/**
+ * The highest segment folder when it has no manifest. Its contents must be what an interrupted copy leaves. The count
+ * is checked first (39), so an over-cap folder is `TOO_MANY_ENTRIES` even when a malformed entry comes before the cap.
+ */
 function findPartialSegment(target: string, folders: readonly number[]): number | undefined {
   const last = folders.at(-1);
   if (last === undefined) return undefined;
   const folder = join(target, 'segments', segmentName(last));
   if (statIfPresent(join(folder, MANIFEST))) return undefined;
+  eachSegmentEntry(folder, () => {});
   eachSegmentEntry(folder, entry => {
     const allowed = entry.isFile() && (entry.name === SIGNATURE || entry.name === MANIFEST_PENDING
       || /^(?:events|pack)-[0-9]{4,16}\.fvr$/u.test(entry.name));
@@ -1425,8 +1442,13 @@ function findPartialSegment(target: string, folders: readonly number[]): number 
 
 const SEGMENT_ENTRY = /^(?:MANIFEST\.json(?:\.pending)?|MANIFEST\.sig|(?:events|pack)-[0-9]{4,16}\.fvr)$/u;
 
-/** An uncommitted segment folder may hold only regular files with the names a copy writes (it is never read). */
+/**
+ * An uncommitted segment folder may hold only regular files with the names a copy writes (it is never read). The
+ * count is checked first (39), so an over-cap folder is `TOO_MANY_ENTRIES` even when a malformed entry comes before
+ * the cap.
+ */
 function checkUncommitted(folder: string): void {
+  eachSegmentEntry(folder, () => {});
   eachSegmentEntry(folder, entry => check(entry.isFile() && SEGMENT_ENTRY.test(entry.name), 'INVENTORY'));
 }
 

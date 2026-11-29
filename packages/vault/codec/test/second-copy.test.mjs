@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { verifyVault, VaultWriter } from '../src/index.ts';
 import {
-  addCopyRecord, COPY_REGISTERED, COPY_SEALED, copyInitRefusal, copyRegisteredBody, copyRegisterStatus, copySealedBody, diskRelation,
+  addCopyRecord, checkSecondCopySession, COPY_REGISTERED, COPY_SEALED, copyInitRefusal, copyRegisteredBody, copyRegisterStatus, copySealedBody, diskRelation,
   emptyRegister, fsutilType, initSecondCopy, inspectCopyTarget, loadCopyRegister, MAX_REGISTER_BYTES, mountInfoType,
   openSecondCopySession, pathInside, probeFileSystem, readCopyIdentity, readCopyRegister, recordSeal, registerFromEvents,
   MAX_ROOT_ENTRIES, MAX_SEGMENT_ENTRIES, replayCopyRegister, SecondCopyError, selectCopy, setLockErrorHookForTest,
@@ -947,13 +947,15 @@ test('with SESSION.json unreadable the scan stops at the recorded seal, also at 
     });
     assert.deepEqual(tree(fresh.drive), before, 'genesis: nothing written');
     // No register (the CLI's pre-lock check with no register passes no recorded seal and no copy id): the bound is
-    // genesis too, so the sealed folders and the oversized one above them are not read.
+    // genesis too, so the sealed folders and segment 1's oversized manifest are not read. The oversized manifest is
+    // at segment 1 (not above the published head), so a regression that bounded the scan at the drive's published
+    // HEAD (segment 2) instead of the recorded seal would read it and give INVENTORY instead of the OS error (R24-3).
     const { vault } = sealedAtTwo(t);
     writeFileSync(join(vault.drive, 'SESSION.json'), wrongSession(2));
-    oversizedManifest(vault.drive, 3);
+    oversizedManifest(vault.drive, 1);
     before = tree(vault.drive);
     withUnreadable(join(vault.drive, 'SESSION.json'), () => {
-      assert.throws(() => vault.session({ recorded: undefined, copyId: undefined }), { code: 'EACCES' }, 'no register');
+      assert.throws(() => checkSecondCopySession(vault.working, vault.drive, { probe: ntfs, recorded: null }), { code: 'EACCES' }, 'no register');
     });
     assert.deepEqual(tree(vault.drive), before, 'no register: nothing written');
   });
@@ -1310,6 +1312,40 @@ test('a drive folder with more entries than a valid one can hold stops with a fi
   before = tree(committed.drive);
   assert.throws(() => committed.session(), tooMany);
   assert.deepEqual(tree(committed.drive), before);
+});
+
+test('an over-cap keyring, partial or uncommitted folder is TOO_MANY_ENTRIES before any entry is validated (39)', t => {
+  const tooMany = { code: 'COPY_VERIFY_FAILED', reason: 'TOO_MANY_ENTRIES' };
+  const fill = (folder, count, name) => {
+    for (let n = readdirSync(folder).length; n < count; n++) writeFileSync(join(folder, name(n)), 'TEST ONLY');
+  };
+  // A cap one above every folder that is already there, so only the folder under test is over it.
+  const overCap = (...folders) => {
+    const cap = Math.max(...folders.map(folder => readdirSync(folder).length)) + 1;
+    setSegmentEntryCapForTest(cap);
+    return cap;
+  };
+  t.after(() => setSegmentEntryCapForTest(undefined));
+  // (1) The drive's keyring folder: its valid file stays, and enough malformed ones are added to pass the cap. A
+  // malformed entry comes before the cap however the file system orders the entries (only one name is valid).
+  const keyring = sealedAtTwo(t);
+  let cap = overCap(join(keyring.vault.drive, 'keyring'), segmentDir(keyring.vault.drive, 1), segmentDir(keyring.vault.drive, 2));
+  fill(join(keyring.vault.drive, 'keyring'), cap + 1, n => `000-TEST-ONLY-${n}`);
+  assert.throws(() => verifySecondCopy(keyring.vault.drive, { anchor: keyring.sealed.anchor }), tooMany, 'keyring');
+  // (2) A legacy partial segment (the highest folder, no manifest): every entry is malformed.
+  const partial = sealedAtTwo(t);
+  cap = overCap(join(partial.vault.drive, 'keyring'), segmentDir(partial.vault.drive, 1), segmentDir(partial.vault.drive, 2));
+  mkdirSync(segmentDir(partial.vault.drive, 3));
+  fill(segmentDir(partial.vault.drive, 3), cap + 1, n => `TEST-ONLY-${n}`);
+  assert.throws(() => verifySecondCopy(partial.vault.drive, { anchor: partial.sealed.anchor }), tooMany, 'partial');
+  // (3) An uncommitted segment folder after the session's verified base: every entry is malformed.
+  const uncommitted = sealedAtTwo(t);
+  cap = overCap(join(uncommitted.vault.drive, 'keyring'), segmentDir(uncommitted.vault.drive, 1), segmentDir(uncommitted.vault.drive, 2));
+  writeFileSync(join(uncommitted.vault.drive, 'SESSION.json'),
+    `{"format":"foundry-copy-session/1","manifest_sha256":"${uncommitted.sealed.head.hash}","segment":2}`);
+  mkdirSync(segmentDir(uncommitted.vault.drive, 3));
+  fill(segmentDir(uncommitted.vault.drive, 3), cap + 1, n => `TEST-ONLY-${n}`);
+  assert.throws(() => verifySecondCopy(uncommitted.vault.drive, { anchor: uncommitted.sealed.anchor }), tooMany, 'uncommitted');
 });
 
 test('a short or stale pending head is discarded and HEAD.json is rebuilt from the verified chain', t => {

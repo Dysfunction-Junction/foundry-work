@@ -227,9 +227,12 @@ export function systemdUnits(job: ReminderJob): { service: string; timer: string
 }
 
 /**
- * A cron-safe form of an argv (finding 27): `printf '<bytes>' | xargs -0 env --`. Every byte outside
- * `[A-Za-z0-9/._-]` is a three-digit octal escape, and each argument ends with `\000`. So the crontab line holds no
- * `%` (cron turns it into a newline), no quote, no newline and no shell character, yet it round-trips any path.
+ * A cron-safe form of an argv (finding 27): `printf '<bytes>' | xargs -0 sh -c 'exec "$@"' f`. Every
+ * byte outside `[A-Za-z0-9/._-]` is a three-digit octal escape, and each argument ends with `\000`. So the encoded
+ * argv payload (the text inside `printf '...'`) holds no quote, no `%`, no newline and no shell character, yet it
+ * round-trips any path. The fixed wrapper around it does hold quotes and shell characters (`'`, `"`, `|`, `$@`), but
+ * the full command holds no literal `%` (cron turns it into a newline) and no newline (R25-5). Finding 49: the decoded argv is run directly (`exec "$@"`), because `env --` read an absolute path that
+ * contains `=` as an environment assignment; here `=` has no special meaning.
  */
 export function cronCommand(argv: readonly string[]): string {
   let format = '';
@@ -241,12 +244,28 @@ export function cronCommand(argv: readonly string[]): string {
     }
     format += '\\000';
   }
-  return `printf '${format}' | xargs -0 env --`;
+  // `sh -c 'exec "$@"' f`: `$0` is the fixed one-letter name (R25-3, short to leave room under the cron limit) and
+  // `$@` is the whole decoded argv, so its first word is the program. (A bare `xargs -0` would run `echo` instead.)
+  return `printf '${format}' | xargs -0 sh -c 'exec "$@"' f`;
 }
 
 export function cronLine(job: ReminderJob): string {
   assertCadenceScheduled(job.cadence);
   return `@${job.cadence} ${cronCommand([job.node, ...reminderArgs(job)])} # ${reminderName(job.home, 'linux')}`;
+}
+
+/**
+ * The longest cron command field, in bytes (R25-3): "The maximum permitted length for the command field is 998
+ * characters." (Debian crontab(5), cron 3.0pl1-214). The command field is everything after the `@cadence` word up to
+ * the end of the line, so it includes the ` # <job name>` marker; cron counts C characters, which are UTF-8 bytes here.
+ */
+export const CRON_COMMAND_MAX = 998;
+
+/** Refuse a cron line whose command field is over `CRON_COMMAND_MAX` (only where cron is the method written). */
+function assertCronLineFits(line: string): void {
+  if (Buffer.from(line.slice(line.indexOf(' ') + 1), 'utf8').length > CRON_COMMAND_MAX) {
+    throw new SecondCopyError('SCHEDULER_FAILED', 'cron-line-too-long');
+  }
 }
 
 function systemdDirectory(env: SchedulerEnvironment): string {
@@ -265,13 +284,17 @@ function removeIfPresent(path: string): boolean {
 }
 
 /**
- * Lines of the current crontab, or `undefined` when `crontab` cannot be run at all (finding 22). Only exit 1 with
- * "no crontab for" on stderr is a confirmed empty table; any other failure throws, so a later write never replaces
- * a table that could not be read.
+ * Lines of the current crontab, or `undefined` when `crontab` is not installed (finding 22). Only exit 1 with
+ * "no crontab for" on stderr is a confirmed empty table; any other non-zero exit throws. Finding 48: a timed-out or
+ * otherwise failed start keeps its failure and throws too, so it is never read as "no crontab" (a later write must
+ * not replace a table that could not be read); only a missing program is treated as an unavailable scheduler.
  */
 function readCrontab(run: CommandRunner): string[] | undefined {
   const result = run('crontab', ['-l']);
-  if (result.status === null) return undefined;
+  if (result.status === null) {
+    if (result.errorCode === 'ENOENT') return undefined;
+    throw new SecondCopyError('SCHEDULER_FAILED', 'crontab-read');
+  }
   if (result.status === 1 && /no crontab for/iu.test(result.stderr)) return [];
   if (result.status !== 0) throw new SecondCopyError('SCHEDULER_FAILED', 'crontab-read');
   return result.stdout.split('\n').filter(line => line.length > 0);
@@ -355,7 +378,9 @@ export function installReminder(job: ReminderJob, env: SchedulerEnvironment): Re
       throw new SecondCopyError('SCHEDULER_FAILED', 'systemd');
     }
   }
-  // No usable user systemd (for example a container or a session without a user manager): crontab.
+  // No usable user systemd (for example a container or a session without a user manager): crontab. An over-long
+  // line is refused here, before the crontab is read or written and before any systemd unit is removed (R25-3).
+  assertCronLineFits(line);
   const lines = readCrontab(run);
   if (lines === undefined) throw new SecondCopyError('SCHEDULER_FAILED', 'no-scheduler');
   writeCrontab(run, [...lines.filter(entry => !entry.endsWith(`# ${name}`)), line]);
@@ -421,27 +446,108 @@ function removeSystemdUnits(name: string, env: SchedulerEnvironment, run: Comman
   if (!ok(run('systemctl', ['--user', 'disable', '--now', `${name}.timer`]))) {
     throw new SecondCopyError('SCHEDULER_FAILED', 'systemd-disable');
   }
-  // `is-active` exits 0 only for an active unit.
-  if (ok(run('systemctl', ['--user', 'is-active', '--quiet', `${name}.timer`]))) {
-    throw new SecondCopyError('SCHEDULER_FAILED', 'systemd-still-active');
-  }
+  // `is-active` exits 0 only for an active unit and 3 only for an inactive one. Finding 48: any other non-zero exit,
+  // or a failed start (status null), is "unknown" and is never reported as inactive or removed.
+  const state = run('systemctl', ['--user', 'is-active', '--quiet', `${name}.timer`]);
+  if (state.status === 0) throw new SecondCopyError('SCHEDULER_FAILED', 'systemd-still-active');
+  if (state.status !== 3) throw new SecondCopyError('SCHEDULER_FAILED', 'systemd-state-unknown');
   removeIfPresent(timer);
   removeIfPresent(service);
   run('systemctl', ['--user', 'daemon-reload']);
   return true;
 }
 
-function removeCronLine(name: string, run: CommandRunner): boolean {
+/**
+ * Remove the marked cron line of `name`. `seen.found` is set when the table held the line and `seen.written` just
+ * before the `crontab -` write, so a caller knows a write was attempted even when it then failed (R25-1).
+ */
+function removeCronLine(name: string, run: CommandRunner, seen?: { found: boolean; written: boolean }): boolean {
   const lines = readCrontab(run);
   if (lines === undefined || !lines.some(line => line.endsWith(`# ${name}`))) return false;
+  if (seen) {
+    seen.found = true;
+    seen.written = true;
+  }
   writeCrontab(run, lines.filter(line => !line.endsWith(`# ${name}`)));
   return true;
 }
 
+/**
+ * The state of one Linux method after a removal (R25-1): `removed` (there before, gone now), `absent` (never there),
+ * `remains` (still there) or `unconfirmed` (could not be read back).
+ */
+export type ReminderRemovalState = 'removed' | 'absent' | 'remains' | 'unconfirmed';
+
+export interface ReminderRemoval {
+  systemd: ReminderRemovalState;
+  cron: ReminderRemovalState;
+}
+
+/**
+ * A Linux removal that did not end with both methods `removed` or `absent` (R25-1). The code stays
+ * `SCHEDULER_FAILED` and the `name` stays `SecondCopyError`, so every existing caller maps it as before; `removal`
+ * says which job remains or could not be confirmed, so the CLI can reconcile the register (R25-2).
+ */
+export class ReminderRemovalError extends SecondCopyError {
+  readonly removal: Readonly<ReminderRemoval>;
+
+  constructor(removal: ReminderRemoval, reason: string) {
+    super('SCHEDULER_FAILED', reason);
+    this.removal = Object.freeze({ ...removal });
+    this.message = `SCHEDULER_FAILED: ${reason} (systemd: ${removal.systemd}, cron: ${removal.cron})`;
+  }
+}
+
+/**
+ * Remove both Linux methods (findings 48, R25-1). Both are attempted even when the first one fails, so a stale
+ * systemd unit never keeps a live cron line in place. Then each method is read back on its own and given one
+ * `ReminderRemovalState`; the removal succeeds only when both are `removed` or `absent`. The cron readback: the marked
+ * line present is `remains`; a readable table without it is `removed` (it was there before) or `absent`; a failed read
+ * is `unconfirmed`; a missing `crontab` (ENOENT) is `unconfirmed` after a write in this call (the daemon may still hold
+ * the job), else `absent`. Without a config home the systemd units cannot be checked, which is `unconfirmed`.
+ */
 function removeLinux(name: string, env: SchedulerEnvironment, run: CommandRunner): SchedulerMethod[] {
+  const unitPresent = (): boolean | undefined => {
+    if (!env.configHome) return undefined;
+    const directory = systemdDirectory(env);
+    return statIfPresent(join(directory, `${name}.timer`)) !== undefined
+      || statIfPresent(join(directory, `${name}.service`)) !== undefined;
+  };
+  const systemdBefore = unitPresent();
+  const cronSeen = { found: false, written: false };
+  let failure: { error: unknown } | undefined;
+  const attempt = (work: () => unknown) => {
+    try {
+      work();
+    } catch (error) {
+      failure ??= { error };
+    }
+  };
+  attempt(() => removeSystemdUnits(name, env, run));
+  attempt(() => removeCronLine(name, run, cronSeen));
+  // An error that is not a scheduler refusal (for example a file system error deleting a unit) keeps its own error.
+  if (failure !== undefined && !(failure.error instanceof SecondCopyError)) throw failure.error;
+  const systemdAfter = unitPresent();
+  const systemd: ReminderRemovalState = systemdAfter === undefined ? 'unconfirmed'
+    : systemdAfter ? 'remains' : systemdBefore ? 'removed' : 'absent';
+  let cron: ReminderRemovalState;
+  try {
+    const lines = readCrontab(run);
+    if (lines === undefined) cron = cronSeen.written ? 'unconfirmed' : 'absent';
+    else if (lines.some(line => line.endsWith(`# ${name}`))) cron = 'remains';
+    else cron = cronSeen.found ? 'removed' : 'absent';
+  } catch (error) {
+    if (!(error instanceof SecondCopyError)) throw error;
+    cron = 'unconfirmed';
+  }
+  const done = (state: ReminderRemovalState) => state === 'removed' || state === 'absent';
+  if (!done(systemd) || !done(cron)) {
+    const reason = failure !== undefined ? (failure.error as SecondCopyError).reason : undefined;
+    throw new ReminderRemovalError({ systemd, cron }, reason ?? 'removal-unconfirmed');
+  }
   const removed: SchedulerMethod[] = [];
-  if (removeSystemdUnits(name, env, run)) removed.push('systemd');
-  if (removeCronLine(name, run)) removed.push('cron');
+  if (systemd === 'removed') removed.push('systemd');
+  if (cron === 'removed') removed.push('cron');
   return removed;
 }
 
