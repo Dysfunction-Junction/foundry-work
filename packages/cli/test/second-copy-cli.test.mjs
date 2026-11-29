@@ -911,6 +911,71 @@ test('schedule set restores the previous cadence when the scheduler refuses the 
   assert.equal(JSON.parse(readFileSync(join(home, REGISTER_NAME), 'utf8')).cadence, 'monthly');
 });
 
+test('schedule set manual keeps manual when the cron job was removed but its readback timed out (R25-2)', async t => {
+  const dir = scratch(t);
+  const { home } = await initVault(dir);
+  const config = join(dir, 'config');
+  let table = '';
+  let timeout = false;
+  const schedulerRunner = (command, args, input) => {
+    // No user systemd: the reminder is a cron line.
+    if (command === 'systemctl') return { status: 1, stdout: '', stderr: 'TEST ONLY no bus' };
+    if (command === 'crontab') {
+      if (args[0] === '-l') {
+        if (timeout) return { status: null, stdout: '', stderr: '', errorCode: 'ETIMEDOUT' };
+        return table ? { status: 0, stdout: table, stderr: '' } : { status: 1, stdout: '', stderr: 'no crontab for test-only' };
+      }
+      table = input;
+      // The removal's write succeeds; the readback after it times out.
+      if (!table.includes('foundry-vault-reminder-')) timeout = true;
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const hooks = { schedulerRunner, schedulerPlatform: 'linux', schedulerConfigHome: config };
+  const set = await runInline(dir, ['vault', 'schedule', 'set', '--cadence', 'daily', '--vault', home], { hooks });
+  assert.equal(set.code, 0, set.stderr);
+  assert.match(set.stdout, /Reminder installed \(cron, daily\)/u);
+  const manual = await runInline(dir, ['vault', 'schedule', 'set', '--cadence', 'manual', '--vault', home], { hooks });
+  assert.notEqual(manual.code, 0);
+  assert.match(manual.stderr, /\[SCHEDULER_FAILED\]\n$/u);
+  assert.equal(table.includes('foundry-vault-reminder-'), false, 'the cron line is gone');
+  assert.equal(JSON.parse(readFileSync(join(home, REGISTER_NAME), 'utf8')).cadence, 'manual');
+});
+
+test('schedule set manual restores the old cadence when a systemd unit remains (R25-2)', async t => {
+  const dir = scratch(t);
+  const { home } = await initVault(dir);
+  const config = join(dir, 'config');
+  const calls = [];
+  let table = '';
+  let failDisable = false;
+  const schedulerRunner = (command, args, input) => {
+    calls.push([command, ...args]);
+    if (command === 'systemctl') {
+      if (args[1] === 'disable' && failDisable) return { status: 1, stdout: '', stderr: 'TEST ONLY busy' };
+      return { status: args[1] === 'is-active' ? 3 : 0, stdout: '', stderr: '' };
+    }
+    if (command === 'crontab') {
+      if (args[0] === '-l') return table ? { status: 0, stdout: table, stderr: '' } : { status: 1, stdout: '', stderr: 'no crontab for test-only' };
+      table = input;
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const hooks = { schedulerRunner, schedulerPlatform: 'linux', schedulerConfigHome: config };
+  const set = await runInline(dir, ['vault', 'schedule', 'set', '--cadence', 'daily', '--vault', home], { hooks });
+  assert.equal(set.code, 0, set.stderr);
+  const name = calls.find(argv => argv[2] === 'enable')[4].replace(/\.timer$/u, '');
+  // A second, stale reminder of this home as a cron line.
+  table = `@daily /usr/bin/true # ${name}\n`;
+  failDisable = true;
+  const manual = await runInline(dir, ['vault', 'schedule', 'set', '--cadence', 'manual', '--vault', home], { hooks });
+  assert.notEqual(manual.code, 0);
+  assert.match(manual.stderr, /\[SCHEDULER_FAILED\]\n$/u);
+  assert.equal(table.includes(name), false, 'the cron line was removed');
+  assert.equal(existsSync(join(config, 'systemd', 'user', `${name}.timer`)), true, 'the timer remains');
+  assert.equal(JSON.parse(readFileSync(join(home, REGISTER_NAME), 'utf8')).cadence, 'daily');
+});
+
 test('a resumable plain intent with another label: a folder seen and then removed is CHANGED; absent at both checks, the label refusal (P-3c B1)', async t => {
   const dir = scratch(t);
   const { home } = await initVault(dir);

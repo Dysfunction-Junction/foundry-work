@@ -1550,6 +1550,9 @@ async function scheduleCommand(ctx: Context): Promise<void> {
   const path = registerPath(ctx);
   const register = vault.readCopyRegister(path, id);
   // The register is written first and restored if the scheduler change fails, so the two never disagree (finding 28).
+  // One exception (R25-2): for `--cadence manual`, a `ReminderRemovalError` in which no method `remains` (the job is
+  // gone or at least one method could not be confirmed) keeps `manual`, because the old cadence's job may be gone.
+  // When any method `remains`, and for every other error, the old cadence is restored. Either way the error is rethrown.
   vault.writeCopyRegister(path, { ...register, cadence });
   let method: string;
   try {
@@ -1563,7 +1566,9 @@ async function scheduleCommand(ctx: Context): Promise<void> {
       method = installed.method;
     }
   } catch (error) {
-    vault.writeCopyRegister(path, register);
+    const keepManual = cadence === 'manual' && error instanceof vault.ReminderRemovalError
+      && error.removal.systemd !== 'remains' && error.removal.cron !== 'remains';
+    if (!keepManual) vault.writeCopyRegister(path, register);
     throw error;
   }
   if (ctx.request.json) ctx.out({ ok: true, cadence, method });
