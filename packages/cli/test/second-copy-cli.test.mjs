@@ -910,3 +910,31 @@ test('schedule set restores the previous cadence when the scheduler refuses the 
   assert.match(refused.stderr, /\[SCHEDULER_FAILED\]\n$/u);
   assert.equal(JSON.parse(readFileSync(join(home, REGISTER_NAME), 'utf8')).cadence, 'monthly');
 });
+
+test('a resumable plain intent with another label: a folder seen and then removed is CHANGED; absent at both checks, the label refusal (P-3c B1)', async t => {
+  const dir = scratch(t);
+  const { home } = await initVault(dir);
+  // A plain init on an existing empty folder stops after the register write: a live intent bound to the folder.
+  const target = join(dir, 'empty-target');
+  mkdirSync(target);
+  const pulled = await copyInit(dir, home, target, ['--label', 'intent-label'], { secondCopyProbe: ntfs, failCopyInitAfterRegister: true });
+  assert.equal(pulled.code, 2);
+  assert.deepEqual(readdirSync(target), [], 'the folder is still empty');
+  const register = readFileSync(join(home, REGISTER_NAME));
+  const intent = readFileSync(join(home, INIT_INTENT_NAME));
+  // The CLI sees the existing empty folder; it is removed before the refusal is decided: CHANGED, not the label refusal.
+  const vanished = await copyInit(dir, home, target, ['--label', 'other-label'], {
+    secondCopyProbe: ntfs, copyInitBeforeRefusal: () => rmSync(target, { recursive: true }),
+  });
+  assert.equal(vanished.code, 2);
+  assert.match(vanished.stderr, /\(CHANGED\) \[COPY_VERIFY_FAILED\]\n$/u);
+  assert.equal(existsSync(target), false, 'no folder created');
+  // Absent at both checks: the label refusal, without a lock (no folder, no lock file created).
+  const refused = await copyInit(dir, home, target, ['--label', 'other-label']);
+  assert.equal(refused.code, 2);
+  assert.match(refused.stderr, /\[COPY_MISMATCH\]\n$/u);
+  assert.equal(existsSync(target), false, 'no folder, no lock file');
+  // Nothing was registered or written on the working device by either run.
+  assert.deepEqual(readFileSync(join(home, REGISTER_NAME)), register);
+  assert.deepEqual(readFileSync(join(home, INIT_INTENT_NAME)), intent);
+});

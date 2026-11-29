@@ -103,6 +103,14 @@ function nowStamp(now: Date): string {
   return text;
 }
 
+/**
+ * P-3c A2 (A-46): an error the OS reported for a read (EACCES, EIO, ...): it carries a string `code` and is neither a
+ * format fault nor one of this module's own refusals.
+ */
+function osReadError(error: unknown): boolean {
+  return !(error instanceof VaultFormatError) && !(error instanceof SecondCopyError) && typeof errorCode(error) === 'string';
+}
+
 const READ_ONLY_CODES = ['EROFS', 'EACCES', 'EPERM'];
 
 /** Run `work`; a write refused by the medium or its permissions becomes `WRITE_PROTECTED`. */
@@ -1024,6 +1032,8 @@ export interface CopyTargetState {
   state: 'empty' | 'interrupted' | 'copy';
   /** The `copy_id` in the folder's `COPY.json` (undefined when it has none). */
   copyId: string | undefined;
+  /** P-3c B1 (A-46): the folder was there (the inspection's own `lstat`); false only for an absent `empty` target. */
+  present: boolean;
   fileSystem: FileSystemReport;
 }
 
@@ -1046,12 +1056,13 @@ export function inspectCopyTarget(workingVault: string, target: string, options:
   const fileSystem = checkFileSystem((options.probe ?? (path => probeFileSystem(path, options)))(
     canonicalPath(nearestExisting(target), platform)));
   const stat = statIfPresent(target);
-  if (!stat) return { state: 'empty', copyId: undefined, fileSystem };
+  if (!stat) return { state: 'empty', copyId: undefined, present: false, fileSystem };
   if (!stat.isDirectory()) throw new SecondCopyError('TARGET_UNSUITABLE', 'not-a-folder');
+  const present = true;
   // R20-4: no copy root and no init folder holds more than its inventory, so a fuller folder is not empty.
   const entries: FolderEntry[] = [];
   eachEntry(target, MAX_ROOT_ENTRIES, entry => { entries.push(entry); }, () => { throw new SecondCopyError('TARGET_NOT_EMPTY'); });
-  if (entries.length === 0) return { state: 'empty', copyId: undefined, fileSystem };
+  if (entries.length === 0) return { state: 'empty', copyId: undefined, present, fileSystem };
   if (entries.some(entry => entry.name === VAULT_METADATA)) {
     targetMetadata(target, working);
     try {
@@ -1060,22 +1071,22 @@ export function inspectCopyTarget(workingVault: string, target: string, options:
       if (error instanceof VaultFormatError) throw new SecondCopyError('COPY_VERIFY_FAILED', error.code);
       throw error;
     }
-    return { state: 'copy', copyId: readCopyIdentity(target, working.vault_id), fileSystem };
+    return { state: 'copy', copyId: readCopyIdentity(target, working.vault_id), present, fileSystem };
   }
   const own = entries.every(entry => (entry.isFile() && INIT_FILES.includes(entry.name))
     || (entry.isDirectory() && entry.name === 'segments' && emptyFolder(join(target, 'segments'))));
   if (!own) throw new SecondCopyError('TARGET_NOT_EMPTY');
   const copyId = readCopyIdentity(target, working.vault_id);
-  if (copyId !== undefined) return { state: 'interrupted', copyId, fileSystem };
+  if (copyId !== undefined) return { state: 'interrupted', copyId, present, fileSystem };
   // A-45: `copy init` takes the drive lock before `COPY.json` exists, so its lock files (regular files only) can be
   // all that a crash leaves; they do not make the folder non-empty.
   const rest = entries.filter(entry => !(entry.isFile() && LOCK_FILES.includes(entry.name)));
-  if (rest.length === 0) return { state: 'empty', copyId: undefined, fileSystem };
+  if (rest.length === 0) return { state: 'empty', copyId: undefined, present, fileSystem };
   // `COPY.json` is written first, so without it only its own pending file can be Foundry's: and only when this
   // device's live init intent for this target expects it (R21-3a, 37). Any other one is left in place.
   if (rest.every(entry => entry.name === COPY_IDENTITY_PENDING)) {
     if (pendingIdentity(target, working.vault_id, options.ownPendingCopyId) === 'ours') {
-      return { state: 'empty', copyId: undefined, fileSystem };
+      return { state: 'empty', copyId: undefined, present, fileSystem };
     }
     throw new SecondCopyError('TARGET_NOT_EMPTY', 'pending-identity');
   }
@@ -1091,8 +1102,10 @@ export interface InitOptions extends InspectTargetOptions {
    * A-45: what the caller's own inspection of the folder found (the CLI's, made before it wrote its intent and
    * register). Under the drive lock the folder is inspected again; another state or copy id is `COPY_VERIFY_FAILED
    * CHANGED` before anything is written. Without it, this call's own inspection before the lock is the reference.
+   * P-3c B1: `present` (whether that inspection found the folder) is compared once, before the lock and before any
+   * folder is created.
    */
-  expected?: { state: CopyTargetState['state']; copyId: string | undefined };
+  expected?: ExpectedTarget;
   /**
    * A-45 (37): the copy id whose `COPY.json.pending` this call may remove (the CLI sets it only when the record it
    * finishes is its live intent's record). `ownPendingCopyId` only classifies the folder; it never authorizes a
@@ -1100,10 +1113,11 @@ export interface InitOptions extends InspectTargetOptions {
    */
   removablePendingCopyId?: string;
   /**
-   * TEST ONLY crash points: `init-after-lock` right after the drive lock is taken (before the folder is inspected
-   * again), `init-after-identity` after `COPY.json` is written, before the vault layout.
+   * TEST ONLY crash points: `init-before-create` right before the last presence look (before the lock and any
+   * `mkdirSync`), `init-after-lock` right after the drive lock is taken (before the folder is inspected again),
+   * `init-after-identity` after `COPY.json` is written, before the vault layout.
    */
-  checkpoint?: (point: 'init-after-lock' | 'init-after-identity') => void;
+  checkpoint?: (point: 'init-before-create' | 'init-after-lock' | 'init-after-identity') => void;
   /** TEST ONLY: runs after the first inspection and before the drive lock is taken (another initializer's gap). */
   afterInspection?: () => void;
 }
@@ -1119,7 +1133,21 @@ export interface CopyInitResult {
   disk: DiskRelation;
 }
 
-type ExpectedTarget = { state: CopyTargetState['state']; copyId: string | undefined };
+/** What the caller's inspection found: the state, the copy id and (P-3c B1) whether the folder was there. */
+export type ExpectedTarget = { state: CopyTargetState['state']; copyId: string | undefined; present: boolean };
+
+/**
+ * P-3c B1, R24-2 (A-46): the last presence look, before the drive lock and before any folder is created. `seen` is
+ * the OR of every earlier observation (the caller's inspection and, in `initSecondCopy`, the codec's own): a folder
+ * that any of them found and that is gone now is `CHANGED`. A folder none of them found that is there now keeps the
+ * earlier path (the drive lock, then the locked re-inspection), so another initializer that holds the lock is still
+ * `COPY_BUSY`. Returns whether the folder is there.
+ */
+function samePresence(target: string, seen: boolean): boolean {
+  const present = statIfPresent(target) !== undefined;
+  if (seen && !present) throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+  return present;
+}
 
 /**
  * R23-2: errors that keep their own code when the folder is inspected again for `copy init` (they name the medium or
@@ -1130,7 +1158,8 @@ const INSPECTION_PASS_THROUGH: readonly string[] = ['WRITE_PROTECTED', 'COPY_BUS
 
 /**
  * A-45: the folder under the drive lock is still what was decided on; any difference, and any error other than the
- * R23-2 pass-through codes, is `CHANGED`.
+ * R23-2 pass-through codes, is `CHANGED`. P-3c B1: `present` is not compared here (under the lock the folder always
+ * exists, also after the empty path created it); `samePresence` compared it before the lock.
  */
 function lockedInspection(workingVault: string, target: string, options: InspectTargetOptions, expected: ExpectedTarget): CopyTargetState {
   let locked: CopyTargetState;
@@ -1151,18 +1180,28 @@ function targetIsFolder(target: string): boolean {
   return statIfPresent(target)?.isDirectory() === true;
 }
 
+let lockErrorHookForTest: (() => void) | undefined;
+/** TEST ONLY: runs in `lockExistingTarget` after the lock error, before anything else (undefined removes it). */
+export function setLockErrorHookForTest(hook: (() => void) | undefined): void {
+  lockErrorHookForTest = hook;
+}
+
 /**
  * R23-3: the drive lock in a folder that must already exist. Nothing is created: a missing folder is `CHANGED`
  * (a pulled drive must not get a new folder or lock file on the file system beneath its mount point). The lock
  * open on a folder that vanished after the check reports "unable to open" (`WRITE_PROTECTED`): the folder is
- * checked again then, and its absence is `CHANGED` too.
+ * checked again then, and its absence is `CHANGED` too. P-3c B2 (A-46): only that ambiguous case is followed by the
+ * folder check; `COPY_BUSY` (and every other error) is rethrown unchanged, whether or not the folder is there now.
  */
 function lockExistingTarget(target: string) {
   if (!targetIsFolder(target)) throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
   try {
     return takeTargetLock(target);
   } catch (error) {
-    if (!targetIsFolder(target)) throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+    lockErrorHookForTest?.();
+    if (error instanceof SecondCopyError && error.code === 'WRITE_PROTECTED' && !targetIsFolder(target)) {
+      throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+    }
     throw error;
   }
 }
@@ -1182,14 +1221,16 @@ export interface RefusalOptions extends InspectTargetOptions {
  * returned. Under the lock, in this order: `WRITE_PROTECTED` or `COPY_BUSY` from the lock; then the folder is
  * inspected again (another state or copy id is `CHANGED`); then the refusal is returned for the caller to throw.
  * Nothing is written apart from the lock's own files, and no folder is created: a missing folder is `CHANGED`, except
- * when the caller's inspection found no folder either (`expected.state` `empty`: there is nothing to lock, and
- * nothing changed), where the refusal is returned at once.
+ * when the caller's inspection found no folder either (`expected.present` false: there is nothing to lock, and
+ * nothing changed), where the refusal is returned at once. P-3c B1, R24-2: presence is compared once, before the
+ * lock (`samePresence`); the caller's inspection is the only earlier observation here, so the lockless refusal is
+ * returned only when it saw no folder and none is there now, and a folder it saw that is gone now is `CHANGED`.
  */
 export function copyInitRefusal(workingVault: string, target: string, options: RefusalOptions): SecondCopyError {
   workingVault = resolve(workingVault);
   target = resolve(target);
   const { expected, refusal, checkpoint, ...inspect } = options;
-  if (expected.state === 'empty' && statIfPresent(target) === undefined) return refusal;
+  if (!samePresence(target, expected.present)) return refusal;
   writeProtected(() => {
     const lock = lockExistingTarget(target);
     try {
@@ -1228,12 +1269,18 @@ export function initSecondCopy(workingVault: string, target: string, options: In
     }
     throw error;
   }
-  const expected = options.expected ?? { state: first.state, copyId: first.copyId };
-  if (first.state !== expected.state || first.copyId !== expected.copyId) {
+  const expected = options.expected ?? { state: first.state, copyId: first.copyId, present: first.present };
+  // P-3c R24-1 (A-46): a folder the caller did not see that is there at this inspection (another initializer created
+  // it) takes the lock path at once: no state or copy-id comparison and no no-op before the lock, so an initializer
+  // that holds the lock is `COPY_BUSY`; the locked re-inspection compares state and copy id with `expected`.
+  const appeared = !expected.present && first.present;
+  if (!appeared && (first.state !== expected.state || first.copyId !== expected.copyId)) {
     throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
   }
+  // R24-2: every observation before the `mkdirSync` (the caller's, this one); any that saw a folder counts.
+  const seen = expected.present || first.present;
   const disk = () => diskRelation(workingVault, target, platform);
-  if (first.state === 'copy' && first.copyId === options.copyId) {
+  if (!appeared && first.state === 'copy' && first.copyId === options.copyId) {
     return { created: false, resumed: true, adoptedFrom: undefined, fileSystem: first.fileSystem, disk: disk() };
   }
   options.afterInspection?.();
@@ -1246,8 +1293,12 @@ export function initSecondCopy(workingVault: string, target: string, options: In
   let inspected = first;
   writeProtected(() => {
     // R23-3: only the empty path with no folder creates it. On every other path the folder must still be there: a
-    // missing one is `CHANGED`, and nothing (no folder, no lock file) is created.
-    if (first.state === 'empty' && statIfPresent(target) === undefined) mkdirSync(target, { recursive: true, mode: 0o700 });
+    // missing one is `CHANGED`, and nothing (no folder, no lock file) is created. P-3c B1, R24-2: presence is compared
+    // once, here (`samePresence`, the last look before the lock and the `mkdirSync`): a folder that the caller's
+    // inspection or this call's own inspection found and that is gone now is `CHANGED`, so only a target that no
+    // observation ever found is created.
+    options.checkpoint?.('init-before-create');
+    if (!samePresence(target, seen) && first.state === 'empty') mkdirSync(target, { recursive: true, mode: 0o700 });
     const lock = lockExistingTarget(target);
     try {
       options.checkpoint?.('init-after-lock');
@@ -1625,11 +1676,24 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
   let position: ChainPosition;
   let previous: ChainPosition;
   let headRead: HeadRead;
+  // P-3c A2 (A-46): the first OS error from reading COPY.json or SESSION.json, thrown unchanged after step 3.
+  let auxiliaryFault: { error: unknown } | undefined;
+  const deferred = <T>(read: () => T): { value: T } | undefined => {
+    try {
+      return { value: read() };
+    } catch (error) {
+      if (!osReadError(error)) throw error;
+      auxiliaryFault ??= { error };
+      return undefined;
+    }
+  };
   try {
     eachEntry(target, MAX_ROOT_ENTRIES, () => {});
     checkRootInventory(target, true);
-    copyId = readCopyIdentity(target, meta.vault_id);
-    if (!('anchor' in trust) && trust.copyId !== undefined && copyId !== trust.copyId) {
+    const identityRead = deferred(() => readCopyIdentity(target, meta.vault_id));
+    copyId = identityRead?.value;
+    // P-3c A2: no copy-id decision is made from a COPY.json that could not be read; its fault comes first.
+    if (identityRead !== undefined && !('anchor' in trust) && trust.copyId !== undefined && copyId !== trust.copyId) {
       throw new SecondCopyError('COPY_MISMATCH', copyId === undefined ? 'missing' : 'different');
     }
     check(!statIfPresent(join(target, 'open')), 'INVENTORY');
@@ -1641,9 +1705,16 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
     // R21-1a (55): HEAD.json is read once, with or without SESSION.json; every head decision below uses these bytes,
     // and the re-check under the drive lock compares them.
     headRead = readHeadOnce(target);
-    session = readSessionState(target);
+    const sessionRead = deferred(() => readSessionState(target));
+    session = sessionRead?.value;
     folders = segmentFolders(target);
-    if (session !== undefined) {
+    // P-3c A2 (A-46): with SESSION.json unreadable the session state is unknown, so the scan stops at the recorded seal
+    // (in anchor mode `expected` is the anchor's segment): the folders up to it are committed by this device's own
+    // register, and a session's base is never below it (`writeSessionState` records the verified drive head). There is
+    // no partial or uncommitted classification, and the folders above the bound are not read. The fault comes after
+    // step 3.
+    const bound = sessionRead === undefined ? expected.segment + 1 : undefined;
+    if (bound === undefined && session !== undefined) {
       // R19-2: an interrupted session's segments are uncommitted: never read, only type-checked, then removed.
       // R20-1 (54): `SESSION.json` is removed only after `HEAD.json` is durably published, so a head after the
       // session's base means the stop came between the two. The published head then decides: the segments up to it
@@ -1652,12 +1723,12 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
       const base = published?.segment ?? session.segment;
       uncommitted = folders.filter(number => number > base);
       for (const number of uncommitted) checkUncommitted(join(target, 'segments', segmentName(number)));
-    } else {
+    } else if (bound === undefined) {
       partial = findPartialSegment(target, folders);
     }
-    checkManifestSizes(target, folders.filter(number => !uncommitted.includes(number)));
+    checkManifestSizes(target, folders.filter(number => !uncommitted.includes(number) && (bound === undefined || number < bound)));
     ({ position, previous } = scanSealed(target, meta, new StreamScanner(), undefined, anchor, undefined, undefined,
-      uncommitted[0] ?? partial));
+      bound ?? uncommitted[0] ?? partial));
     if (partial !== undefined) check(partial === position.segment + 1, 'INVENTORY');
   } catch (error) {
     if (error instanceof VaultFormatError) {
@@ -1668,6 +1739,10 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
   }
   // Step 3 comes before any judgement of HEAD.json: a lost newest segment with a surviving HEAD is a rollback.
   if (!('anchor' in trust)) compareHeads(trust.workingVault, target, position, expected, partial);
+  // P-3c A4 (A-46): after step 3, first the deferred COPY.json/SESSION.json read fault (the same error object as
+  // before P-3c), then (A1) a HEAD.json read fault, then the published-head and session checks.
+  if (auxiliaryFault !== undefined) throw auxiliaryFault.error;
+  if (headRead.present && headRead.bytes === undefined) throw new SecondCopyError('COPY_VERIFY_FAILED', 'HEAD');
   // R21-2 (56): the published head must end the verified chain, judged only after the recorded-seal comparison, so a
   // lost newest segment under a surviving head and an older SESSION.json is still a rollback (before any write).
   if (published !== undefined && (published.segment !== position.segment || published.hash !== position.hash)) {

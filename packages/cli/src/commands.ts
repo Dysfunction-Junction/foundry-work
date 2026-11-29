@@ -126,6 +126,8 @@ export interface TestHooks {
   failCopyInitAfterRegister?: boolean;
   /** P-3b, inline only: runs inside `copy init` after the codec's first inspection, before the drive lock (A-45). */
   copyInitAfterInspection?: () => void;
+  /** P-3c, inline only: runs inside `copy init` after the CLI's own inspection, just before `copyInitRefusal` (B1). */
+  copyInitBeforeRefusal?: () => void;
   /** P-3: make the `--anchor-svg` write fail after the seal is committed. */
   failAnchorSvgWrite?: boolean;
   reminderBusExists?: (path: string) => boolean;
@@ -1100,12 +1102,16 @@ async function copyInitCommand(ctx: Context): Promise<void> {
     // Keyless and read-only: placement, file system, and what the folder holds.
     const inspected = vault.inspectCopyTarget(ctx.paths.vault, target, { ...targetOptions(ctx), ...ownPending });
     // R23-1 (A-45): a refusal for an existing folder is decided again under the drive lock before it is returned
-    // (`WRITE_PROTECTED` or `COPY_BUSY` first, then `CHANGED`); nothing is registered or written.
-    const refuse = (reason: 'label' | 'adopt-again' | 'adopt-required' | 'interrupted-init') => vault.copyInitRefusal(
-      ctx.paths.vault, target, {
-        ...targetOptions(ctx), ...ownPending, expected: { state: inspected.state, copyId: inspected.copyId },
-        refusal: new vault.SecondCopyError('COPY_MISMATCH', reason),
+    // (`WRITE_PROTECTED` or `COPY_BUSY` first, then `CHANGED`); nothing is registered or written. P-3c B1: the
+    // inspection's folder presence goes with it (a folder seen here and gone now is `CHANGED`; the lockless refusal
+    // is only for a folder absent at both checks).
+    const expected = { state: inspected.state, copyId: inspected.copyId, present: inspected.present };
+    const refuse = (reason: 'label' | 'adopt-again' | 'adopt-required' | 'interrupted-init') => {
+      ctx.hooks.copyInitBeforeRefusal?.();
+      return vault.copyInitRefusal(ctx.paths.vault, target, {
+        ...targetOptions(ctx), ...ownPending, expected, refusal: new vault.SecondCopyError('COPY_MISMATCH', reason),
       });
+    };
     let copy: CopyRegisterValue['copies'][number];
     let adoptedFrom: string | null | undefined;
     let registered = false;
@@ -1168,7 +1174,7 @@ async function copyInitCommand(ctx: Context): Promise<void> {
     // A-45: under the drive lock the codec checks that the folder is still what this inspection found.
     const result = vault.initSecondCopy(ctx.paths.vault, target, {
       ...targetOptions(ctx), ...ownPending, ...removable, copyId: copy.copy_id, adopt: adoptedFrom !== undefined,
-      expected: { state: inspected.state, copyId: inspected.copyId },
+      expected,
       ...(ctx.hooks.copyInitAfterInspection ? { afterInspection: ctx.hooks.copyInitAfterInspection } : {}),
     });
     // The folder is done: the intent for this record is finished.
