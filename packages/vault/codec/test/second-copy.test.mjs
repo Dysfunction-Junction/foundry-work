@@ -418,14 +418,20 @@ test('folder presence from the caller\'s inspection is compared once, before the
   // Absent at both checks: the refusal, without a lock (no folder, no lock file).
   assert.equal(refuse(vanished, absent).reason, 'label');
   assert.equal(existsSync(vanished), false);
-  // The caller saw no folder and an empty one is there now: CHANGED, nothing written to it.
+  // The caller saw no folder and one is there now (another initializer created it): the earlier path, the drive lock
+  // first. While that initializer holds the lock it is COPY_BUSY; then the refusal under the lock.
   const appeared = join(vault.root, 'appeared');
   mkdirSync(appeared);
-  assert.throws(() => refuse(appeared, absent), changed);
-  assert.deepEqual(readdirSync(appeared), []);
-  // Still there as seen: the refusal under the drive lock (only the lock's own file is left).
+  const release = holdLock(appeared);
+  try {
+    assert.throws(() => refuse(appeared, absent), { code: 'COPY_BUSY' });
+  } finally {
+    release();
+  }
+  assert.equal(refuse(appeared, absent).reason, 'label');
+  assert.deepEqual(readdirSync(appeared), [LOCK], 'only the lock\'s own file');
+  // Still there as seen: the refusal under the drive lock.
   assert.equal(refuse(appeared, emptyFolder).reason, 'label');
-  assert.deepEqual(readdirSync(appeared), [LOCK]);
   // initSecondCopy: an existing empty folder removed after the inspection is CHANGED and is not created again,
   // with and without the caller's inspection.
   for (const expected of [emptyFolder, undefined]) {
@@ -436,10 +442,11 @@ test('folder presence from the caller\'s inspection is compared once, before the
     }), changed);
     assert.equal(existsSync(pulled), false);
   }
-  // The caller saw no folder and one is there at the codec's check: CHANGED, nothing written to it.
+  // The caller saw no folder and an empty one is there at the codec's check: the earlier path (no folder is created,
+  // the locked re-inspection finds it empty, the copy is written).
   const late = join(vault.root, 'late');
-  assert.throws(() => vault.init(late, { expected: absent, afterInspection: () => mkdirSync(late) }), changed);
-  assert.deepEqual(readdirSync(late), []);
+  assert.equal(vault.init(late, { expected: absent, afterInspection: () => mkdirSync(late) }).created, true);
+  assert.equal(readCopyIdentity(late, identity.vaultId), ID);
   // Absent at both checks: the empty path creates the folder (unchanged).
   const created = join(vault.root, 'created');
   assert.equal(vault.init(created, { expected: absent }).created, true);
@@ -745,6 +752,11 @@ test('a HEAD.json read fault comes before the session check: HEAD, not INVENTORY
     { code: 'COPY_VERIFY_FAILED', reason: 'HEAD' });
   assert.throws(() => verifySecondCopy(vault.drive, { anchor: sealed.anchor }), { code: 'COPY_VERIFY_FAILED', reason: 'HEAD' });
   assert.deepEqual(tree(vault.drive), before, 'nothing written');
+  // Unchanged by P-3c (R19-2): a SESSION.json at segment 1 makes segment 2 uncommitted, and an unreadable HEAD.json
+  // cannot name a published head after it, so the committed chain ends before the recorded seal: a rollback.
+  writeFileSync(join(vault.drive, 'SESSION.json'), wrongSession(1));
+  assert.throws(() => vault.session({ recorded: sealed.head }), { code: 'ROLLBACK_DETECTED', reason: 'drive-older-than-recorded' });
+  writeFileSync(join(vault.drive, 'SESSION.json'), wrongSession(2));
   // The same drive with its newest segment lost (SESSION.json now names segment 1, wrongly): the rollback comes first.
   rmSync(segmentDir(vault.drive, 2), { recursive: true });
   writeFileSync(join(vault.drive, 'SESSION.json'), wrongSession(1));

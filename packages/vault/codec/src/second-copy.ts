@@ -1136,13 +1136,14 @@ export interface CopyInitResult {
 export type ExpectedTarget = { state: CopyTargetState['state']; copyId: string | undefined; present: boolean };
 
 /**
- * P-3c B1 (A-46): the one presence comparison, before the drive lock and before any folder is created. The folder
- * must be there now exactly when the caller's inspection found it; any difference is `CHANGED`. Returns whether it
- * is there.
+ * P-3c B1 (A-46): the one presence comparison, before the drive lock and before any folder is created. A folder the
+ * caller's inspection found that is gone now is `CHANGED`. A folder it did not find that is there now keeps the
+ * earlier path (the drive lock, then the locked re-inspection), so another initializer that holds the lock is still
+ * `COPY_BUSY`. Returns whether the folder is there.
  */
 function samePresence(target: string, expected: ExpectedTarget): boolean {
   const present = statIfPresent(target) !== undefined;
-  if (present !== expected.present) throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
+  if (expected.present && !present) throw new SecondCopyError('COPY_VERIFY_FAILED', 'CHANGED');
   return present;
 }
 
@@ -1220,7 +1221,7 @@ export interface RefusalOptions extends InspectTargetOptions {
  * Nothing is written apart from the lock's own files, and no folder is created: a missing folder is `CHANGED`, except
  * when the caller's inspection found no folder either (`expected.present` false: there is nothing to lock, and
  * nothing changed), where the refusal is returned at once. P-3c B1: presence is compared once, before the lock
- * (`samePresence`): a folder the caller saw that is gone now, or one it did not see that is there now, is `CHANGED`.
+ * (`samePresence`): a folder the caller saw that is gone now is `CHANGED`.
  */
 export function copyInitRefusal(workingVault: string, target: string, options: RefusalOptions): SecondCopyError {
   workingVault = resolve(workingVault);
