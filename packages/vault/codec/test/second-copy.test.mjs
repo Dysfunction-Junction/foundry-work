@@ -947,13 +947,15 @@ test('with SESSION.json unreadable the scan stops at the recorded seal, also at 
     });
     assert.deepEqual(tree(fresh.drive), before, 'genesis: nothing written');
     // No register (the CLI's pre-lock check with no register passes no recorded seal and no copy id): the bound is
-    // genesis too, so the sealed folders and the oversized one above them are not read.
+    // genesis too, so the sealed folders and segment 1's oversized manifest are not read. The oversized manifest is
+    // at segment 1 (not above the published head), so a regression that bounded the scan at the drive's published
+    // HEAD (segment 2) instead of the recorded seal would read it and give INVENTORY instead of the OS error (R24-3).
     const { vault } = sealedAtTwo(t);
     writeFileSync(join(vault.drive, 'SESSION.json'), wrongSession(2));
-    oversizedManifest(vault.drive, 3);
+    oversizedManifest(vault.drive, 1);
     before = tree(vault.drive);
     withUnreadable(join(vault.drive, 'SESSION.json'), () => {
-      assert.throws(() => vault.session({ recorded: undefined, copyId: undefined }), { code: 'EACCES' }, 'no register');
+      assert.throws(() => vault.session({ recorded: null, copyId: undefined }), { code: 'EACCES' }, 'no register');
     });
     assert.deepEqual(tree(vault.drive), before, 'no register: nothing written');
   });
