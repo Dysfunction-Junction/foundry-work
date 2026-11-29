@@ -1,7 +1,7 @@
 // TEST ONLY: scheduler reminders (P-3). A fake runner records argv; no real scheduler is touched.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -276,6 +276,7 @@ test('cron and systemd forms carry any Linux path exactly: quotes, %, $, backsla
   // The encoded argv holds only safe characters and octal escapes; the fixed `sh -c 'exec "$@"'` tail is not part of it.
   const encoded = command.replace(/ \| xargs -0 sh -c 'exec "\$@"' f$/u, '');
   assert.ok(!/[%"\n$`\\]/u.test(encoded.replace(/\\[0-7]{3}/gu, '')), 'only octal escapes and safe characters');
+  assert.ok(!/[%\n]/u.test(command), 'the full command has no literal % and no newline (R25-5)');
   assert.equal(systemdWord('a"b%c$d\\e\nf\u0001'), '"a\\"b%%c$$d\\\\e\\nf\\x01"');
   const service = systemdUnits(job('/srv/100%/"x"')).service;
   assert.ok(service.includes('100%%') && service.includes('\\"x\\""\n'), service);
@@ -291,6 +292,19 @@ test('the cron line runs the exact argv through a real POSIX shell', { skip: pro
   const result = spawnSync('/bin/sh', ['-c', cronCommand(argv)], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), AWKWARD);
+});
+
+test('the cron line runs a Node executable whose path contains "=" through a real POSIX shell (R25-4)', { skip: process.platform === 'win32' }, t => {
+  const folder = join(scratch(t), 'a=b');
+  mkdirSync(folder);
+  const node = join(folder, 'node');
+  symlinkSync(process.execPath, node);
+  const printer = join(folder, 'print-argv.mjs');
+  writeFileSync(printer, 'process.stdout.write(JSON.stringify({ argv0: process.argv0, args: process.argv.slice(2) }));\n');
+  const result = spawnSync('/bin/sh', ['-c', cronCommand([node, printer, ...AWKWARD])], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  // `argv0` is the word the shell executed: the symlink inside `a=b`, not an environment assignment.
+  assert.deepEqual(JSON.parse(result.stdout), { argv0: node, args: AWKWARD });
 });
 
 test('a cron argv whose executable path contains "=" round-trips exactly (finding 49)', () => {

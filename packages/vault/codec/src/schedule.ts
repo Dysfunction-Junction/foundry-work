@@ -228,9 +228,10 @@ export function systemdUnits(job: ReminderJob): { service: string; timer: string
 
 /**
  * A cron-safe form of an argv (finding 27): `printf '<bytes>' | xargs -0 sh -c 'exec "$@"' f`. Every
- * byte outside `[A-Za-z0-9/._-]` is a three-digit octal escape, and each argument ends with `\000`. So the crontab
- * line holds no `%` (cron turns it into a newline), no quote, no newline and no shell character, yet it round-trips
- * any path. Finding 49: the decoded argv is run directly (`exec "$@"`), because `env --` read an absolute path that
+ * byte outside `[A-Za-z0-9/._-]` is a three-digit octal escape, and each argument ends with `\000`. So the encoded
+ * argv payload (the text inside `printf '...'`) holds no quote, no `%`, no newline and no shell character, yet it
+ * round-trips any path. The fixed wrapper around it does hold quotes and shell characters (`'`, `"`, `|`, `$@`), but
+ * the full command holds no literal `%` (cron turns it into a newline) and no newline (R25-5). Finding 49: the decoded argv is run directly (`exec "$@"`), because `env --` read an absolute path that
  * contains `=` as an environment assignment; here `=` has no special meaning.
  */
 export function cronCommand(argv: readonly string[]): string {
