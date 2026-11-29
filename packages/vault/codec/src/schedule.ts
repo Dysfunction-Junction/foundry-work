@@ -227,7 +227,7 @@ export function systemdUnits(job: ReminderJob): { service: string; timer: string
 }
 
 /**
- * A cron-safe form of an argv (finding 27): `printf '<bytes>' | xargs -0 sh -c 'exec "$@"' foundry-reminder`. Every
+ * A cron-safe form of an argv (finding 27): `printf '<bytes>' | xargs -0 sh -c 'exec "$@"' f`. Every
  * byte outside `[A-Za-z0-9/._-]` is a three-digit octal escape, and each argument ends with `\000`. So the crontab
  * line holds no `%` (cron turns it into a newline), no quote, no newline and no shell character, yet it round-trips
  * any path. Finding 49: the decoded argv is run directly (`exec "$@"`), because `env --` read an absolute path that
@@ -243,14 +243,28 @@ export function cronCommand(argv: readonly string[]): string {
     }
     format += '\\000';
   }
-  // `sh -c 'exec "$@"' foundry-reminder`: `$0` is the fixed name and `$@` is the whole decoded argv, so its first word
-  // is the program. (A bare `xargs -0` would run `echo` instead.)
-  return `printf '${format}' | xargs -0 sh -c 'exec "$@"' foundry-reminder`;
+  // `sh -c 'exec "$@"' f`: `$0` is the fixed one-letter name (R25-3, short to leave room under the cron limit) and
+  // `$@` is the whole decoded argv, so its first word is the program. (A bare `xargs -0` would run `echo` instead.)
+  return `printf '${format}' | xargs -0 sh -c 'exec "$@"' f`;
 }
 
 export function cronLine(job: ReminderJob): string {
   assertCadenceScheduled(job.cadence);
   return `@${job.cadence} ${cronCommand([job.node, ...reminderArgs(job)])} # ${reminderName(job.home, 'linux')}`;
+}
+
+/**
+ * The longest cron command field, in bytes (R25-3): "The maximum permitted length for the command field is 998
+ * characters." (Debian crontab(5), cron 3.0pl1-214). The command field is everything after the `@cadence` word up to
+ * the end of the line, so it includes the ` # <job name>` marker; cron counts C characters, which are UTF-8 bytes here.
+ */
+export const CRON_COMMAND_MAX = 998;
+
+/** Refuse a cron line whose command field is over `CRON_COMMAND_MAX` (only where cron is the method written). */
+function assertCronLineFits(line: string): void {
+  if (Buffer.from(line.slice(line.indexOf(' ') + 1), 'utf8').length > CRON_COMMAND_MAX) {
+    throw new SecondCopyError('SCHEDULER_FAILED', 'cron-line-too-long');
+  }
 }
 
 function systemdDirectory(env: SchedulerEnvironment): string {
@@ -363,7 +377,9 @@ export function installReminder(job: ReminderJob, env: SchedulerEnvironment): Re
       throw new SecondCopyError('SCHEDULER_FAILED', 'systemd');
     }
   }
-  // No usable user systemd (for example a container or a session without a user manager): crontab.
+  // No usable user systemd (for example a container or a session without a user manager): crontab. An over-long
+  // line is refused here, before the crontab is read or written and before any systemd unit is removed (R25-3).
+  assertCronLineFits(line);
   const lines = readCrontab(run);
   if (lines === undefined) throw new SecondCopyError('SCHEDULER_FAILED', 'no-scheduler');
   writeCrontab(run, [...lines.filter(entry => !entry.endsWith(`# ${name}`)), line]);

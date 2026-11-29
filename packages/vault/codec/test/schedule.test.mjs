@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
-  cronCommand, cronLine, installReminder, notifyDesktop, reminderArgs, reminderName, ReminderRemovalError, reminderStatus,
+  CRON_COMMAND_MAX, cronCommand, cronLine, installReminder, notifyDesktop, reminderArgs, reminderName, ReminderRemovalError, reminderStatus,
   removeReminder, runReminder, systemdUnits, systemdWord, utf16leWithBom, WINDOWS_CONSOLE, windowsConsoleArguments, windowsTaskXml,
 } from '../src/schedule.ts';
 import { addCopyRecord, readCopyRegister, recordSeal, writeCopyRegister } from '../src/second-copy.ts';
@@ -226,7 +226,7 @@ test('Linux: without a user systemd the reminder falls back to a marked crontab 
   assert.equal(lines.length, 2);
   assert.equal(lines[0], '0 3 * * * /usr/bin/true # TEST ONLY other job');
   assert.equal(lines[1], cronLine(job(home, { cadence: 'daily', verify: true })));
-  assert.match(lines[1], /^@daily printf '[^'%]+' \| xargs -0 sh -c 'exec "\$@"' foundry-reminder # foundry-vault-reminder-[0-9a-f]{12}$/u);
+  assert.match(lines[1], /^@daily printf '[^'%]+' \| xargs -0 sh -c 'exec "\$@"' f # foundry-vault-reminder-[0-9a-f]{12}$/u);
   // Installing again replaces the line instead of adding a second one.
   installReminder(job(home, { cadence: 'weekly' }), { platform: 'linux', run: system.run, configHome: config });
   assert.equal(system.crontab().trim().split('\n').filter(line => line.includes(result.name)).length, 1);
@@ -253,7 +253,7 @@ test('a crontab that cannot be read is never overwritten (finding 22)', t => {
 
 /** Decode the cron command's printf format the way POSIX printf does (octal escapes only). */
 function decodeCron(command) {
-  const match = /^printf '([^']*)' \| xargs -0 sh -c 'exec "\$@"' foundry-reminder$/u.exec(command);
+  const match = /^printf '([^']*)' \| xargs -0 sh -c 'exec "\$@"' f$/u.exec(command);
   assert.ok(match, command);
   const bytes = [];
   for (let i = 0; i < match[1].length;) {
@@ -274,7 +274,7 @@ test('cron and systemd forms carry any Linux path exactly: quotes, %, $, backsla
   const command = cronCommand(AWKWARD);
   assert.deepEqual(decodeCron(command), AWKWARD);
   // The encoded argv holds only safe characters and octal escapes; the fixed `sh -c 'exec "$@"'` tail is not part of it.
-  const encoded = command.replace(/ \| xargs -0 sh -c 'exec "\$@"' foundry-reminder$/u, '');
+  const encoded = command.replace(/ \| xargs -0 sh -c 'exec "\$@"' f$/u, '');
   assert.ok(!/[%"\n$`\\]/u.test(encoded.replace(/\\[0-7]{3}/gu, '')), 'only octal escapes and safe characters');
   assert.equal(systemdWord('a"b%c$d\\e\nf\u0001'), '"a\\"b%%c$$d\\\\e\\nf\\x01"');
   const service = systemdUnits(job('/srv/100%/"x"')).service;
@@ -300,9 +300,39 @@ test('a cron argv whose executable path contains "=" round-trips exactly (findin
   const command = cronCommand(argv);
   assert.ok(!command.includes('env --'), command);
   assert.deepEqual(decodeCron(command), argv);
-  assert.match(command, /^printf '[^']*' \| xargs -0 sh -c 'exec "\$@"' foundry-reminder$/u);
+  assert.match(command, /^printf '[^']*' \| xargs -0 sh -c 'exec "\$@"' f$/u);
   assert.match(cronLine(job('/srv/a=b')),
-    /printf '[^']*' \| xargs -0 sh -c 'exec "\$@"' foundry-reminder # foundry-vault-reminder-[0-9a-f]{12}$/u);
+    /printf '[^']*' \| xargs -0 sh -c 'exec "\$@"' f # foundry-vault-reminder-[0-9a-f]{12}$/u);
+});
+
+/** The cron command field of a job's line: everything after the `@cadence` word, in UTF-8 bytes. */
+function cronField(home) {
+  const line = cronLine(job(home));
+  return Buffer.byteLength(line.slice(line.indexOf(' ') + 1), 'utf8');
+}
+
+test('R25-3: a cron command field at the 998-byte limit installs; one byte more is refused before any crontab write', t => {
+  assert.equal(CRON_COMMAND_MAX, 998);
+  const config = scratch(t);
+  // Measured, not fixed: on Windows `resolve` gives `C:\...`, whose `\` and `:` are 4-character octal escapes.
+  const base = join(config, 'h');
+  const atLimit = base + 'a'.repeat(CRON_COMMAND_MAX - cronField(base));
+  assert.equal(cronField(atLimit), CRON_COMMAND_MAX);
+  const fits = fakeSystem({ systemd: false });
+  const installed = installReminder(job(atLimit), { platform: 'linux', run: fits.run, configHome: config });
+  assert.equal(installed.method, 'cron');
+  assert.equal(fits.crontab(), `${cronLine(job(atLimit))}\n`);
+  const over = `${atLimit}a`;
+  assert.equal(cronField(over), CRON_COMMAND_MAX + 1);
+  const refused = fakeSystem({ systemd: false });
+  assert.throws(() => installReminder(job(over), { platform: 'linux', run: refused.run, configHome: config }),
+    { code: 'SCHEDULER_FAILED', reason: 'cron-line-too-long' });
+  assert.ok(refused.calls.every(call => !(call.argv[0] === 'crontab' && call.argv[1] === '-')), 'no crontab write');
+  assert.ok(refused.calls.every(call => call.argv[2] !== 'disable'), 'no removal');
+  assert.equal(refused.crontab(), '');
+  // The same over-long path on a systemd host is not limited: the limit is cron's only.
+  const systemd = fakeSystem();
+  assert.equal(installReminder(job(over), { platform: 'linux', run: systemd.run, configHome: config }).method, 'systemd');
 });
 
 test('a crontab that timed out or failed to start is never read as "no crontab" (finding 48)', t => {
