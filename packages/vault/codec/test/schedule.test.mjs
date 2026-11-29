@@ -226,7 +226,7 @@ test('Linux: without a user systemd the reminder falls back to a marked crontab 
   assert.equal(lines.length, 2);
   assert.equal(lines[0], '0 3 * * * /usr/bin/true # TEST ONLY other job');
   assert.equal(lines[1], cronLine(job(home, { cadence: 'daily', verify: true })));
-  assert.match(lines[1], /^@daily printf '[^'%]+' \| xargs -0 env -- # foundry-vault-reminder-[0-9a-f]{12}$/u);
+  assert.match(lines[1], /^@daily printf '[^'%]+' \| xargs -0 sh -c 'exec "\$@"' foundry-reminder # foundry-vault-reminder-[0-9a-f]{12}$/u);
   // Installing again replaces the line instead of adding a second one.
   installReminder(job(home, { cadence: 'weekly' }), { platform: 'linux', run: system.run, configHome: config });
   assert.equal(system.crontab().trim().split('\n').filter(line => line.includes(result.name)).length, 1);
@@ -253,7 +253,7 @@ test('a crontab that cannot be read is never overwritten (finding 22)', t => {
 
 /** Decode the cron command's printf format the way POSIX printf does (octal escapes only). */
 function decodeCron(command) {
-  const match = /^printf '([^']*)' \| xargs -0 env --$/u.exec(command);
+  const match = /^printf '([^']*)' \| xargs -0 sh -c 'exec "\$@"' foundry-reminder$/u.exec(command);
   assert.ok(match, command);
   const bytes = [];
   for (let i = 0; i < match[1].length;) {
@@ -273,7 +273,9 @@ const AWKWARD = ['/srv/with space/it\'s "quoted"/100%/$HOME/`x`/a\nb/\u00e9\\', 
 test('cron and systemd forms carry any Linux path exactly: quotes, %, $, backslash, newline, non-ASCII (finding 27)', () => {
   const command = cronCommand(AWKWARD);
   assert.deepEqual(decodeCron(command), AWKWARD);
-  assert.ok(!/[%"\n$`\\]/u.test(command.replace(/\\[0-7]{3}/gu, '')), 'only octal escapes and safe characters');
+  // The encoded argv holds only safe characters and octal escapes; the fixed `sh -c 'exec "$@"'` tail is not part of it.
+  const encoded = command.replace(/ \| xargs -0 sh -c 'exec "\$@"' foundry-reminder$/u, '');
+  assert.ok(!/[%"\n$`\\]/u.test(encoded.replace(/\\[0-7]{3}/gu, '')), 'only octal escapes and safe characters');
   assert.equal(systemdWord('a"b%c$d\\e\nf\u0001'), '"a\\"b%%c$$d\\\\e\\nf\\x01"');
   const service = systemdUnits(job('/srv/100%/"x"')).service;
   assert.ok(service.includes('100%%') && service.includes('\\"x\\""\n'), service);
@@ -289,6 +291,18 @@ test('the cron line runs the exact argv through a real POSIX shell', { skip: pro
   const result = spawnSync('/bin/sh', ['-c', cronCommand(argv)], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), AWKWARD);
+});
+
+test('a cron argv whose executable path contains "=" round-trips exactly (finding 49)', () => {
+  // `env --` read the first word as `NAME=value` when a folder name contains `=`; the decoded argv is run directly,
+  // so `=` has no special meaning.
+  const argv = [resolve('/srv/a=b/node'), resolve('/srv/a=b/foundry.mjs'), 'vault', 'reminder', '--vault', resolve('/srv/a=b')];
+  const command = cronCommand(argv);
+  assert.ok(!command.includes('env --'), command);
+  assert.deepEqual(decodeCron(command), argv);
+  assert.match(command, /^printf '[^']*' \| xargs -0 sh -c 'exec "\$@"' foundry-reminder$/u);
+  assert.match(cronLine(job('/srv/a=b')),
+    /printf '[^']*' \| xargs -0 sh -c 'exec "\$@"' foundry-reminder # foundry-vault-reminder-[0-9a-f]{12}$/u);
 });
 
 test('a crontab that timed out or failed to start is never read as "no crontab" (finding 48)', t => {
