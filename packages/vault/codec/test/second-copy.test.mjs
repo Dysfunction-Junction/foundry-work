@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { verifyVault, VaultWriter } from '../src/index.ts';
 import {
-  addCopyRecord, COPY_REGISTERED, COPY_SEALED, copyInitRefusal, copyRegisteredBody, copyRegisterStatus, copySealedBody, diskRelation,
+  addCopyRecord, checkSecondCopySession, COPY_REGISTERED, COPY_SEALED, copyInitRefusal, copyRegisteredBody, copyRegisterStatus, copySealedBody, diskRelation,
   emptyRegister, fsutilType, initSecondCopy, inspectCopyTarget, loadCopyRegister, MAX_REGISTER_BYTES, mountInfoType,
   openSecondCopySession, pathInside, probeFileSystem, readCopyIdentity, readCopyRegister, recordSeal, registerFromEvents,
   MAX_ROOT_ENTRIES, MAX_SEGMENT_ENTRIES, replayCopyRegister, SecondCopyError, selectCopy, setLockErrorHookForTest,
@@ -955,7 +955,7 @@ test('with SESSION.json unreadable the scan stops at the recorded seal, also at 
     oversizedManifest(vault.drive, 1);
     before = tree(vault.drive);
     withUnreadable(join(vault.drive, 'SESSION.json'), () => {
-      assert.throws(() => vault.session({ recorded: null, copyId: undefined }), { code: 'EACCES' }, 'no register');
+      assert.throws(() => checkSecondCopySession(vault.working, vault.drive, { probe: ntfs, recorded: null }), { code: 'EACCES' }, 'no register');
     });
     assert.deepEqual(tree(vault.drive), before, 'no register: nothing written');
   });
@@ -1330,7 +1330,7 @@ test('an over-cap keyring, partial or uncommitted folder is TOO_MANY_ENTRIES bef
   // malformed entry comes before the cap however the file system orders the entries (only one name is valid).
   const keyring = sealedAtTwo(t);
   let cap = overCap(join(keyring.vault.drive, 'keyring'), segmentDir(keyring.vault.drive, 1), segmentDir(keyring.vault.drive, 2));
-  fill(join(keyring.vault.drive, 'keyring'), cap + 1, n => `TEST-ONLY-${n}`);
+  fill(join(keyring.vault.drive, 'keyring'), cap + 1, n => `000-TEST-ONLY-${n}`);
   assert.throws(() => verifySecondCopy(keyring.vault.drive, { anchor: keyring.sealed.anchor }), tooMany, 'keyring');
   // (2) A legacy partial segment (the highest folder, no manifest): every entry is malformed.
   const partial = sealedAtTwo(t);
