@@ -127,6 +127,34 @@ const SECOND_COPY_REASON_MESSAGES: Readonly<Record<string, string>> = {
     + 'first), or check the copy with --anchor <compact anchor>',
 };
 
+/** P-2a (A-48): ERASE_NOT_ALLOWED, one fixed text per fixed reason (the target is never echoed). */
+export const ERASE_REFUSALS: Readonly<Record<string, string>> = {
+  'owner-profile': 'profile "me" is the vault owner and cannot be erased; every erasure record is kept under it',
+  'system-collection': 'a profile\'s own system collection cannot be erased alone; erase the whole profile instead',
+  'unknown-target': 'nothing to erase: the vault holds no such profile or collection, and no erasure of it',
+};
+
+/** P-2a: ERASED outside an import (an erased profile or collection cannot be added or written to again). */
+const ERASED_TARGET_MESSAGE = 'this profile or collection was erased; it cannot be added again';
+
+/**
+ * P-2a (A-48): Architecture 5.7 limits 1 to 3, shown after every `profile erase` and `collection erase` (fixed text).
+ */
+export const ERASE_LIMITS: readonly string[] = [
+  'Limits of this erasure:',
+  '1. Erasure is only as complete as the destruction of every copy of the key. An old keyring on a forgotten backup,'
+    + ' or burned to write-once media, keeps the data readable to anyone who also has the passphrase or recovery key.'
+    + ' Copies Foundry did not make are invisible to it: file-history and shadow-copy features of the operating system,'
+    + ' and the version history of a cloud-sync folder.',
+  '2. Flash storage may retain old blocks of an overwritten keyring. Someone with the passphrase and forensic tools is'
+    + ' not ruled out. Erasure removes the data from the product\'s reach; it is not a forensic guarantee.',
+  '3. Ciphertext of erased data stays in sealed segments forever. Its size and the fact that it existed remain visible.',
+];
+
+/** P-2a (A-48 limit a): one fixed sentence, shown with the limits. */
+export const ERASE_CONSENT_NOTE = 'Consent records and their notes are kept under the owner\'s (me) key; this erasure '
+  + 'does not remove them.';
+
 const RECOVERY_FORMAT = new Set([
   'Invalid recovery key format.', 'Recovery key checksum mismatch.', 'Invalid recovery key padding.',
 ]);
@@ -147,11 +175,22 @@ export function isRecoveryFormatError(error: unknown): boolean {
 }
 
 /** Map any thrown value to one short line. Never reads `error.message` into the output. */
-export function mapError(error: unknown, context: { erasedInImport?: boolean } = {}): MappedError {
+export function mapError(
+  error: unknown, context: { erasedInImport?: boolean; erasedTarget?: boolean } = {},
+): MappedError {
   if (error instanceof CliError) return { code: error.code, message: error.message, exit: error.exit };
   if (named(error, 'VaultFormatError')) {
     if (error.code === 'ERASED' && context.erasedInImport) {
       return { code: 'ERASED', message: 'a collection in this archive was erased; it is not imported again', exit: 2 };
+    }
+    if (error.code === 'ERASED' && context.erasedTarget) return { code: 'ERASED', message: ERASED_TARGET_MESSAGE, exit: 2 };
+    if (error.code === 'ERASE_NOT_ALLOWED') {
+      const reason = (error as { reason?: unknown }).reason;
+      return {
+        code: error.code,
+        message: (typeof reason === 'string' ? ERASE_REFUSALS[reason] : undefined) ?? 'this erasure is not allowed',
+        exit: 2,
+      };
     }
     return { code: error.code, message: VAULT_MESSAGES[error.code] ?? 'the vault reported an error', exit: 2 };
   }

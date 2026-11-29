@@ -15,12 +15,12 @@ import { runInNewContext } from 'node:vm';
 import type { IndexStoreOptions } from 'foundry-index';
 import type { ConsentRecord, ProfileId, UserSensitivityRule } from 'foundry-profiles';
 import type { ImportResult } from 'importers';
-import type { UnlockSession } from 'vault';
+import type { ErasedTargets, UnlockSession } from 'vault';
 // Types only (erased): the P-3 modules themselves load through `await import('vault/second-copy')` in their handlers.
 import type { CommandRunner, CopyCheckpoint, FileSystemProbe } from 'vault/second-copy';
 import { checkPathOperands, SECOND_COPY_COMMANDS } from './args.ts';
 import type { CommandName, SearchFilters } from './args.ts';
-import { CliError, debugText, errorLine, isRecoveryFormatError, mapError } from './errors.ts';
+import { CliError, debugText, ERASE_CONSENT_NOTE, ERASE_LIMITS, errorLine, isRecoveryFormatError, mapError } from './errors.ts';
 import { fixedFileError, homeSystemError, isSystemError, withFixedFileErrors, withHomeSystemErrors } from './files.ts';
 
 export const PROFILE: ProfileId = 'me';
@@ -65,6 +65,8 @@ export interface CommandRequest {
   adopt?: boolean;
   /** `vault verify-copy --anchor`: the compact anchor text (validated by `parseAnchor`). */
   anchor?: string;
+  /** P-2a `erase status`: a profile or a `<profile>/<name>` collection. */
+  eraseSubject?: string;
   /** Keyed commands: which secret unlocks the vault. */
   credential?: 'passphrase' | 'recovery';
   /**
@@ -133,6 +135,11 @@ export interface TestHooks {
   reminderBusExists?: (path: string) => boolean;
   /** P-3: the current time as an ISO string (status, reminder). */
   now?: string;
+  /**
+   * P-2a, inline only: a crash point of `profile erase` / `collection erase`. `after-event` (step 1 durable),
+   * `after-keys` (step 2 durable) and `index-before-publish` (inside the step-3 rebuild, before its publish).
+   */
+  eraseCheckpoint?: (point: 'after-event' | 'after-keys' | 'index-before-publish') => void;
 }
 
 /** An errno-style error (maps to `IO`) whose message quotes the given secrets: test hooks only. */
@@ -596,6 +603,7 @@ async function importRun(
   profile: ProfileId,
   explicitCollection: string | undefined,
   sensitivityRules: readonly UserSensitivityRule[],
+  erased: ErasedTargets,
 ) {
   const vault = await import('vault');
   const importers = await import('importers');
@@ -636,7 +644,8 @@ async function importRun(
           itemProfile,
           explicitCollection ?? profiles.defaultCollectionForItem(itemProfile as ProfileId, source, sourceTs),
         ),
-      resolveCollectionKeyId: name => vault.collectionKeyId(unlocked, profile, name),
+      // A-48: an erased profile or collection is ERASED here, also while its key is still active (step-1 window).
+      resolveCollectionKeyId: name => vault.collectionKeyId(unlocked, profile, name, erased),
       // P-1 fix round 1 (items 6 and B0): the raw bytes AND the search text the index stores are classified.
       resolveSensitivity: (source, itemPath, item) => {
         const input = {
@@ -699,6 +708,13 @@ async function importCommand(ctx: Context): Promise<void> {
     // One replay for both checks, before any write of this import.
     const profileState = profiles.loadVaultProfileState(ctx.paths.vault, { session });
     profiles.assertProfileVault(profileState); // B5: PRE_PROFILE_VAULT
+    // A-48: an erased profile or collection is refused BEFORE the consent check (its erasure withdrew the consent, so
+    // that check would give CONSENT_REQUIRED instead) and before any write.
+    if (profileState.erasedProfiles.has(profile)
+      || (explicitCollection !== undefined && profileState.erasedCollections.has(explicitCollection))) {
+      throw new CliError('ERASED', 'this profile or collection was erased; its data is not imported again');
+    }
+    const erased = profiles.erasedTargetsOf(profileState);
     profiles.assertImportConsent(profileState, profile);
 
     const options = await indexOptions(ctx, session);
@@ -718,6 +734,7 @@ async function importCommand(ctx: Context): Promise<void> {
       profile,
       explicitCollection,
       profileState.sensitivityRules,
+      erased,
     );
     let runB: ImportResult | undefined;
     let collectionsCreated = 0;
@@ -733,7 +750,7 @@ async function importCommand(ctx: Context): Promise<void> {
         throw hookError('after the collection binding', secretTexts(ctx.request.secrets));
       }
       for (const slice of nameSlices(runA.missingCollections)) {
-        collectionsCreated += ensureCollectionKeys(ctx.paths.keyring, id, { session }, profile, slice).created;
+        collectionsCreated += ensureCollectionKeys(ctx.paths.keyring, id, { session }, profile, slice, erased).created;
       }
       if (ctx.hooks.failBetweenRunsUpdate) throw hookError('index update between runs', secretTexts(ctx.request.secrets));
       updateIndex(options);
@@ -750,6 +767,7 @@ async function importCommand(ctx: Context): Promise<void> {
         profile,
         explicitCollection,
         profileState.sensitivityRules,
+        erased,
       );
       if (runB.missingCollections.length > 0) {
         throw new CliError('INTERNAL', 'internal error: the second import run still found collections without a key');
@@ -980,6 +998,100 @@ async function collectionListCommand(ctx: Context): Promise<void> {
       `${hidden(c.collection) ? `custom collection ${index + 1}` : c.collection}  profile=${c.profile ?? 'unknown'}  items=${c.itemCount}  child-prompts=${c.allowChildModelPrompts ? 'on' : 'off'}\n`,
     );
     ctx.out(lines.join(''));
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// P-2a: erase a profile or one collection by key destruction (Architecture 5.7, A-48).
+// The output never echoes the target (a custom collection name is user text, R14) and never merges the three states
+// into one word.
+
+type ErasureTargetValue = { profile: ProfileId; collection?: string };
+
+/** The erasure target of the request, validated before any key is read. */
+async function erasureTargetOf(ctx: Context): Promise<ErasureTargetValue> {
+  const profiles = await import('foundry-profiles');
+  const { command, targetProfile, targetCollection, eraseSubject } = ctx.request;
+  if (command === 'profile erase') return profiles.assertErasureTarget({ profile: targetProfile });
+  const name = command === 'collection erase' ? targetCollection : eraseSubject;
+  if (command === 'erase status' && name !== undefined && !name.includes('/')) {
+    return profiles.assertErasureTarget({ profile: name });
+  }
+  const { collection, profile } = profiles.assertProfileCollectionName(name);
+  return profiles.assertErasureTarget({ profile, collection });
+}
+
+/** The registered second copies with the keyring version each last received (A-48: N of M). */
+async function erasureCopies(ctx: Context, session: UnlockSession, id: string) {
+  const register = await keyedRegister(ctx, session, id);
+  return register.copies.map(copy => ({ label: copy.label, keyringVersion: copy.keyring?.version ?? null }));
+}
+
+interface ErasureStateValue {
+  hidden: boolean;
+  removedFromIndex: boolean;
+  keyDestroyed: { onCopies: number; ofCopies: number; stillHolding: readonly string[] };
+}
+
+/** The three states, on three lines (text) or as three fields (`--json`). */
+function printErasureState(ctx: Context, state: ErasureStateValue, limits: boolean): void {
+  const { hidden, removedFromIndex, keyDestroyed } = state;
+  if (ctx.request.json) {
+    ctx.out({ hidden, removedFromIndex, keyDestroyed: { ...keyDestroyed, stillHolding: [...keyDestroyed.stillHolding] } });
+    return;
+  }
+  const holding = keyDestroyed.stillHolding.length === 0 ? ''
+    : `; still held by: ${keyDestroyed.stillHolding.join(', ')} (updated at its next \`foundry vault seal\`)`;
+  ctx.out(`Hidden: ${hidden ? 'yes' : 'no'}\n`
+    + `Removed from the index: ${removedFromIndex ? 'yes' : 'no'}\n`
+    + `Key destroyed: on ${keyDestroyed.onCopies} of ${keyDestroyed.ofCopies} copies${holding}\n`);
+  if (limits) {
+    ctx.out(`\n${ERASE_CONSENT_NOTE}\n\n${ERASE_LIMITS.join('\n')}\n`);
+  }
+}
+
+async function eraseCommand(ctx: Context): Promise<void> {
+  const target = await erasureTargetOf(ctx);
+  const profiles = await import('foundry-profiles');
+  const index = await import('foundry-index');
+  await keyed(ctx, async (session, id) => {
+    const options = await indexOptions(ctx, session);
+    const checkpoint = ctx.hooks.eraseCheckpoint;
+    const base = options.projection ?? {};
+    const rebuildOptions: IndexStoreOptions = checkpoint === undefined ? options : {
+      ...options,
+      projection: { ...base, checkpoint: (phase, position) => {
+        base.checkpoint?.(phase, position);
+        checkpoint('index-before-publish');
+      } },
+    };
+    const copies = await erasureCopies(ctx, session, id);
+    stall(ctx.hooks);
+    const result = profiles.eraseTarget(ctx.paths.vault, { session }, target, {
+      index: {
+        generation: () => index.readIndexGeneration(ctx.paths.index, id),
+        rebuild: () => { index.rebuildIndex(rebuildOptions); },
+      },
+      copies,
+      ...(checkpoint === undefined ? {} : { checkpoint }),
+    });
+    printErasureState(ctx, result, true);
+  });
+}
+
+async function eraseStatusCommand(ctx: Context): Promise<void> {
+  const target = await erasureTargetOf(ctx);
+  const profiles = await import('foundry-profiles');
+  const index = await import('foundry-index');
+  await keyed(ctx, async (session, id) => {
+    await recoverVaultWriter(ctx, session, id);
+    const copies = await erasureCopies(ctx, session, id);
+    stall(ctx.hooks);
+    const state = profiles.erasureStatus(ctx.paths.vault, { session }, target, {
+      index: { generation: () => index.readIndexGeneration(ctx.paths.index, id) },
+      copies,
+    });
+    printErasureState(ctx, state, false);
   });
 }
 
@@ -1603,6 +1715,9 @@ const BODIES: Readonly<Record<CommandName, (ctx: Context) => Promise<void>>> = {
   'consent list': consentListCommand,
   'collection prompt-policy': collectionPromptPolicyCommand,
   'collection list': collectionListCommand,
+  'profile erase': eraseCommand,
+  'collection erase': eraseCommand,
+  'erase status': eraseStatusCommand,
 };
 
 /** The P-3 path operands as typed and as resolved, for removal from `--debug` text (finding 16). */
@@ -1671,7 +1786,10 @@ export async function executeCommand(request: CommandRequest, io: CommandIo, hoo
     // fixed text too, and the operands are removed from the `--debug` text (finding 16).
     const p3 = SECOND_COPY_COMMANDS.includes(request.command);
     const error = homeSystemError(thrown, request.home) ?? (p3 && isSystemError(thrown) ? fixedFileError(thrown) : thrown);
-    const mapped = mapError(error, { erasedInImport: request.command === 'import' });
+    const mapped = mapError(error, {
+      erasedInImport: request.command === 'import',
+      erasedTarget: request.command === 'profile add' || request.command === 'collection prompt-policy',
+    });
     if (request.debug) {
       const operands = p3 ? operandTexts(request) : [];
       io.err(debugText(error, [...secretTexts(request.secrets), ...operands]));

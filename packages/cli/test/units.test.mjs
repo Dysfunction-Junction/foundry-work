@@ -44,6 +44,10 @@ test('commands, default timeouts, --timeout bounds and filters', () => {
     'vault verify': 3600,
     'import': 21600,
     'index rebuild': 21600,
+    // P-2a erase commands (A-48): an erasure ends with a full index rebuild.
+    'profile erase': 21600,
+    'collection erase': 21600,
+    'erase status': 120,
     // P-3 second-copy commands.
     // Keyed since fix round 1: it may replay the vault to rebuild a missing register.
     'vault copy init': 600,
