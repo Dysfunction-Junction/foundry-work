@@ -12,7 +12,7 @@ import { openSqlDriver, readIndexGeneration } from 'foundry-index';
 import { decodeKeyring, decodeVaultMetadata, ensureCollectionKeys, openVaultReplay, VaultWriter } from 'vault';
 import { ERASE_CONSENT_NOTE } from '../dist/errors.js';
 import { COLLECTION_2023, erasureHome, keyStates, mailArchive, WORDS } from './erase-cli.test.mjs';
-import { PASSPHRASE } from './helpers.mjs';
+import { makeWritableTree, PASSPHRASE } from './helpers.mjs';
 
 const STDIN = { stdin: `${PASSPHRASE}\n` };
 const CUSTOM = 'partner/custom-zqvlabel';
@@ -351,8 +351,10 @@ test('(P-2a r1 #7) a copy sealed at a higher keyring version before a restore of
   assert.ok(workingVersion(h.home) >= restoredVersion + 3);
   // Restore the older working data; the copy register in the Foundry home keeps A's receipt. The index belongs to the
   // newer keyring (its keyring floor), so it goes too and is rebuilt by the erase.
+  makeWritableTree(join(h.home, 'vault'));
   rmSync(join(h.home, 'vault'), { recursive: true, force: true });
   cpSync(backup, join(h.home, 'vault'), { recursive: true });
+  makeWritableTree(join(h.home, 'index'));
   rmSync(join(h.home, 'index'), { recursive: true, force: true });
   const erased = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json']);
   assert.equal(erased.code, 0, erased.stderr);
