@@ -9,14 +9,14 @@ import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { verifyVault, VaultWriter } from '../src/index.ts';
+import { verifyVault, VaultWriter, ensureCollectionKeys, decodeKeyring } from '../src/index.ts';
 import {
-  addCopyRecord, checkSecondCopySession, COPY_REGISTERED, COPY_SEALED, copyInitRefusal, copyRegisteredBody, copyRegisterStatus, copySealedBody, diskRelation,
-  emptyRegister, fsutilType, initSecondCopy, inspectCopyTarget, loadCopyRegister, MAX_REGISTER_BYTES, mountInfoType,
-  openSecondCopySession, pathInside, probeFileSystem, readCopyIdentity, readCopyRegister, recordSeal, registerFromEvents,
-  MAX_ROOT_ENTRIES, MAX_SEGMENT_ENTRIES, replayCopyRegister, SecondCopyError, selectCopy, setLockErrorHookForTest,
-  setSegmentEntryCapForTest, verifySecondCopy,
-  writeCopyRegister,
+  addCopyRecord, assertSealFitsRegister, beginCopySeal, checkSecondCopySession, COPY_REGISTERED, COPY_SEALED,
+  COPY_UNCONFIRMED, copyInitRefusal, copyRegisteredBody, copyRegisterStatus, copySealedBody, copyUnconfirmedBody,
+  diskRelation, emptyRegister, fsutilType, initSecondCopy, inspectCopyTarget, loadCopyRegister, MAX_REGISTER_BYTES,
+  mountInfoType, newSealId, openSecondCopySession, pathInside, probeFileSystem, prospectiveSealBounds, readCopyIdentity,
+  readCopyRegister, recordSeal, registerFromEvents, MAX_ROOT_ENTRIES, MAX_SEGMENT_ENTRIES, replayCopyRegister,
+  SecondCopyError, selectCopy, setLockErrorHookForTest, setSegmentEntryCapForTest, verifySecondCopy, writeCopyRegister,
 } from '../src/second-copy.ts';
 import { blob, cases, event, fixture, identity, keyId, keyringPath } from './vault-fixture.mjs';
 
@@ -1728,4 +1728,338 @@ test('the register is rebuilt from copy.registered and copy.sealed events, idemp
   const replayed = replayCopyRegister(vault.working, { recoveryKey: Buffer.from(cases.recovery_key, 'hex') });
   assert.deepEqual(replayed, rebuilt, 'only me/system copy events count');
   assert.deepEqual(tree(vault.working), before, 'the replay writes nothing');
+});
+
+test('(P-2a r2 #1) the seal records the SHA-256 of the exact keyring bytes on the drive: SealResult, copy.sealed body and register', t => {
+  const vault = setup(t);
+  vault.append([event('TEST ONLY r2 digest')], true);
+  vault.init();
+  const { result } = vault.session();
+  const onDrive = sha(readFileSync(keyringPath(vault.drive)));
+  assert.match(result.keyringSha256, /^[0-9a-f]{64}$/u);
+  assert.equal(result.keyringSha256, onDrive, 'the digest of the drive keyring file after seal');
+  assert.equal(result.keyringSha256, sha(readFileSync(keyringPath(vault.working))));
+  // A second seal finds the same bytes on the drive (nothing written) and records the same digest.
+  const again = vault.session().result;
+  assert.equal(again.keyringWritten, false);
+  assert.equal(again.keyringSha256, onDrive);
+  const copy = { copy_id: ID, label: 'offsite', created_at: '2026-01-01T00:00:00Z', head: null, keyring: null };
+  const body = copySealedBody(copy, 'weekly', result);
+  assert.equal(body.keyring_sha256, onDrive);
+  const register = recordSeal({ ...emptyRegister(identity.vaultId), copies: [copy] }, ID, result);
+  assert.deepEqual(register.copies[0].keyring, { version: result.keyringVersion, written_at: result.sealedAt, sha256: onDrive });
+  const path = join(vault.root, 'second-copies.json');
+  writeCopyRegister(path, register);
+  assert.deepEqual(readCopyRegister(path, identity.vaultId), register);
+  const events = [
+    { kind: COPY_REGISTERED, ts: '2026-01-01T00:00:00Z', body: copyRegisteredBody(copy, 'weekly', undefined) },
+    { kind: COPY_SEALED, ts: result.sealedAt, body },
+  ];
+  assert.equal(registerFromEvents(identity.vaultId, events).copies[0].keyring.sha256, onDrive);
+});
+
+test('(P-2a r2 #1) an old register and an old copy.sealed event without the digest still read; a malformed digest is refused or skipped', t => {
+  const vault = setup(t);
+  const id = identity.vaultId;
+  const path = join(vault.root, 'second-copies.json');
+  const copy = { copy_id: ID, label: 'offsite', created_at: '2026-01-01T00:00:00Z', head: null, keyring: null };
+  const old = {
+    ...emptyRegister(id), copies: [{
+      ...copy, head: { segment: 1, manifest_sha256: 'a'.repeat(64), sealed_at: '2026-01-02T00:00:00Z' },
+      keyring: { version: 2, written_at: '2026-01-02T00:00:00Z' },
+    }],
+  };
+  writeCopyRegister(path, old);
+  assert.deepEqual(readCopyRegister(path, id), old, 'a register without sha256 reads');
+  const withDigest = structuredClone(old);
+  withDigest.copies[0].keyring.sha256 = 'b'.repeat(64);
+  writeCopyRegister(path, withDigest);
+  assert.deepEqual(readCopyRegister(path, id), withDigest);
+  for (const bad of ['B'.repeat(64), 'b'.repeat(63), 7, null]) {
+    const damaged = structuredClone(old);
+    damaged.copies[0].keyring.sha256 = bad;
+    assert.throws(() => writeCopyRegister(path, damaged), { code: 'REGISTER' }, String(bad));
+  }
+  const extra = structuredClone(withDigest);
+  extra.copies[0].keyring.other = 1;
+  assert.throws(() => writeCopyRegister(path, extra), { code: 'REGISTER' }, 'no other keyring field');
+  // Events: absent = no digest; present and malformed = the event is skipped like any malformed event.
+  const seal = {
+    previous: { segment: 0, hash: '0'.repeat(64) }, head: { segment: 3, hash: 'd'.repeat(64) }, sealedAt: '2026-01-02T00:00:00Z',
+    segmentsCopied: 3, filesCopied: 9, bytesCopied: 900, keyringVersion: 2,
+  };
+  const oldBody = copySealedBody(copy, 'weekly', seal);
+  assert.equal(Object.hasOwn(oldBody, 'keyring_sha256'), false, 'no digest field without a digest');
+  const registered = { kind: COPY_REGISTERED, ts: '2026-01-01T00:00:00Z', body: copyRegisteredBody(copy, 'weekly', undefined) };
+  const fromOld = registerFromEvents(id, [registered, { kind: COPY_SEALED, ts: '2026-01-02T00:00:00Z', body: oldBody }]);
+  assert.deepEqual(fromOld.copies[0].keyring, { version: 2, written_at: '2026-01-02T00:00:00Z' });
+  const good = { kind: COPY_SEALED, ts: '2026-01-02T00:00:00Z', body: { ...oldBody, keyring_sha256: 'c'.repeat(64) } };
+  const malformed = {
+    kind: COPY_SEALED, ts: '2026-01-03T00:00:00Z',
+    body: { ...oldBody, segment: 4, manifest_sha256: 'e'.repeat(64), sealed_at: '2026-01-03T00:00:00Z', keyring_sha256: 'C'.repeat(64) },
+  };
+  const rebuilt = registerFromEvents(id, [registered, good, malformed]);
+  assert.deepEqual(rebuilt.copies[0].keyring, { version: 2, written_at: '2026-01-02T00:00:00Z', sha256: 'c'.repeat(64) },
+    'the malformed later event is skipped');
+  assert.equal(rebuilt.copies[0].head.segment, 3);
+});
+
+test('(P-2a r3 #1) beginCopySeal, copy.unconfirmed, seal_id binding and base.pending_seals veto across restores', t => {
+  const vault = setup(t);
+  const id = identity.vaultId;
+  const path = join(vault.root, 'second-copies.json');
+  const digest = 'a'.repeat(64);
+  const s0 = '10'.repeat(16);
+  const s1 = '11'.repeat(16);
+  const s2 = '12'.repeat(16);
+  const copy = {
+    copy_id: ID, label: 'offsite', created_at: '2026-01-01T00:00:00Z',
+    head: { segment: 1, manifest_sha256: 'd'.repeat(64), sealed_at: '2026-01-02T00:00:00Z' },
+    keyring: { version: 2, written_at: '2026-01-02T00:00:00Z', sha256: digest },
+  };
+  const baseReg = { ...emptyRegister(id), copies: [copy] };
+  const pendingReg = beginCopySeal(baseReg, ID, s1);
+  assert.deepEqual(pendingReg.pending_seals, { [ID]: s1 });
+  assert.deepEqual(pendingReg.copies[0].head, copy.head);
+  assert.deepEqual(pendingReg.copies[0].keyring, { version: 2, written_at: '2026-01-02T00:00:00Z' });
+  writeCopyRegister(path, { ...pendingReg, needs_replay: true });
+  assert.deepEqual(readCopyRegister(path, id).pending_seals, { [ID]: s1 });
+
+  // Validation rejects empty pending_seals, unknown copy_id, malformed hex, or a copy that still carries sha256.
+  assert.throws(() => writeCopyRegister(path, { ...baseReg, pending_seals: {} }), { code: 'REGISTER' });
+  assert.throws(() => writeCopyRegister(path, { ...pendingReg, pending_seals: { [OTHER]: s1 } }), { code: 'REGISTER' });
+  assert.throws(() => writeCopyRegister(path, { ...pendingReg, pending_seals: { [ID]: 'bad' } }), { code: 'REGISTER' });
+  assert.throws(() => writeCopyRegister(path, { ...baseReg, pending_seals: { [ID]: s1 } }), { code: 'REGISTER' });
+
+  // recordSeal clears pending_seals completely when empty.
+  const sealResult = {
+    previous: { segment: 1, hash: 'd'.repeat(64) }, head: { segment: 2, hash: 'e'.repeat(64) },
+    sealedAt: '2026-01-03T00:00:00Z', segmentsCopied: 1, filesCopied: 3, bytesCopied: 300, keyringVersion: 3,
+    keyringSha256: 'b'.repeat(64),
+  };
+  const completedReg = recordSeal(pendingReg, ID, sealResult);
+  assert.equal(Object.hasOwn(completedReg, 'pending_seals'), false);
+  assert.equal(completedReg.copies[0].keyring.sha256, 'b'.repeat(64));
+
+  // Event-only replay: copy.unconfirmed vetoes prior receipts and rejects mismatched/legacy receipts (even at the same ts).
+  const fixedTs = '2026-01-02T00:00:00Z';
+  const regEv = { kind: COPY_REGISTERED, ts: '2026-01-01T00:00:00Z', body: copyRegisteredBody(copy, 'weekly', undefined) };
+  const seal0Ev = {
+    kind: COPY_SEALED, ts: fixedTs,
+    body: copySealedBody(copy, 'weekly', { ...sealResult, head: { segment: 1, hash: 'd'.repeat(64) }, sealedAt: fixedTs, keyringVersion: 2, keyringSha256: digest, sealId: s0 }),
+  };
+  const unconf1Ev = { kind: COPY_UNCONFIRMED, ts: fixedTs, body: copyUnconfirmedBody(copy, 'weekly', s1) };
+  const unconf2Ev = { kind: COPY_UNCONFIRMED, ts: fixedTs, body: copyUnconfirmedBody(copy, 'weekly', s2) };
+  const sealLegacyEv = {
+    kind: COPY_SEALED, ts: fixedTs,
+    body: copySealedBody(copy, 'weekly', { ...sealResult, sealedAt: fixedTs, keyringSha256: digest }),
+  };
+  const seal1Ev = {
+    kind: COPY_SEALED, ts: fixedTs,
+    body: copySealedBody(copy, 'weekly', { ...sealResult, sealedAt: fixedTs, keyringSha256: digest, sealId: s1 }),
+  };
+  const seal2Ev = {
+    kind: COPY_SEALED, ts: fixedTs,
+    body: copySealedBody(copy, 'weekly', { ...sealResult, sealedAt: fixedTs, keyringSha256: digest, sealId: s2 }),
+  };
+
+  const afterUnconf = registerFromEvents(id, [regEv, seal0Ev, unconf1Ev]);
+  assert.equal(afterUnconf.copies[0].keyring.sha256, undefined);
+  assert.deepEqual(afterUnconf.pending_seals, { [ID]: s1 });
+
+  // A legacy receipt without seal_id or a receipt from an earlier attempt (s1 after unconf2) cannot clear s2.
+  const mismatched = registerFromEvents(id, [regEv, seal0Ev, unconf1Ev, sealLegacyEv, unconf2Ev, seal1Ev]);
+  assert.equal(mismatched.copies[0].keyring.sha256, undefined);
+  assert.deepEqual(mismatched.pending_seals, { [ID]: s2 });
+
+  // Matching seal_id restores sha256 and clears pending_seals; idempotent across duplicate replay.
+  const matchedEvents = [regEv, seal0Ev, unconf1Ev, unconf2Ev, seal2Ev];
+  const matched = registerFromEvents(id, matchedEvents);
+  assert.equal(matched.copies[0].keyring.sha256, digest);
+  assert.equal(Object.hasOwn(matched, 'pending_seals'), false);
+  assert.deepEqual(registerFromEvents(id, [...matchedEvents, ...matchedEvents]), matched);
+
+  // Base-merge replay: base.pending_seals survives when events come from an older restored vault lacking s2.
+  const mergedRestored = registerFromEvents(id, [regEv, seal0Ev], beginCopySeal(baseReg, ID, s2));
+  assert.equal(mergedRestored.copies[0].keyring.sha256, undefined);
+  assert.deepEqual(mergedRestored.pending_seals, { [ID]: s2 });
+
+  // Label reassignment removes both the old copy and its pending_seals entry so validateRegister passes.
+  const reassigned = registerFromEvents(id, [
+    regEv, unconf1Ev,
+    { kind: COPY_REGISTERED, ts: '2026-01-04T00:00:00Z', body: copyRegisteredBody({ ...copy, copy_id: OTHER }, 'weekly', undefined) },
+  ]);
+  assert.equal(reassigned.copies.length, 1);
+  assert.equal(reassigned.copies[0].copy_id, OTHER);
+  assert.equal(Object.hasOwn(reassigned, 'pending_seals'), false);
+});
+
+test('(P-2a r3 #2) assertSealFitsRegister rejects a legacy register near MAX_REGISTER_BYTES before any drive write', () => {
+  const id = identity.vaultId;
+  let reg = emptyRegister(id);
+  const sealId = newSealId();
+  // Fill with copies until one more legacy seal fits, but adding sha256/pending_seals exceeds MAX_REGISTER_BYTES.
+  const targetCopy = {
+    copy_id: ID, label: 'offsite', created_at: '2026-01-01T00:00:00Z',
+    head: { segment: 1, manifest_sha256: 'd'.repeat(64), sealed_at: '2026-01-02T00:00:00Z' },
+    keyring: { version: 2, written_at: '2026-01-02T00:00:00Z' },
+  };
+  const extraCopies = [];
+  for (let i = 1; i <= 5000; i++) {
+    const hexId = i.toString(16).padStart(32, '0');
+    extraCopies.push({
+      copy_id: hexId, label: `c-${i}`, created_at: '2026-01-01T00:00:00Z',
+      head: { segment: 1, manifest_sha256: 'a'.repeat(64), sealed_at: '2026-01-02T00:00:00Z' },
+      keyring: null,
+    });
+    if (i % 100 === 0) {
+      const candidate = { ...reg, copies: [targetCopy, ...extraCopies] };
+      const size = Buffer.from(JSON.stringify(candidate)).length;
+      if (size > MAX_REGISTER_BYTES - 250) break;
+    }
+  }
+  reg = { ...reg, copies: [targetCopy, ...extraCopies] };
+  // Trim extraCopies one by one until the canonical size is within [MAX_REGISTER_BYTES - 70, MAX_REGISTER_BYTES].
+  while (Buffer.from(JSON.stringify(reg)).length > MAX_REGISTER_BYTES) {
+    reg.copies.pop();
+  }
+  // Adjust the last few padding entries' labels (up to 32 chars each) so canonical JSON sits within 20 bytes of 1 MiB.
+  for (let idx = reg.copies.length - 1; idx >= Math.max(1, reg.copies.length - 10); idx--) {
+    const entry = reg.copies[idx];
+    for (let len = entry.label.length + 1; len <= 32; len++) {
+      const prevLabel = entry.label;
+      entry.label = `p${idx}-${'x'.repeat(len - String(idx).length - 2)}`;
+      if (Buffer.from(JSON.stringify(reg)).length > MAX_REGISTER_BYTES) {
+        entry.label = prevLabel;
+        break;
+      }
+    }
+  }
+  // Ensure reg itself is a valid readable register <= MAX_REGISTER_BYTES.
+  assert.ok(Buffer.from(JSON.stringify(reg)).length <= MAX_REGISTER_BYTES);
+  assert.ok(Buffer.from(JSON.stringify(reg)).length > MAX_REGISTER_BYTES - 60);
+  assert.throws(() => assertSealFitsRegister(reg, ID, sealId), { code: 'REGISTER', reason: 'too-large' });
+});
+
+test('(P-2a r4 #1) registerFromEvents preserves an unwitnessed pending seal across pre-registration vault restores and fails closed on label conflict', () => {
+  const id = identity.vaultId;
+  const s1 = '11'.repeat(16);
+  const copy = {
+    copy_id: ID, label: 'offsite', created_at: '2026-01-01T00:00:00Z',
+    head: { segment: 1, manifest_sha256: 'd'.repeat(64), sealed_at: '2026-01-02T00:00:00Z' },
+    keyring: { version: 2, written_at: '2026-01-02T00:00:00Z', sha256: 'a'.repeat(64) },
+  };
+  const pendingReg = beginCopySeal({ ...emptyRegister(id), copies: [copy] }, ID, s1);
+
+  // Restored vault predating copy registration (no copy.* events): copy is preserved without sha256 and pending_seals stays set.
+  const preserved = registerFromEvents(id, [], pendingReg);
+  assert.deepEqual(preserved.copies, [{
+    ...copy,
+    keyring: { version: 2, written_at: '2026-01-02T00:00:00Z' },
+  }]);
+  assert.deepEqual(preserved.pending_seals, { [ID]: s1 });
+
+  // If another copy_id in the restored vault already holds the same label, fail closed rather than dropping the pending copy.
+  const otherRegistered = {
+    kind: COPY_REGISTERED, ts: '2026-01-01T00:00:00Z',
+    body: copyRegisteredBody({ ...copy, copy_id: OTHER }, 'weekly', undefined),
+  };
+  assert.throws(() => registerFromEvents(id, [otherRegistered], pendingReg), { code: 'REGISTER', reason: 'pending-conflict' });
+
+  // When the pending attempt WAS witnessed before label reassignment, reassignment removes it cleanly without conflict.
+  const witnessedReassign = registerFromEvents(id, [
+    { kind: COPY_REGISTERED, ts: '2026-01-01T00:00:00Z', body: copyRegisteredBody(copy, 'weekly', undefined) },
+    { kind: COPY_UNCONFIRMED, ts: '2026-01-02T00:00:00Z', body: copyUnconfirmedBody(copy, 'weekly', s1) },
+    { kind: COPY_REGISTERED, ts: '2026-01-04T00:00:00Z', body: copyRegisteredBody({ ...copy, copy_id: OTHER }, 'weekly', undefined) },
+  ], pendingReg);
+  assert.equal(witnessedReassign.copies.length, 1);
+  assert.equal(witnessedReassign.copies[0].copy_id, OTHER);
+  assert.equal(Object.hasOwn(witnessedReassign, 'pending_seals'), false);
+});
+
+test('(P-2a r4 #2) prospectiveSealBounds computes exact prospective segment and keyringVersion read-only and assertSealFitsRegister accepts exact-fit version 9', t => {
+  const vault = setup(t);
+  const id = identity.vaultId;
+  const recovery = { recoveryKey: Buffer.from(cases.recovery_key, 'hex') };
+
+  // Genesis vault without me/system: segment 0, keyringVersion = version + 1.
+  assert.deepEqual(prospectiveSealBounds(vault.working, vault.unlocked), {
+    segment: 0, keyringVersion: vault.unlocked.keyring.version + 1,
+  });
+
+  // Unclosed event in open/: prospective segment becomes 1.
+  vault.append([event('TEST ONLY r4 open')], false);
+  assert.deepEqual(prospectiveSealBounds(vault.working, vault.unlocked), {
+    segment: 1, keyringVersion: vault.unlocked.keyring.version + 1,
+  });
+
+  // Closed segment 1: prospective segment remains 1.
+  vault.append([event('TEST ONLY r4 closed')], true);
+  assert.deepEqual(prospectiveSealBounds(vault.working, vault.unlocked), {
+    segment: 1, keyringVersion: vault.unlocked.keyring.version + 1,
+  });
+
+  // Once me/system exists, prospective keyringVersion equals current keyring.version (no +1 inflation).
+  ensureCollectionKeys(keyringPath(vault.working), id, recovery, 'me', ['system']);
+  const decoded = decodeKeyring(readFileSync(keyringPath(vault.working)), recovery, id);
+  try {
+    assert.deepEqual(prospectiveSealBounds(vault.working, decoded), {
+      segment: 1, keyringVersion: decoded.keyring.version,
+    });
+    // Damaged HEAD.json is rejected rather than silently swallowed.
+    writeFileSync(join(vault.working, 'HEAD.json'), Buffer.from('{"manifest_sha256":"' + 'f'.repeat(64) + '","segment":1}'));
+    assert.throws(() => prospectiveSealBounds(vault.working, decoded), { code: 'WORKING_VAULT_DAMAGED', reason: 'HEAD' });
+  } finally {
+    decoded.masterKey.fill(0);
+    for (const key of decoded.keys.values()) key.fill(0);
+  }
+
+  // Exact-fit completed register at version 9 fits MAX_REGISTER_BYTES while version 10 overflows by 1 byte.
+  const targetCopy = {
+    copy_id: ID, label: 'offsite', created_at: '2026-01-01T00:00:00Z',
+    head: null, keyring: null,
+  };
+  const extraCopies = [];
+  for (let i = 1; i <= 5000; i++) {
+    extraCopies.push({
+      copy_id: i.toString(16).padStart(32, '0'), label: `c-${i}`, created_at: '2026-01-01T00:00:00Z',
+      head: { segment: 1, manifest_sha256: 'a'.repeat(64), sealed_at: '2026-01-02T00:00:00Z' },
+      keyring: null,
+    });
+    if (i % 100 === 0) {
+      const preview = recordSeal({ ...emptyRegister(id), copies: [targetCopy, ...extraCopies] }, ID, {
+        head: { segment: 1, hash: '0'.repeat(64) }, sealedAt: '9999-12-31T23:59:59Z', keyringVersion: 9,
+        keyringSha256: '0'.repeat(64),
+      });
+      if (Buffer.from(JSON.stringify(preview)).length > MAX_REGISTER_BYTES - 250) break;
+    }
+  }
+  let reg = { ...emptyRegister(id), copies: [targetCopy, ...extraCopies] };
+  const completedSize = (r, keyringVersion) => {
+    const c = {
+      ...recordSeal(r, ID, {
+        head: { segment: 1, hash: '0'.repeat(64) }, sealedAt: '9999-12-31T23:59:59Z', keyringVersion,
+        keyringSha256: '0'.repeat(64),
+      }),
+      needs_replay: false,
+    };
+    return Buffer.from(JSON.stringify(c)).length;
+  };
+  while (completedSize(reg, 9) > MAX_REGISTER_BYTES) reg.copies.pop();
+  for (let idx = reg.copies.length - 1; idx >= Math.max(1, reg.copies.length - 10); idx--) {
+    const entry = reg.copies[idx];
+    for (let len = entry.label.length + 1; len <= 32; len++) {
+      const prev = entry.label;
+      entry.label = `p${idx}-${'x'.repeat(len - String(idx).length - 2)}`;
+      if (completedSize(reg, 9) > MAX_REGISTER_BYTES) {
+        entry.label = prev;
+        break;
+      }
+    }
+  }
+  assert.equal(completedSize(reg, 9), MAX_REGISTER_BYTES);
+  assert.equal(completedSize(reg, 10), MAX_REGISTER_BYTES + 1);
+  const sealId = newSealId();
+  assert.doesNotThrow(() => assertSealFitsRegister(reg, ID, sealId, { segment: 1, keyringVersion: 9 }));
+  assert.throws(() => assertSealFitsRegister(reg, ID, sealId, { segment: 1, keyringVersion: 10 }), { code: 'REGISTER', reason: 'too-large' });
 });

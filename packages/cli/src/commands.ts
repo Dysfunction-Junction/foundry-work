@@ -15,12 +15,14 @@ import { runInNewContext } from 'node:vm';
 import type { IndexStoreOptions } from 'foundry-index';
 import type { ConsentRecord, ProfileId, UserSensitivityRule } from 'foundry-profiles';
 import type { ImportResult } from 'importers';
-import type { UnlockSession } from 'vault';
+import type { ErasedTargets, UnlockSession } from 'vault';
 // Types only (erased): the P-3 modules themselves load through `await import('vault/second-copy')` in their handlers.
 import type { CommandRunner, CopyCheckpoint, FileSystemProbe } from 'vault/second-copy';
 import { checkPathOperands, SECOND_COPY_COMMANDS } from './args.ts';
 import type { CommandName, SearchFilters } from './args.ts';
-import { CliError, debugText, errorLine, isRecoveryFormatError, mapError } from './errors.ts';
+import {
+  CliError, debugText, ERASE_CONSENT_NOTE, ERASE_LIMITS, errorLine, isRecoveryFormatError, mapError, usage,
+} from './errors.ts';
 import { fixedFileError, homeSystemError, isSystemError, withFixedFileErrors, withHomeSystemErrors } from './files.ts';
 
 export const PROFILE: ProfileId = 'me';
@@ -65,6 +67,8 @@ export interface CommandRequest {
   adopt?: boolean;
   /** `vault verify-copy --anchor`: the compact anchor text (validated by `parseAnchor`). */
   anchor?: string;
+  /** P-2a `erase status`: a profile or a `<profile>/<name>` collection. */
+  eraseSubject?: string;
   /** Keyed commands: which secret unlocks the vault. */
   credential?: 'passphrase' | 'recovery';
   /**
@@ -133,6 +137,21 @@ export interface TestHooks {
   reminderBusExists?: (path: string) => boolean;
   /** P-3: the current time as an ISO string (status, reminder). */
   now?: string;
+  /**
+   * P-2a, inline only: a crash point of `profile erase` / `collection erase`. `after-event` (step 1 durable),
+   * `after-keys` (step 2 durable) and `index-before-publish` (inside the step-3 rebuild, before its publish).
+   */
+  eraseCheckpoint?: (point: 'after-event' | 'before-keys' | 'after-keys' | 'index-before-publish') => void;
+  /**
+   * R26-2, inline only: the copy-register read/replay of `profile erase` / `collection erase` / `erase status` fails.
+   * `true` throws a `VaultFormatError` (the existing fault); an Error object is thrown as-is (R27-2: a hook that
+   * carries an fs `code` such as EACCES exercises the "copies not counted" path, one without a code exercises INTERNAL).
+   */
+  eraseRegisterFault?: boolean | Error;
+  /** R28-1, inline only: runs inside `vault seal` after writing the pending register and before appending `copy.unconfirmed`. */
+  sealAfterPendingRegister?: () => void;
+  /** R28-1, inline only: runs inside `vault seal` after appending `copy.sealed` and before clearing `pending_seals`. */
+  sealAfterReceiptEvent?: () => void;
 }
 
 /** An errno-style error (maps to `IO`) whose message quotes the given secrets: test hooks only. */
@@ -596,6 +615,7 @@ async function importRun(
   profile: ProfileId,
   explicitCollection: string | undefined,
   sensitivityRules: readonly UserSensitivityRule[],
+  erased: ErasedTargets,
 ) {
   const vault = await import('vault');
   const importers = await import('importers');
@@ -636,7 +656,8 @@ async function importRun(
           itemProfile,
           explicitCollection ?? profiles.defaultCollectionForItem(itemProfile as ProfileId, source, sourceTs),
         ),
-      resolveCollectionKeyId: name => vault.collectionKeyId(unlocked, profile, name),
+      // A-48: an erased profile or collection is ERASED here, also while its key is still active (step-1 window).
+      resolveCollectionKeyId: name => vault.collectionKeyId(unlocked, profile, name, erased),
       // P-1 fix round 1 (items 6 and B0): the raw bytes AND the search text the index stores are classified.
       resolveSensitivity: (source, itemPath, item) => {
         const input = {
@@ -690,6 +711,10 @@ async function importCommand(ctx: Context): Promise<void> {
     ctx.request.importCollection === undefined
       ? undefined
       : profiles.assertCollectionForProfile(profile, ctx.request.importCollection);
+  // R26-6: `<profile>/system` is a reserved name. A new import into it is refused before anything is read or written.
+  if (explicitCollection !== undefined && explicitCollection === `${profile}/system`) {
+    throw usage('the collection name <profile>/system is reserved; choose another --collection');
+  }
 
   await keyed(ctx, async (session, id) => {
     // An earlier command may have stopped inside a segment seal (a pending HEAD). The read-only replay of the index
@@ -699,6 +724,13 @@ async function importCommand(ctx: Context): Promise<void> {
     // One replay for both checks, before any write of this import.
     const profileState = profiles.loadVaultProfileState(ctx.paths.vault, { session });
     profiles.assertProfileVault(profileState); // B5: PRE_PROFILE_VAULT
+    // A-48: an erased profile or collection is refused BEFORE the consent check (its erasure withdrew the consent, so
+    // that check would give CONSENT_REQUIRED instead) and before any write. R26-1: the one withdrawn check decides.
+    if (profiles.isTargetWithdrawn(profileState, { profile })
+      || (explicitCollection !== undefined && profiles.isTargetWithdrawn(profileState, { collection: explicitCollection }))) {
+      throw new CliError('ERASED', 'this profile or collection was erased; its data is not imported again');
+    }
+    const erased = profiles.erasedTargetsOf(profileState);
     profiles.assertImportConsent(profileState, profile);
 
     const options = await indexOptions(ctx, session);
@@ -718,6 +750,7 @@ async function importCommand(ctx: Context): Promise<void> {
       profile,
       explicitCollection,
       profileState.sensitivityRules,
+      erased,
     );
     let runB: ImportResult | undefined;
     let collectionsCreated = 0;
@@ -733,7 +766,7 @@ async function importCommand(ctx: Context): Promise<void> {
         throw hookError('after the collection binding', secretTexts(ctx.request.secrets));
       }
       for (const slice of nameSlices(runA.missingCollections)) {
-        collectionsCreated += ensureCollectionKeys(ctx.paths.keyring, id, { session }, profile, slice).created;
+        collectionsCreated += ensureCollectionKeys(ctx.paths.keyring, id, { session }, profile, slice, erased).created;
       }
       if (ctx.hooks.failBetweenRunsUpdate) throw hookError('index update between runs', secretTexts(ctx.request.secrets));
       updateIndex(options);
@@ -750,6 +783,7 @@ async function importCommand(ctx: Context): Promise<void> {
         profile,
         explicitCollection,
         profileState.sensitivityRules,
+        erased,
       );
       if (runB.missingCollections.length > 0) {
         throw new CliError('INTERNAL', 'internal error: the second import run still found collections without a key');
@@ -984,6 +1018,158 @@ async function collectionListCommand(ctx: Context): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// P-2a: erase a profile or one collection by key destruction (Architecture 5.7, A-48).
+// The output never echoes the target (a custom collection name is user text, R14) and never merges the three states
+// into one word.
+
+type ErasureTargetValue = { profile: ProfileId; collection?: string };
+
+/** The erasure target of the request, validated before any key is read. */
+async function erasureTargetOf(ctx: Context): Promise<ErasureTargetValue> {
+  const profiles = await import('foundry-profiles');
+  const { command, targetProfile, targetCollection, eraseSubject } = ctx.request;
+  if (command === 'profile erase') return profiles.assertErasureTarget({ profile: targetProfile });
+  const name = command === 'collection erase' ? targetCollection : eraseSubject;
+  if (command === 'erase status' && name !== undefined && !name.includes('/')) {
+    return profiles.assertErasureTarget({ profile: name });
+  }
+  const { collection, profile } = profiles.assertProfileCollectionName(name);
+  return profiles.assertErasureTarget({ profile, collection });
+}
+
+/**
+ * The registered second copies with the keyring digest each last received (A-48: N of M). R26-2: called only after
+ * the erasure steps, and never fails the erase: a register that cannot be read or rebuilt from the vault gives
+ * undefined ("copies not counted"). Nothing is written here.
+ */
+function erasureCopiesOf(vault: VaultModule, ctx: Context, session: UnlockSession, id: string) {
+  try {
+    const fault = ctx.hooks.eraseRegisterFault;
+    if (fault) throw fault instanceof Error ? fault : new vault.VaultFormatError('HEAD', 'TEST ONLY register replay fault');
+    const state = vault.loadCopyRegister(registerPath(ctx), id);
+    const register = state.rebuild
+      ? vault.replayCopyRegister(ctx.paths.vault, { session }, state.readable ? state.register : undefined)
+      : state.register;
+    // R27-1: a copy is matched by the digest of the keyring its last seal wrote (absent in an older register: null).
+    // R28-1: any copy with an in-flight seal in `pending_seals` is unconfirmed until its matching receipt lands.
+    const pending = register.pending_seals ?? {};
+    return register.copies.map(copy => ({
+      label: copy.label,
+      keyringSha256: Object.hasOwn(pending, copy.copy_id) ? null : (copy.keyring?.sha256 ?? null),
+    }));
+  } catch (error) {
+    // R27-2: a file-system error at the register read/replay boundary (an error with a string fs `code`, e.g.
+    // EACCES, EPERM, EIO) gives "copies not counted"; the erase never fails for an unreadable register. Anything
+    // else still goes to the fixed INTERNAL line.
+    // Node's own programming errors (`ERR_*` codes, e.g. ERR_INVALID_ARG_TYPE) are not fs errors: INTERNAL.
+    if (!(error instanceof Error)) throw error;
+    if (error.name === 'VaultFormatError' || error.name === 'SecondCopyError') return undefined;
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && /^E[A-Z0-9]+$/u.test(code)) return undefined;
+    throw error;
+  }
+}
+
+type RecoveryValue = 'recovery-needed';
+
+interface ErasureStateValue {
+  hidden: boolean | RecoveryValue;
+  removedFromIndex: boolean | RecoveryValue;
+  keyDestroyed:
+    | { onCopies: number; ofCopies: number; stillHolding: readonly string[] }
+    | { copiesCounted: false; onWorkingKeyring: boolean }
+    | RecoveryValue;
+}
+
+/** R26-2: the fixed text of a state that only the matching writer can recover (the erase command recovers it). */
+const RECOVERY_TEXT = 'recovery needed (run the same erase again to finish it)';
+
+function yesNo(value: boolean | RecoveryValue): string {
+  return value === 'recovery-needed' ? RECOVERY_TEXT : value ? 'yes' : 'no';
+}
+
+function keyLine(keyDestroyed: ErasureStateValue['keyDestroyed']): string {
+  if (keyDestroyed === 'recovery-needed') return `Key destroyed: ${RECOVERY_TEXT}`;
+  if ('copiesCounted' in keyDestroyed) {
+    return `Key destroyed: in the working keyring: ${keyDestroyed.onWorkingKeyring ? 'yes' : 'no'}; second copies not `
+      + 'counted (the second-copy register could not be read)';
+  }
+  const holding = keyDestroyed.stillHolding.length === 0 ? ''
+    : `; not confirmed: ${keyDestroyed.stillHolding.join(', ')} (a copy is confirmed after a \`foundry vault seal\``
+      + ' that follows the erasure and every later key change)';
+  return `Key destroyed: on ${keyDestroyed.onCopies} of ${keyDestroyed.ofCopies} copies${holding}`;
+}
+
+/** The three states, on three lines (text) or as three fields (`--json`). */
+function printErasureState(ctx: Context, state: ErasureStateValue, limits: boolean): void {
+  const { hidden, removedFromIndex, keyDestroyed } = state;
+  if (ctx.request.json) {
+    ctx.out({
+      hidden,
+      removedFromIndex,
+      keyDestroyed: typeof keyDestroyed === 'string' || 'copiesCounted' in keyDestroyed ? keyDestroyed
+        : { ...keyDestroyed, stillHolding: [...keyDestroyed.stillHolding] },
+      // R26-7: an erase (not `erase status`) also carries the disclosure sentence, as its own field.
+      ...(limits ? { disclosure: ERASE_CONSENT_NOTE } : {}),
+    });
+    return;
+  }
+  ctx.out(`Hidden: ${yesNo(hidden)}\n`
+    + `Removed from the index: ${yesNo(removedFromIndex)}\n`
+    + `${keyLine(keyDestroyed)}\n`);
+  if (limits) {
+    ctx.out(`\n${ERASE_CONSENT_NOTE}\n\n${ERASE_LIMITS.join('\n')}\n`);
+  }
+}
+
+async function eraseCommand(ctx: Context): Promise<void> {
+  const target = await erasureTargetOf(ctx);
+  const profiles = await import('foundry-profiles');
+  const index = await import('foundry-index');
+  const secondCopy = await import('vault/second-copy');
+  await keyed(ctx, async (session, id) => {
+    const options = await indexOptions(ctx, session);
+    const checkpoint = ctx.hooks.eraseCheckpoint;
+    const base = options.projection ?? {};
+    const rebuildOptions: IndexStoreOptions = checkpoint === undefined ? options : {
+      ...options,
+      projection: { ...base, checkpoint: (phase, position) => {
+        base.checkpoint?.(phase, position);
+        checkpoint('index-before-publish');
+      } },
+    };
+    stall(ctx.hooks);
+    // R26-2: no read-only replay before the steps. The vault writer recovers inside step 1, the index writer inside
+    // step 3, and the copies are counted afterwards.
+    const result = profiles.eraseTarget(ctx.paths.vault, { session }, target, {
+      index: {
+        generation: () => index.readIndexGeneration(ctx.paths.index, id),
+        ensure: isCurrent => index.rebuildIndexUnlessCurrent(rebuildOptions, isCurrent),
+      },
+      copies: () => erasureCopiesOf(secondCopy, ctx, session, id),
+      ...(checkpoint === undefined ? {} : { checkpoint }),
+    });
+    printErasureState(ctx, result, true);
+  });
+}
+
+/** R26-2: read-only. No writer is opened; a state that needs a writer's recovery prints "recovery needed". */
+async function eraseStatusCommand(ctx: Context): Promise<void> {
+  const target = await erasureTargetOf(ctx);
+  const profiles = await import('foundry-profiles');
+  const index = await import('foundry-index');
+  const secondCopy = await import('vault/second-copy');
+  await keyed(ctx, async (session, id) => {
+    stall(ctx.hooks);
+    const state = profiles.erasureStatus(ctx.paths.vault, { session }, target, {
+      index: { generation: () => index.readIndexGeneration(ctx.paths.index, id) },
+      copies: () => erasureCopiesOf(secondCopy, ctx, session, id),
+    });
+    printErasureState(ctx, state, false);
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // P-3: Mode B second copy, write-once export and reminders (Architecture 8.1, A-44).
 // Output never echoes the drive path or the home path (either could hold a pasted secret).
 
@@ -1052,11 +1238,11 @@ async function keyedRegister(ctx: Context, session: UnlockSession, id: string): 
   }
 }
 
-/** Append one `copy.*` event under `me`'s `system` key (counts, ids and hashes only). */
-async function appendCopyEvent(
-  ctx: Context, session: UnlockSession, id: string, keyId: string, kind: string, ts: string, body: Record<string, unknown>,
-): Promise<void> {
-  const vault = await import('vault/second-copy');
+/** Append one `copy.*` event synchronously under `me`'s `system` key (counts, ids and hashes only). */
+function appendCopyEventSync(
+  vault: VaultModule, ctx: Context, session: UnlockSession, id: string, keyId: string, kind: string, ts: string,
+  body: Record<string, unknown>,
+): void {
   const unlocked = vault.decodeKeyring(readKeyring(ctx), { session }, id);
   try {
     const writer = vault.VaultWriter.open(ctx.paths.vault, unlocked);
@@ -1069,6 +1255,14 @@ async function appendCopyEvent(
     unlocked.masterKey.fill(0);
     for (const key of unlocked.keys.values()) key.fill(0);
   }
+}
+
+/** Append one `copy.*` event under `me`'s `system` key (counts, ids and hashes only). */
+async function appendCopyEvent(
+  ctx: Context, session: UnlockSession, id: string, keyId: string, kind: string, ts: string, body: Record<string, unknown>,
+): Promise<void> {
+  const vault = await import('vault/second-copy');
+  appendCopyEventSync(vault, ctx, session, id, keyId, kind, ts, body);
 }
 
 /** `me`'s `system` collection key (created on first use), for the `copy.*` events. */
@@ -1313,7 +1507,22 @@ async function sealCommand(ctx: Context): Promise<void> {
     // Read-only so far: the register (or its replay) and the selected record.
     let register = await keyedRegister(ctx, session, id);
     const copy = selectSessionCopy(vault, register, ctx, id);
+    const sealId = vault.newSealId();
     const recorded = copy.head === null ? null : { segment: copy.head.segment, hash: copy.head.manifest_sha256 };
+    // R29-2: run keyless phase-1 drive checks first, then bounded read-only working-vault preparation for exact
+    // prospective `segment` and `keyringVersion` before `assertSealFitsRegister` and before any write on either side.
+    vault.checkSecondCopySession(ctx.paths.vault, target, {
+      recorded, copyId: copy.copy_id, ...targetOptions(ctx),
+    });
+    const prepUnlocked = vault.decodeKeyring(readKeyring(ctx), { session }, id);
+    let bounds: { segment: number; keyringVersion: number };
+    try {
+      bounds = vault.prospectiveSealBounds(ctx.paths.vault, prepUnlocked);
+    } finally {
+      prepUnlocked.masterKey.fill(0);
+      for (const key of prepUnlocked.keys.values()) key.fill(0);
+    }
+    vault.assertSealFitsRegister(register, copy.copy_id, sealId, bounds);
     // Steps 1 to 3 (keyless, read-only), then the drive's lock and its recovery (R18-2).
     const copySession = vault.openSecondCopySession(ctx.paths.vault, target, {
       recorded, copyId: copy.copy_id, ...targetOptions(ctx),
@@ -1327,26 +1536,38 @@ async function sealCommand(ctx: Context): Promise<void> {
       // Working-device writes start only now, after the drive passed steps 1 to 3: an earlier command may have
       // stopped inside a segment seal, and the writer completes or rolls it back.
       await recoverVaultWriter(ctx, session, id);
-      // Before the keyring copy (step 7): `me`'s `system` key for the `copy.sealed` event exists, so the keyring on
-      // the drive already holds it.
+      // Before the keyring copy (step 7): `me`'s `system` key for the `copy.unconfirmed`/`copy.sealed` events exists,
+      // so the keyring on the drive already holds it.
       keyId = await systemKeyId(ctx, session, id);
       const unlocked = vault.decodeKeyring(readKeyring(ctx), { session }, id);
       try {
         stall(ctx.hooks);
-        result = copySession.seal(unlocked);
+        result = copySession.seal(unlocked, {
+          now: () => nowOf(ctx),
+          beforeKeyring: ({ startedAt, segment, keyringVersion }) => {
+            vault.assertSealFitsRegister(register, copy.copy_id, sealId, { segment, keyringVersion });
+            // R28-1: durably invalidate confirmation in both the register and vault events before `publishDriveKeyring`.
+            register = vault.beginCopySeal(register, copy.copy_id, sealId);
+            vault.writeCopyRegister(path, { ...register, needs_replay: true });
+            ctx.hooks.sealAfterPendingRegister?.();
+            appendCopyEventSync(vault, ctx, session, id, keyId, vault.COPY_UNCONFIRMED, startedAt,
+              vault.copyUnconfirmedBody(copy, register.cadence, sealId));
+          },
+        });
       } finally {
         unlocked.masterKey.fill(0);
         for (const key of unlocked.keys.values()) key.fill(0);
       }
+      // Step 8 under the drive lock (R18-2, R28-1): append `copy.sealed` carrying `seal_id` first, then clear
+      // `pending_seals` and `needs_replay` in the final register write.
+      appendCopyEventSync(vault, ctx, session, id, keyId, vault.COPY_SEALED, result.sealedAt,
+        vault.copySealedBody(copy, register.cadence, { ...result, sealId }));
+      ctx.hooks.sealAfterReceiptEvent?.();
+      register = vault.recordSeal(register, copy.copy_id, result);
+      vault.writeCopyRegister(path, { ...register, needs_replay: false });
     } finally {
       copySession.release();
     }
-    // Step 8, events first and register second (R18-2): a crash between them leaves the register flagged, and the
-    // next keyed second-copy command rebuilds it from the events.
-    vault.writeCopyRegister(path, { ...register, needs_replay: true });
-    await appendCopyEvent(ctx, session, id, keyId, vault.COPY_SEALED, result.sealedAt, vault.copySealedBody(copy, register.cadence, result));
-    register = vault.recordSeal(register, copy.copy_id, result);
-    vault.writeCopyRegister(path, { ...register, needs_replay: false });
     // The seal is committed. An optional SVG that cannot be written is a warning: the anchor text and step 9 below are
     // still printed (finding 18).
     let anchorSvgWritten = false;
@@ -1603,6 +1824,9 @@ const BODIES: Readonly<Record<CommandName, (ctx: Context) => Promise<void>>> = {
   'consent list': consentListCommand,
   'collection prompt-policy': collectionPromptPolicyCommand,
   'collection list': collectionListCommand,
+  'profile erase': eraseCommand,
+  'collection erase': eraseCommand,
+  'erase status': eraseStatusCommand,
 };
 
 /** The P-3 path operands as typed and as resolved, for removal from `--debug` text (finding 16). */
@@ -1671,7 +1895,10 @@ export async function executeCommand(request: CommandRequest, io: CommandIo, hoo
     // fixed text too, and the operands are removed from the `--debug` text (finding 16).
     const p3 = SECOND_COPY_COMMANDS.includes(request.command);
     const error = homeSystemError(thrown, request.home) ?? (p3 && isSystemError(thrown) ? fixedFileError(thrown) : thrown);
-    const mapped = mapError(error, { erasedInImport: request.command === 'import' });
+    const mapped = mapError(error, {
+      erasedInImport: request.command === 'import',
+      erasedTarget: request.command === 'profile add' || request.command === 'collection prompt-policy',
+    });
     if (request.debug) {
       const operands = p3 ? operandTexts(request) : [];
       io.err(debugText(error, [...secretTexts(request.secrets), ...operands]));

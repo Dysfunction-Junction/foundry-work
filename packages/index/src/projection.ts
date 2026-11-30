@@ -93,6 +93,8 @@ function prepareStatements(db: SqlDriver) {
     `),
     saveBlobCursor: db.prepare("INSERT OR REPLACE INTO meta VALUES ('rebuild_blob_cursor', ?)"),
     insertHidden: db.prepare('INSERT OR IGNORE INTO hidden VALUES (?, ?)'),
+    insertErased: db.prepare('INSERT OR IGNORE INTO erased VALUES (?, ?)'),
+    isErased: db.prepare("SELECT 1 FROM erased WHERE (scope, target) IN (('key', ?), ('profile', ?), ('collection', ?))"),
     isHidden: db.prepare(`
       SELECT 1 FROM hidden WHERE (scope, target) IN (
         ('item', ?), ('event', ?), ('key', ?), ('profile', ?), ('collection', ?)
@@ -146,6 +148,10 @@ function recordHidden(stmts: Statements, entry: VaultReplayItem): void {
       throw new IndexError('PROJECTION', 'Expected a lowercase hexadecimal tombstone HMAC.');
     }
     insert.run(scope, target);
+    // R26-3: an erasure (A-48 step 1) also blocks the importer item keys of its target.
+    if (kind === 'key.destroyed' && (scope === 'collection' || scope === 'profile' || scope === 'key')) {
+      stmts.insertErased.run(scope, target);
+    }
     targets++;
   }
   const reference = body.target_ref ?? body.event_seq;
@@ -188,7 +194,9 @@ function projectEvent(stmts: Statements, { event, seq, keyId }: Event): void {
   const itemId = kind === 'item.imported' ? optionalString(body?.item_id, 'item_id') ?? String(seq) : null;
   // Same rule as the importer's vault scan: every item.imported event under a live key counts,
   // hidden or not. Only the stored body.item_key is used; the index never recomputes a key.
-  if (kind === 'item.imported' && typeof body?.item_key === 'string' && body.item_key.length === 64) {
+  // R26-3: except an erased target (a key.destroyed event names it): checked first, before the key is recorded.
+  if (kind === 'item.imported' && typeof body?.item_key === 'string' && body.item_key.length === 64
+    && !stmts.isErased.get(keyId, profile ?? null, collection ?? null)) {
     stmts.insertItemKey.run(body.item_key);
   }
   if (stmts.isHidden.get(itemId, String(seq), keyId, profile, collection)) return;

@@ -115,6 +115,18 @@ export interface VaultProfileState {
    */
   readonly sensitivityRules: readonly UserSensitivityRule[];
   readonly destroyedProfileCount: number;
+  /**
+   * R26-5: destroyed profile keys that no profile `key.destroyed` event names by `key_id`. While this is above zero, the
+   * codec's conservative rule stays in force: every unknown profile label is ERASED.
+   */
+  readonly unexplainedDestroyedProfileKeys: number;
+  /**
+   * A-48 (P-2a): profiles named by a `key.destroyed` event (body `{ profile }`). Hidden from the moment the event exists
+   * (Architecture 5.7 step 1), also while their keys are still active; passed to the codec's erased-label rule.
+   */
+  readonly erasedProfiles: ReadonlySet<ProfileId>;
+  /** A-48 (P-2a): collections named by a `key.destroyed` event (body `{ collection }`, the full `<profile>/...` name). */
+  readonly erasedCollections: ReadonlySet<string>;
   readonly skippedEvents: number;
   readonly lastEventSeq: number;
   /**
@@ -135,6 +147,7 @@ export interface PromptCandidateItem {
 
 export type PromptExclusionReason =
   | 'VAULT_MISMATCH'
+  | 'WITHDRAWN_TARGET'
   | 'SECRET_TIER_EXCLUDED'
   | 'COLLECTION_PROFILE_MISMATCH'
   | 'CHILD_TIER_EXCLUDED';

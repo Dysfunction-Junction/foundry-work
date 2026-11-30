@@ -96,7 +96,15 @@ function clearKeys(unlocked: UnlockedKeyring): void {
   unlocked.labels.clear();
 }
 
-/** Capture and verify the append-only prefix before opening either rebuild pass. */
+/**
+ * Capture and verify the append-only prefix before opening either rebuild pass.
+ *
+ * R26-1 (A-48): this replay is RAW. It yields every authenticated record under a live key, also the records of a
+ * profile or collection whose `key.destroyed` event exists while its keys are still active (an erasure stopped after
+ * step 1). Its callers are the index projection, the profiles policy replay, the importer duplicate scan, the erasure
+ * scan and verify. A product path must not show or use what it yields directly: it goes through the index (which
+ * hides withdrawn targets) or through the profiles withdrawn check (`isTargetWithdrawn`).
+ */
 export function openVaultReplay(directory: string, credential: Unlock, { anchor }: VerifyOptions = {}) {
   directory = resolve(directory);
   const vault = metadata(directory);
@@ -282,6 +290,10 @@ export function openVaultReplay(directory: string, credential: Unlock, { anchor 
       return { skipped };
     }
 
+    /**
+     * RAW (R26-1, A-48): returns the plaintext frames of any blob under a live key, withdrawn or not. Only the callers
+     * listed on `openVaultReplay` read it; a product path goes through the index or the profiles withdrawn check.
+     */
     function* streamBlob(location: ReplayLocation): Generator<Buffer, void, undefined> {
       check(!closed, 'KEY');
       const { segment, stream: name, offset, encodedLength, headerSha256 } = location;

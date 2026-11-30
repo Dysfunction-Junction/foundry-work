@@ -115,7 +115,8 @@ export type VaultCrashPoint =
   | 'before-signature-fsync' | 'after-signature-fsync'
   | 'before-signature-rename' | 'after-signature-rename' | 'before-manifest-rename' | 'after-manifest-rename'
   | 'before-head-fsync' | 'after-head-fsync'
-  | 'before-segment-rename' | 'after-segment-rename' | 'before-head-update' | 'after-head-update';
+  | 'before-segment-rename' | 'after-segment-rename' | 'before-head-update' | 'after-head-update'
+  | 'before-open-sync' | 'after-open-sync';
 
 export interface VaultWriterOptions {
   writer?: string;
@@ -243,6 +244,24 @@ export class VaultWriter {
       }
       this.#syncDirty();
       return results;
+    });
+  }
+
+  /**
+   * R26-2 (A-48): make every record already in the open segment durable: fsync each open stream file, then `open/`
+   * and the vault folder. For a record that an earlier, interrupted writer wrote but did not sync (for example a
+   * reused `key.destroyed` event), so the caller can rely on it before its next step. Sealed segments are durable
+   * already. Checkpoints `before-open-sync` and `after-open-sync`.
+   */
+  syncOpen(): void {
+    this.#run(() => {
+      this.#point('before-open-sync');
+      if (statIfPresent(this.#open)) {
+        for (const name of streamNames(this.#open, [])) this.#syncFile(join(this.#open, name));
+        syncDirectory(this.#open);
+      }
+      syncDirectory(this.#directory);
+      this.#point('after-open-sync');
     });
   }
 

@@ -34,6 +34,8 @@ const CEILINGS_MIB = {
   'index-rebuild:recovery': 256,
   'vault-verify:none': 128,
   'vault-reset-passphrase:recovery+passphrase': 256,
+  // P-2a (A-48): an erasure ends with a full index rebuild, so it has the rebuild's ceiling.
+  'profile-erase:recovery': 256,
 };
 
 function checkMeasurement(command, credential, measured) {
@@ -128,6 +130,29 @@ try {
   });
   assert.equal(rebuildRec.status, 0, `index rebuild (recovery) failed: ${rebuildRec.stderr}`);
   results.push(checkMeasurement('index-rebuild', 'recovery', rebuildRec));
+
+  // 4b. profile erase (recovery key): a partner profile with its own import, then erased (P-2a, A-48).
+  const partnerDir = join(root, 'takeout-partner');
+  await writeMultiPartTakeoutFolder(partnerDir, {
+    contactsCount: SMOKE ? 3 : 20,
+    calendarEvents: SMOKE ? 2 : 15,
+    mailMessages: SMOKE ? 4 : 30,
+  });
+  for (const argv of [
+    ['profile', 'add', 'partner'],
+    ['consent', 'record', 'partner', '--basis', 'exported-by-them'],
+    ['import', partnerDir, '--profile', 'partner'],
+  ]) {
+    const setup = measureCliPeakRss([...argv, '--vault', homeRec, '--recovery-key-stdin'], { stdin: recoveryKey + '\n' });
+    assert.equal(setup.status, 0, `${argv.slice(0, 2).join(' ')} failed: ${setup.stderr}`);
+  }
+  const eraseRes = measureCliPeakRss(
+    ['profile', 'erase', 'partner', '--confirm', 'partner', '--vault', homeRec, '--recovery-key-stdin', '--json'],
+    { stdin: recoveryKey + '\n' },
+  );
+  assert.equal(eraseRes.status, 0, `profile erase failed: ${eraseRes.stderr}`);
+  assert.equal(JSON.parse(eraseRes.stdout).removedFromIndex, true);
+  results.push(checkMeasurement('profile-erase', 'recovery', eraseRes));
 
   // 5. vault verify (no key)
   const verifyRes = measureCliPeakRss(['vault', 'verify', '--vault', homePass, '--json']);

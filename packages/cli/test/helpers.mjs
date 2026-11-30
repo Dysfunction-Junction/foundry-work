@@ -14,7 +14,8 @@ import { getKdfCallCountForTest, resetKdfCallCountForTest } from '../../vault/co
 export const BIN = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
 export const PASSPHRASE = 'TEST ONLY cli passphrase';
 
-function makeWritableTree(dir) {
+/** Restore write bits on a tree (sealed POSIX vault segments are read-only) so a test can remove or replace it. */
+export function makeWritableTree(dir) {
   if (!existsSync(dir)) return;
   try { chmodSync(dir, 0o700); } catch { /* ignore */ }
   for (const entry of readdirSync(dir, { withFileTypes: true })) {

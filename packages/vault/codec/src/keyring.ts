@@ -272,6 +272,30 @@ export function updateIndexEntry(
   }
 }
 
+/**
+ * A-48 (P-2a): encode an authenticated keyring with the listed profile and collection entries marked destroyed
+ * (`state: 'destroyed'`, `destroyed_at` now, `wrapped: null`, no label) in ONE version step, modelled on
+ * `updateIndexEntry('retire')`. An entry that is already destroyed stays byte-identical. Every listed ID must name an
+ * existing profile or collection entry (KEY). The KDF block, both master wraps and every other entry are reused
+ * unchanged; the MAC is recomputed under the same master key. Returns undefined when nothing is left to destroy.
+ * The caller owns `masterKey`.
+ */
+export function destroyKeyringEntries(ring: Keyring, masterKey: Buffer, keyIds: readonly string[]): Buffer | undefined {
+  const { mac: _mac, ...body } = ring;
+  const wanted = new Set<string>();
+  for (const keyId of keyIds) {
+    hex(keyId, 16);
+    const entry = body.keys.find(candidate => candidate.key_id === keyId);
+    check(entry && (entry.kind === 'profile' || entry.kind === 'collection'), 'KEY');
+    if (entry.state === 'active') wanted.add(keyId);
+  }
+  if (wanted.size === 0) return undefined;
+  const date = new Date().toISOString().replace(/\.\d{3}Z$/u, 'Z');
+  const keys = body.keys.map((entry): Entry => !wanted.has(entry.key_id) ? entry
+    : { key_id: entry.key_id, kind: entry.kind, parent: entry.parent, state: 'destroyed', destroyed_at: date, wrapped: null });
+  return encodeBody({ ...body, version: nextKeyringVersion(body.version), keys }, masterKey);
+}
+
 /** A new active profile or collection entry for appendKeyringEntries (A-41). */
 export interface KeyringAddition {
   key_id: string;
