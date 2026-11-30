@@ -273,11 +273,15 @@ export function assertErasable(target: unknown): asserts target is ErasureTarget
  * Returns [] when no active profile has the label but some destroyed profile entry exists: a destroyed profile has no
  * label, so the keyring alone cannot say whether this target was already destroyed. The caller decides from the
  * vault's `key.destroyed` events (step 2 done when the event exists; unknown target otherwise).
+ * R26-5: `recordedKeyId` is the `key_id` that the target's `key.destroyed` event names (see `erasureEventKeyId`).
+ * When the keyring can no longer resolve the target from its label (the profile key is destroyed), a recorded profile
+ * key ID gives that key and every collection key whose parent it is (destroyed entries keep `parent`), and a recorded
+ * collection key ID gives that one key, so a finished erasure still knows exactly which keys were its own.
  * Unknown target (no such profile and no destroyed profile at all, or no key for the collection name): ERASE_NOT_ALLOWED
  * `unknown-target`. Two active profiles with the label, or an entry of another kind or parent under the derived ID: KEY.
  * Pure: reads no file and does not zero the caller's keys.
  */
-export function erasureKeyIds(unlocked: UnlockedKeyring, target: ErasureTarget): string[] {
+export function erasureKeyIds(unlocked: UnlockedKeyring, target: ErasureTarget, recordedKeyId?: string): string[] {
   assertErasable(target);
   const { keyring, labels, masterKey } = unlocked;
   const entries = keyring.keys;
@@ -285,6 +289,12 @@ export function erasureKeyIds(unlocked: UnlockedKeyring, target: ErasureTarget):
     && labels.get(entry.key_id) === target.profile);
   check(matches.length <= 1, 'KEY');
   if (matches.length === 0) {
+    const recorded = recordedKeyId === undefined ? undefined : entries.find(entry => entry.key_id === recordedKeyId);
+    if (recorded !== undefined && target.collection === undefined && recorded.kind === 'profile') {
+      return [recorded.key_id, ...entries.filter(entry => entry.kind === 'collection' && entry.parent === recorded.key_id)
+        .map(entry => entry.key_id)].sort();
+    }
+    if (recorded !== undefined && target.collection !== undefined && recorded.kind === 'collection') return [recorded.key_id];
     if (entries.some(entry => entry.kind === 'profile' && entry.state === 'destroyed')) return [];
     throw new EraseNotAllowedError('unknown-target');
   }
@@ -304,6 +314,23 @@ export function erasureKeyIds(unlocked: UnlockedKeyring, target: ErasureTarget):
   if (!entry) throw new EraseNotAllowedError('unknown-target');
   check(entry.kind === 'collection' && entry.parent === profileKeyId, 'KEY');
   return [id];
+}
+
+/**
+ * R26-5: the key ID that a target's `key.destroyed` event names (`key_id`): the profile key for a profile target, the
+ * collection key for a collection target. Taken from `erasureKeyIds` (the one mapping), so it names the same data the
+ * erasure destroys. Undefined when the keyring cannot resolve the target (no active profile with the label).
+ */
+export function erasureEventKeyId(unlocked: UnlockedKeyring, target: ErasureTarget): string | undefined {
+  let ids: string[];
+  try {
+    ids = erasureKeyIds(unlocked, target);
+  } catch (error) {
+    if (error instanceof EraseNotAllowedError && error.reason === 'unknown-target') return undefined;
+    throw error;
+  }
+  if (target.collection !== undefined) return ids[0];
+  return ids.find(id => unlocked.keyring.keys.find(entry => entry.key_id === id)?.kind === 'profile');
 }
 
 export interface DestroyErasureKeysResult {

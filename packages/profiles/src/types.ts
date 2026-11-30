@@ -116,6 +116,11 @@ export interface VaultProfileState {
   readonly sensitivityRules: readonly UserSensitivityRule[];
   readonly destroyedProfileCount: number;
   /**
+   * R26-5: destroyed profile keys that no profile `key.destroyed` event names by `key_id`. While this is above zero, the
+   * codec's conservative rule stays in force: every unknown profile label is ERASED.
+   */
+  readonly unexplainedDestroyedProfileKeys: number;
+  /**
    * A-48 (P-2a): profiles named by a `key.destroyed` event (body `{ profile }`). Hidden from the moment the event exists
    * (Architecture 5.7 step 1), also while their keys are still active; passed to the codec's erased-label rule.
    */

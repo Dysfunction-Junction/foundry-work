@@ -180,13 +180,14 @@ export function withSystemEventWriter<T>(
 }
 
 /**
- * The A-48 erased sets of a replayed state, in the codec's `ErasedTargets` shape. The profile set is given only when
- * the `key.destroyed` events account for every destroyed profile entry in the keyring. A destroyed profile key that no
- * event explains (written by something other than `eraseTarget`) leaves its label unknown, so the codec's conservative
- * rule stays in force (an unknown label is ERASED) and the set is left out.
+ * The A-48 erased sets of a replayed state, in the codec's `ErasedTargets` shape. R26-5: the profile set is given only
+ * when every destroyed profile key in the keyring is explained, that is, a profile `key.destroyed` event names that key
+ * by `key_id` (so the event's own key is destroyed). A count is not enough: a pending erase whose key is still active
+ * must not explain another profile key destroyed without an event. An unexplained destroyed profile key leaves its label
+ * unknown, so the codec's conservative rule stays in force (every unknown label is ERASED) and the set is left out.
  */
 export function erasedTargetsOf(state: VaultProfileState): ErasedTargets {
-  return state.destroyedProfileCount <= state.erasedProfiles.size
+  return state.unexplainedDestroyedProfileKeys === 0
     ? { profiles: state.erasedProfiles, collections: state.erasedCollections }
     : { collections: state.erasedCollections };
 }
@@ -221,11 +222,13 @@ export function loadVaultProfileState(
 
   const keyringProfiles = new Set<ProfileId>();
   let destroyedProfileCount = 0;
+  const destroyedProfileKeyIds = new Set<string>();
   try {
     for (const entry of unlocked.keyring.keys) {
       if (entry.kind !== 'profile') continue;
       if (entry.state === 'destroyed') {
         destroyedProfileCount++;
+        destroyedProfileKeyIds.add(entry.key_id);
         continue;
       }
       if (entry.state === 'active') {
@@ -257,6 +260,8 @@ export function loadVaultProfileState(
 
   const erasedProfiles = new Set<ProfileId>();
   const erasedCollections = new Set<string>();
+  /** R26-5: profile key IDs named by a profile `key.destroyed` event (`key_id`). */
+  const namedProfileKeyIds = new Set<string>();
   const activeConsents = new Map<ConsentSubjectProfileId, ConsentRecord>();
   const consentHistory: ConsentRecord[] = [];
   // P-1 fix round 1 (item 14): event sequence -> position in `consentHistory`, so replay stays linear.
@@ -396,6 +401,7 @@ export function loadVaultProfileState(
         }
         if (isProfileId(targetProfile)) {
           erasedProfiles.add(targetProfile);
+          if (typeof body?.key_id === 'string') namedProfileKeyIds.add(body.key_id);
           profilesMap.delete(targetProfile);
           // Global rules live under `me`'s key: erasing `me` erases them too.
           if (targetProfile === OWNER_PROFILE) globalRulesById.clear();
@@ -526,6 +532,7 @@ export function loadVaultProfileState(
     collections: orderedCollections,
     sensitivityRules: allSensitivityRules,
     destroyedProfileCount,
+    unexplainedDestroyedProfileKeys: [...destroyedProfileKeyIds].filter(id => !namedProfileKeyIds.has(id)).length,
     erasedProfiles,
     erasedCollections,
     skippedEvents,

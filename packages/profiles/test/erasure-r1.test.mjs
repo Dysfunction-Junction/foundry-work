@@ -6,7 +6,9 @@ import { mkdtempDisposableSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createVault, decodeKeyring, decodeRecoveryKey, ensureCollectionKeys } from 'vault';
+import {
+  createVault, decodeKeyring, decodeRecoveryKey, destroyErasureKeys, ensureCollectionKeys, erasureKeyIds, openVaultReplay,
+} from 'vault';
 import * as profiles from '../dist/index.js';
 
 const PASSPHRASE = 'TEST ONLY erasure r1 passphrase';
@@ -182,4 +184,60 @@ test('(P-2a r1 #4) the copies are counted only after steps 1 to 3; an unreadable
   const status = profiles.erasureStatus(vault.vaultDir, vault.credential, { profile: 'partner', collection: DATA_A },
     { index, copies: () => undefined });
   assert.deepEqual(status.keyDestroyed, { copiesCounted: false, onWorkingKeyring: true });
+});
+
+/** The `key.destroyed` events under `me`/`system`, with their bodies. */
+function destroyedEvents(vault) {
+  const source = openVaultReplay(vault.vaultDir, vault.credential);
+  try {
+    return [...source.replay({ withdrawalsOnly: true })]
+      .filter(entry => entry.type === 'event' && entry.event.kind === 'key.destroyed').map(entry => entry.event.body);
+  } finally {
+    source.close();
+  }
+}
+
+function profileKeyId(vault, label) {
+  return withRing(vault, unlocked => unlocked.keyring.keys
+    .find(entry => entry.kind === 'profile' && entry.state === 'active' && unlocked.labels.get(entry.key_id) === label)?.key_id);
+}
+
+test('(P-2a r1 #8) a pending erase of child does not explain the destroyed key of partner: profile add partner stays ERASED', t => {
+  const vault = r1Vault(t);
+  const index = fakeIndex(vault);
+  // The compatibility case: partner's keys destroyed with no withdrawal event (not written by eraseTarget).
+  destroyErasureKeys(vault.keyringPath, vault.vaultId, vault.credential, { profile: 'partner' });
+  assert.throws(() => profiles.addProfile(vault.vaultDir, vault.credential, { profile: 'partner' }), { code: 'ERASED' },
+    'the conservative rule before any event');
+  // Erasing the active child profile, stopped after step 1: its one event must not balance partner's destroyed key.
+  assert.throws(() => profiles.eraseTarget(vault.vaultDir, vault.credential, { profile: 'child' },
+    { index, checkpoint: crashAt('after-event') }), /TEST ONLY crash/u);
+  const before = destroyedKeyIds(vault);
+  assert.throws(() => profiles.addProfile(vault.vaultDir, vault.credential, { profile: 'partner' }), { code: 'ERASED' });
+  assert.throws(() => profiles.addProfile(vault.vaultDir, vault.credential, { profile: 'other' }), { code: 'ERASED' },
+    'every unknown label stays ERASED while a destroyed profile key is unexplained');
+  assert.deepEqual(destroyedKeyIds(vault), before, 'no replacement key was created');
+  // Finishing child's erase explains child's key only: partner's key is still unexplained.
+  profiles.eraseTarget(vault.vaultDir, vault.credential, { profile: 'child' }, { index });
+  assert.throws(() => profiles.addProfile(vault.vaultDir, vault.credential, { profile: 'partner' }), { code: 'ERASED' });
+  assert.throws(() => profiles.addProfile(vault.vaultDir, vault.credential, { profile: 'other' }), { code: 'ERASED' });
+});
+
+test('(P-2a r1 #8) the key.destroyed body names the destroyed key (key_id): the profile key, or the collection key', t => {
+  const vault = r1Vault(t);
+  const index = fakeIndex(vault);
+  const partnerKey = profileKeyId(vault, 'partner');
+  const collectionKey = withRing(vault, unlocked => erasureKeyIds(unlocked, { profile: 'partner', collection: DATA_A }))[0];
+  profiles.eraseTarget(vault.vaultDir, vault.credential, { profile: 'partner', collection: DATA_A }, { index });
+  profiles.eraseTarget(vault.vaultDir, vault.credential, { profile: 'partner' }, { index });
+  assert.deepEqual(destroyedEvents(vault), [
+    { collection: DATA_A, key_id: collectionKey },
+    { profile: 'partner', key_id: partnerKey },
+  ]);
+  // An event whose key is destroyed explains it: with every destroyed profile key explained, a new label works and the
+  // erased label stays refused.
+  profiles.addProfile(vault.vaultDir, vault.credential, { profile: 'other', displayName: 'TEST ONLY Other' });
+  assert.throws(() => profiles.addProfile(vault.vaultDir, vault.credential, { profile: 'partner' }), { code: 'ERASED' });
+  const state = profiles.loadVaultProfileState(vault.vaultDir, vault.credential);
+  assert.equal(state.unexplainedDestroyedProfileKeys, 0);
 });

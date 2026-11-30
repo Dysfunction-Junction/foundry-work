@@ -5,7 +5,9 @@ import { mkdtempDisposableSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createVault, decodeKeyring, decodeRecoveryKey, ensureCollectionKeys, openVaultReplay, verifyVault } from 'vault';
+import {
+  createVault, decodeKeyring, decodeRecoveryKey, ensureCollectionKeys, erasureKeyIds, openVaultReplay, verifyVault,
+} from 'vault';
 import {
   addProfile,
   addSensitivityRule,
@@ -106,11 +108,20 @@ test('P-2a eraseTarget (collection): event body { collection } only, that key de
     }
   })();
   assert.ok(dataA > 0);
+  const [dataAKey] = (() => {
+    const unlocked = decodeKeyring(readFileSync(vault.keyringPath), vault.credential, vault.vaultId);
+    try {
+      return erasureKeyIds(unlocked, { profile: 'partner', collection: DATA_A });
+    } finally {
+      unlocked.masterKey.fill(0);
+    }
+  })();
   const result = eraseTarget(vault.vaultDir, vault.credential, { profile: 'partner', collection: DATA_A }, { index });
   assert.deepEqual([result.appendedEvent, result.keysDestroyed, result.rebuiltIndex], [true, 1, true]);
   assert.deepEqual([result.hidden, result.removedFromIndex], [true, true]);
   assert.deepEqual(result.keyDestroyed, { onCopies: 1, ofCopies: 1, stillHolding: [] });
-  assert.deepEqual(destroyedEvents(vault), [{ profile: 'me', collection: 'system', body: { collection: DATA_A } }]);
+  // R26-5: the body also names the destroyed collection key.
+  assert.deepEqual(destroyedEvents(vault), [{ profile: 'me', collection: 'system', body: { collection: DATA_A, key_id: dataAKey } }]);
   const state = loadVaultProfileState(vault.vaultDir, vault.credential);
   assert.deepEqual([...state.erasedCollections], [DATA_A]);
   assert.deepEqual([...state.erasedProfiles], []);
@@ -137,7 +148,8 @@ test('P-2a eraseTarget (profile): body { profile }; profile key and all its coll
   assert.ok(ids.length >= 4, 'profile + marker + system + two data collections');
   const result = eraseTarget(vault.vaultDir, vault.credential, { profile: 'partner' }, { index });
   assert.equal(result.keysDestroyed, ids.length);
-  assert.deepEqual(destroyedEvents(vault), [{ profile: 'me', collection: 'system', body: { profile: 'partner' } }]);
+  // R26-5: the body also names the destroyed profile key (keyIdsFor lists the profile key first).
+  assert.deepEqual(destroyedEvents(vault), [{ profile: 'me', collection: 'system', body: { profile: 'partner', key_id: ids[0] } }]);
   const states = keyStates(vault);
   for (const id of ids) assert.ok(states.some(line => line.startsWith(`${id}:`) && line.endsWith(':destroyed')));
   const listed = listProfiles(vault.vaultDir, vault.credential);
@@ -206,7 +218,14 @@ for (const target of [{ profile: 'partner' }, { profile: 'partner', collection: 
     // Compare the derived state with an uninterrupted run on a second vault.
     const other = erasureVault(t);
     eraseTarget(other.vaultDir, other.credential, target, { index: fakeIndex(other) });
-    assert.deepEqual(destroyedEvents(vault), destroyedEvents(other));
+    // R26-5: the key IDs differ between the two vaults; each event names a key that its own vault destroyed.
+    const shape = vault_ => destroyedEvents(vault_).map(event => ({ ...event, body: { ...event.body, key_id: 'KEY' } }));
+    assert.deepEqual(shape(vault), shape(other));
+    for (const vault_ of [vault, other]) {
+      for (const event of destroyedEvents(vault_)) {
+        assert.ok(keyStates(vault_).includes(`${event.body.key_id}:${target.collection ? 'collection' : 'profile'}:destroyed`));
+      }
+    }
     const destroyedCount = vault_ => keyStates(vault_).filter(line => line.endsWith(':destroyed')).length;
     assert.equal(destroyedCount(vault), destroyedCount(other));
   });

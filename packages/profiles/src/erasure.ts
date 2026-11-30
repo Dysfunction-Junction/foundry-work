@@ -38,6 +38,7 @@ import {
   decodeVaultMetadata,
   destroyErasureKeys,
   EraseNotAllowedError,
+  erasureEventKeyId,
   erasureKeyIds,
   openVaultReplay,
   unlockVault,
@@ -187,8 +188,14 @@ function paths(vaultDir: string) {
   return { root, vaultId, keyringPath: join(root, 'keyring', 'keyring.json') };
 }
 
-function eventBody(target: ErasureTarget): Record<string, string> {
-  return target.collection === undefined ? { profile: target.profile } : { collection: target.collection };
+/**
+ * R26-5: the body also names the destroyed key (`key_id`): the profile key for a profile, the collection key for a
+ * collection (`erasureEventKeyId`). No record is encrypted under a profile key, and a collection key encrypts exactly
+ * that collection, so the index hides the same data as the name.
+ */
+function eventBody(target: ErasureTarget, keyId: string): Record<string, string> {
+  return target.collection === undefined ? { profile: target.profile, key_id: keyId }
+    : { collection: target.collection, key_id: keyId };
 }
 
 /** The pinned body shape: a profile erasure names only `profile`, a collection erasure only `collection`. */
@@ -201,7 +208,13 @@ function matchesTarget(body: unknown, target: ErasureTarget): boolean {
 }
 
 /** The sequence of the first `key.destroyed` event for `target` under `me`/`system` (withdrawal replay only). */
-function findErasureEvent(vaultDir: string, credential: Unlock, target: ErasureTarget): number | undefined {
+interface ErasureEvent {
+  readonly seq: number;
+  /** The body's `key_id` (R26-5); undefined for an event written before it existed. */
+  readonly keyId: string | undefined;
+}
+
+function findErasureEvent(vaultDir: string, credential: Unlock, target: ErasureTarget): ErasureEvent | undefined {
   const source = openVaultReplay(vaultDir, credential);
   try {
     for (const entry of source.replay({ withdrawalsOnly: true })) {
@@ -209,7 +222,8 @@ function findErasureEvent(vaultDir: string, credential: Unlock, target: ErasureT
       const { kind, profile, collection, body } = entry.event;
       if (kind === 'key.destroyed' && profile === OWNER_PROFILE && collection === SYSTEM_COLLECTION
         && matchesTarget(body, target)) {
-        return entry.seq;
+        const keyId = (body as { key_id?: unknown }).key_id;
+        return { seq: entry.seq, keyId: typeof keyId === 'string' && /^[0-9a-f]{32}$/u.test(keyId) ? keyId : undefined };
       }
     }
     return undefined;
@@ -232,17 +246,17 @@ function withKeyring<T>(keyringPath: string, vaultId: string, credential: Unlock
 }
 
 /** `erasureKeyIds` for a target whose event exists: an unknown target then means nothing is left (step 2 done). */
-function listedKeys(unlocked: Unlocked, target: ErasureTarget): string[] {
+function listedKeys(unlocked: Unlocked, target: ErasureTarget, recordedKeyId?: string): string[] {
   try {
-    return erasureKeyIds(unlocked, target);
+    return erasureKeyIds(unlocked, target, recordedKeyId);
   } catch (error) {
     if (error instanceof EraseNotAllowedError && error.reason === 'unknown-target') return [];
     throw error;
   }
 }
 
-function keysDestroyed(unlocked: Unlocked, target: ErasureTarget): boolean {
-  const ids = new Set(listedKeys(unlocked, target));
+function keysDestroyed(unlocked: Unlocked, target: ErasureTarget, recordedKeyId: string | undefined): boolean {
+  const ids = new Set(listedKeys(unlocked, target, recordedKeyId));
   return unlocked.keyring.keys.every(entry => !ids.has(entry.key_id) || entry.state === 'destroyed');
 }
 
@@ -259,13 +273,14 @@ function copiesOf(option: ErasureCopies | undefined): readonly ErasureCopy[] | u
 }
 
 function stateOf(
-  unlocked: Unlocked, target: ErasureTarget, eventSeq: number | undefined,
+  unlocked: Unlocked, target: ErasureTarget, event: ErasureEvent | undefined,
   generation: ErasureIndexGeneration | RecoveryNeeded | undefined, copies: readonly ErasureCopy[] | undefined,
 ): ErasureState {
-  const hidden = eventSeq !== undefined;
-  const keysGone = hidden && keysDestroyed(unlocked, target);
+  const eventSeq = event?.seq;
+  const hidden = event !== undefined;
+  const keysGone = hidden && keysDestroyed(unlocked, target, event.keyId);
   const removedFromIndex = !hidden ? false
-    : generation === RECOVERY_NEEDED ? RECOVERY_NEEDED : indexCurrent(unlocked, generation, eventSeq);
+    : generation === RECOVERY_NEEDED ? RECOVERY_NEEDED : indexCurrent(unlocked, generation, event.seq);
   if (copies === undefined) {
     return {
       hidden, removedFromIndex, keyDestroyed: { copiesCounted: false, onWorkingKeyring: keysGone }, eventSeq: eventSeq ?? null,
@@ -328,15 +343,17 @@ function eraseUnlocked(
   }
   // Steps 1 and 2 under one vault writer session: opening it recovers an interrupted earlier write first, so both
   // "done" checks below read the recovered vault and keyring under the vault writer lock.
-  const eventSeq = withSystemEventWriter(root, credential, OWNER_PROFILE, (append, _createdKey, syncOpen) => {
-    let seq = findErasureEvent(root, credential, target);
-    if (seq === undefined) {
-      if (listedNow() === 0) throw new EraseNotAllowedError('unknown-target');
+  const event = withSystemEventWriter(root, credential, OWNER_PROFILE, (append, _createdKey, syncOpen) => {
+    let found = findErasureEvent(root, credential, target);
+    if (found === undefined) {
+      const keyId = withKeyring(keyringPath, vaultId, credential, unlocked => erasureEventKeyId(unlocked, target));
+      if (keyId === undefined) throw new EraseNotAllowedError('unknown-target');
       const ts = formatUtcTimestamp(options.now?.() ?? new Date());
-      [seq] = append([{
+      const [seq] = append([{
         ts, kind: 'key.destroyed', profile: OWNER_PROFILE, collection: SYSTEM_COLLECTION, sensitivity: 'personal',
-        body: eventBody(target),
+        body: eventBody(target, keyId),
       }]);
+      found = { seq: seq!, keyId };
       appendedEvent = true;
     } else {
       // R26-2: the event of an earlier run may have been written but never synced. Make it durable before step 2.
@@ -346,8 +363,9 @@ function eraseUnlocked(
     options.checkpoint?.('before-keys');
     // Step 2: recomputed from the CURRENT keyring, so a key created after the event is destroyed too.
     destroyed = destroyErasureKeys(keyringPath, vaultId, credential, target).destroyed;
-    return seq!;
+    return found;
   }, undefined, writerOptions);
+  const eventSeq = event.seq;
   options.checkpoint?.('after-keys');
   // Step 3: decided under the index writer lock, after the catalog's own recovery.
   const rebuiltIndex = options.index.ensure(generation => withKeyring(keyringPath, vaultId, credential,
@@ -355,7 +373,7 @@ function eraseUnlocked(
   // R26-2: the copies are counted only now, after the steps.
   const copies = copiesOf(options.copies);
   const state = withKeyring(keyringPath, vaultId, credential,
-    unlocked => stateOf(unlocked, target, eventSeq, options.index.generation(), copies));
+    unlocked => stateOf(unlocked, target, event, options.index.generation(), copies));
   return { ...state, appendedEvent, keysDestroyed: destroyed, rebuiltIndex };
 }
 
@@ -375,11 +393,11 @@ export function erasureStatus(
     if (vaultNeedsRecovery(root)) {
       return { hidden: RECOVERY_NEEDED, removedFromIndex: RECOVERY_NEEDED, keyDestroyed: RECOVERY_NEEDED, eventSeq: null };
     }
-    const eventSeq = findErasureEvent(root, session, target);
+    const event = findErasureEvent(root, session, target);
     const known = withKeyring(keyringPath, vaultId, session, unlocked => listedKeys(unlocked, target).length > 0);
-    if (eventSeq === undefined && !known) throw new EraseNotAllowedError('unknown-target');
+    if (event === undefined && !known) throw new EraseNotAllowedError('unknown-target');
     const generation = options.index.generation();
     const copies = copiesOf(options.copies);
-    return withKeyring(keyringPath, vaultId, session, unlocked => stateOf(unlocked, target, eventSeq, generation, copies));
+    return withKeyring(keyringPath, vaultId, session, unlocked => stateOf(unlocked, target, event, generation, copies));
   });
 }
