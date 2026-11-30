@@ -1,5 +1,6 @@
 import { replayedChildPromptsAllowed, replayedVaultId } from './policy-registry.ts';
 import type { PromptCandidateItem, PromptEligibility, VaultProfileState } from './types.ts';
+import { isTargetWithdrawn } from './withdrawn.ts';
 import {
   assertProfileId,
   assertSensitivityTier,
@@ -12,6 +13,9 @@ import {
  *    (read from `VAULT.json` at replay time). A missing or different vault ID, or a state with no recorded
  *    snapshot, gives `VAULT_MISMATCH` for EVERY item, also non-child and `me` items (P-1 fix round 2, G1).
  *    The public `state.vaultId` field is never read here.
+ * 0b. R26-1: a candidate from a withdrawn target (a collection or profile named by a `key.destroyed` event, keys
+ *    destroyed or not; or a collection of a withdrawn profile) is never eligible (`WITHDRAWN_TARGET`), also a child
+ *    candidate whose collection was switched on. The check reads the erased sets copied at replay time.
  * 1. `sensitivity === 'secret'` is NEVER eligible (`SECRET_TIER_EXCLUDED`, cannot be overridden).
  * 2. `item.collection` must start with `item.profile + '/'`, otherwise `COLLECTION_PROFILE_MISMATCH`
  *    (fail closed; this also shuts out records written before P-1, whose names are `<source>/<year>`).
@@ -41,6 +45,10 @@ export function isPromptEligible(
     itemVaultId !== recordedVaultId
   ) {
     return { eligible: false, reason: 'VAULT_MISMATCH' };
+  }
+
+  if (isTargetWithdrawn(state!, { profile, collection })) {
+    return { eligible: false, reason: 'WITHDRAWN_TARGET' };
   }
 
   if (sensitivity === 'secret') {

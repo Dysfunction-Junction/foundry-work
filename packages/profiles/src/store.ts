@@ -17,6 +17,7 @@ import {
   decodeVaultMetadata,
   ensureCollectionKeys,
   openVaultReplay,
+  VaultFormatError,
   VaultWriter,
 } from 'vault';
 import type { ErasedTargets, Unlock } from 'vault';
@@ -33,6 +34,7 @@ import type {
   VaultProfileState,
 } from './types.ts';
 import { recordReplayedPolicy } from './policy-registry.ts';
+import { isTargetWithdrawn } from './withdrawn.ts';
 import {
   assertCollectionForProfile,
   assertConsentBasis,
@@ -511,22 +513,7 @@ export function loadVaultProfileState(
     if (c) orderedConsents.set(id, c);
   }
 
-  const sortedCollectionNames = [...collectionsMap.keys()].sort((a, b) =>
-    a < b ? -1 : a > b ? 1 : 0,
-  );
   const orderedCollections = new Map<string, CollectionState>();
-  for (const name of sortedCollectionNames) {
-    const c = collectionsMap.get(name)!;
-    orderedCollections.set(name, {
-      collection: c.collection,
-      ...(c.profile !== undefined ? { profile: c.profile } : {}),
-      itemCount: c.itemCount,
-      allowChildModelPrompts: c.allowChildModelPrompts,
-      ...(c.policyEventSeq !== undefined ? { policyEventSeq: c.policyEventSeq } : {}),
-      ...(c.policyUpdatedAt !== undefined ? { policyUpdatedAt: c.policyUpdatedAt } : {}),
-    });
-  }
-
   const state: VaultProfileState = {
     vaultId,
     profiles: orderedProfiles,
@@ -547,7 +534,28 @@ export function loadVaultProfileState(
     state,
     vaultId,
     [...collectionsMap.values()].map(c => [c.collection, c.allowChildModelPrompts] as const),
+    { erasedProfiles, erasedCollections },
   );
+  // R26-1: the public collection projection holds no withdrawn collection and no collection of a withdrawn profile
+  // (no name, item count or policy), from step 1 of its erasure on. Filled after the replay copy above is recorded,
+  // because the one withdrawn check reads that copy.
+  const sortedCollectionNames = [...collectionsMap.keys()].sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  for (const name of sortedCollectionNames) {
+    const c = collectionsMap.get(name)!;
+    if (isTargetWithdrawn(state, { collection: c.collection, ...(c.profile !== undefined ? { profile: c.profile } : {}) })) {
+      continue;
+    }
+    orderedCollections.set(name, {
+      collection: c.collection,
+      ...(c.profile !== undefined ? { profile: c.profile } : {}),
+      itemCount: c.itemCount,
+      allowChildModelPrompts: c.allowChildModelPrompts,
+      ...(c.policyEventSeq !== undefined ? { policyEventSeq: c.policyEventSeq } : {}),
+      ...(c.policyUpdatedAt !== undefined ? { policyUpdatedAt: c.policyUpdatedAt } : {}),
+    });
+  }
   return state;
 }
 
@@ -849,6 +857,10 @@ export function setCollectionPromptPolicy(
   }
   if (typeof input.allowChildModelPrompts !== 'boolean') {
     throw new TypeError('allowChildModelPrompts must be a boolean.');
+  }
+  // R26-1: a withdrawn collection (or a collection of a withdrawn profile) takes no policy write: ERASED, nothing written.
+  if (isTargetWithdrawn(loadVaultProfileState(vaultDir, credential), { collection, profile: ownerProfile })) {
+    throw new VaultFormatError('ERASED', 'withdrawn-target');
   }
   const ts = formatUtcTimestamp(input.now?.() ?? new Date());
   const alreadyCreated = hasCollectionCreatedEvent(vaultDir, credential, collection);

@@ -73,6 +73,8 @@ export type { ShippedScanPattern } from './sensitivity.ts';
 export { isDefaultCollectionName } from './default-collection.ts';
 
 export { filterItemsForModelPrompt, isPromptEligible } from './prompt-policy.ts';
+export { isTargetWithdrawn } from './withdrawn.ts';
+export type { WithdrawnTarget } from './withdrawn.ts';
 
 export { assertErasureTarget, eraseTarget, erasureStatus } from './erasure.ts';
 export type {

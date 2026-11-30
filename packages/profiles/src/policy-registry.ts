@@ -16,6 +16,15 @@ import type { VaultProfileState } from './types.ts';
 interface ReplayedPolicy {
   readonly vaultId: string;
   readonly table: ReadonlyMap<string, boolean>;
+  /** R26-1: copies of the erased sets taken at replay time (the withdrawn check reads only these). */
+  readonly erasedProfiles: ReadonlySet<string>;
+  readonly erasedCollections: ReadonlySet<string>;
+}
+
+/** R26-1: the erased sets of a replayed state, as the withdrawn check reads them. */
+export interface ReplayedErasures {
+  readonly erasedProfiles: ReadonlySet<string>;
+  readonly erasedCollections: ReadonlySet<string>;
 }
 
 const replayedPolicies = new WeakMap<VaultProfileState, ReplayedPolicy>();
@@ -28,10 +37,22 @@ export function recordReplayedPolicy(
   state: VaultProfileState,
   vaultId: string,
   table: Iterable<readonly [string, boolean]>,
+  erased: ReplayedErasures,
 ): void {
   const copy = new Map<string, boolean>();
   for (const [collection, allow] of table) copy.set(collection, allow === true);
-  replayedPolicies.set(state, Object.freeze({ vaultId, table: copy }));
+  replayedPolicies.set(state, Object.freeze({
+    vaultId,
+    table: copy,
+    erasedProfiles: new Set(erased.erasedProfiles),
+    erasedCollections: new Set(erased.erasedCollections),
+  }));
+}
+
+/** The erased sets recorded for `state` at replay time, or undefined when `state` was not recorded. */
+export function replayedErasures(state: unknown): ReplayedErasures | undefined {
+  if (state === null || typeof state !== 'object') return undefined;
+  return replayedPolicies.get(state as VaultProfileState);
 }
 
 /** The vault ID recorded for `state` at replay time, or undefined when `state` was not recorded. */

@@ -709,9 +709,9 @@ async function importCommand(ctx: Context): Promise<void> {
     const profileState = profiles.loadVaultProfileState(ctx.paths.vault, { session });
     profiles.assertProfileVault(profileState); // B5: PRE_PROFILE_VAULT
     // A-48: an erased profile or collection is refused BEFORE the consent check (its erasure withdrew the consent, so
-    // that check would give CONSENT_REQUIRED instead) and before any write.
-    if (profileState.erasedProfiles.has(profile)
-      || (explicitCollection !== undefined && profileState.erasedCollections.has(explicitCollection))) {
+    // that check would give CONSENT_REQUIRED instead) and before any write. R26-1: the one withdrawn check decides.
+    if (profiles.isTargetWithdrawn(profileState, { profile })
+      || (explicitCollection !== undefined && profiles.isTargetWithdrawn(profileState, { collection: explicitCollection }))) {
       throw new CliError('ERASED', 'this profile or collection was erased; its data is not imported again');
     }
     const erased = profiles.erasedTargetsOf(profileState);

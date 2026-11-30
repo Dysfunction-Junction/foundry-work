@@ -142,6 +142,7 @@ export interface PromptCandidateItem {
 
 export type PromptExclusionReason =
   | 'VAULT_MISMATCH'
+  | 'WITHDRAWN_TARGET'
   | 'SECRET_TIER_EXCLUDED'
   | 'COLLECTION_PROFILE_MISMATCH'
   | 'CHILD_TIER_EXCLUDED';
