@@ -265,9 +265,10 @@ test('P-2a erasureStatus: M = 1 + copies; a copy counts only with a keyring vers
     }
   })();
   const copies = [
-    { label: 'TEST ONLY current', keyringVersion: version },
-    { label: 'TEST ONLY older', keyringVersion: version - 1 },
-    { label: 'TEST ONLY unknown', keyringVersion: null },
+    // R26-4: a copy also needs a seal time at or after the keys' destruction (the erase above ran before now).
+    { label: 'TEST ONLY current', keyringVersion: version, writtenAt: new Date(Date.now() + 1000).toISOString() },
+    { label: 'TEST ONLY older', keyringVersion: version - 1, writtenAt: new Date(Date.now() + 1000).toISOString() },
+    { label: 'TEST ONLY unknown', keyringVersion: null, writtenAt: null },
   ];
   const status = erasureStatus(vault.vaultDir, vault.credential, { profile: 'partner', collection: DATA_B }, { index, copies });
   assert.deepEqual(status.keyDestroyed, { onCopies: 2, ofCopies: 4, stillHolding: ['TEST ONLY older', 'TEST ONLY unknown'] });

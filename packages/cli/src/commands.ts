@@ -1035,7 +1035,9 @@ function erasureCopiesOf(vault: VaultModule, ctx: Context, session: UnlockSessio
     const register = state.rebuild
       ? vault.replayCopyRegister(ctx.paths.vault, { session }, state.readable ? state.register : undefined)
       : state.register;
-    return register.copies.map(copy => ({ label: copy.label, keyringVersion: copy.keyring?.version ?? null }));
+    return register.copies.map(copy => ({
+      label: copy.label, keyringVersion: copy.keyring?.version ?? null, writtenAt: copy.keyring?.written_at ?? null,
+    }));
   } catch (error) {
     if (error instanceof Error && (error.name === 'VaultFormatError' || error.name === 'SecondCopyError')) return undefined;
     throw error;
@@ -1067,7 +1069,8 @@ function keyLine(keyDestroyed: ErasureStateValue['keyDestroyed']): string {
       + 'counted (the second-copy register could not be read)';
   }
   const holding = keyDestroyed.stillHolding.length === 0 ? ''
-    : `; still held by: ${keyDestroyed.stillHolding.join(', ')} (updated at its next \`foundry vault seal\`)`;
+    : `; not confirmed: ${keyDestroyed.stillHolding.join(', ')} (a copy is confirmed after a \`foundry vault seal\``
+      + ' that follows the erasure)';
   return `Key destroyed: on ${keyDestroyed.onCopies} of ${keyDestroyed.ofCopies} copies${holding}`;
 }
 

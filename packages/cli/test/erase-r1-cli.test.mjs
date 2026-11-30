@@ -2,10 +2,11 @@
 // files explicitly). Every archive, word and label here is synthetic. Each test is named with the review finding it
 // covers, "(P-2a r1 #N)".
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { syntheticEmail } from 'importers';
 import { openSqlDriver, readIndexGeneration } from 'foundry-index';
 import { decodeKeyring, decodeVaultMetadata, ensureCollectionKeys, openVaultReplay, VaultWriter } from 'vault';
@@ -303,4 +304,89 @@ test('(P-2a r1 #6) stop after step 1, run search (it publishes a generation whil
   assert.equal(JSON.parse(resumed.stdout).removedFromIndex, true);
   status = JSON.parse((await h.ok(['erase', 'status', COLLECTION_2023, '--json'])).stdout);
   assert.deepEqual([status.hidden, status.removedFromIndex], [true, true]);
+});
+
+/** A registered second copy on a fresh folder of `h.dir`, sealed with the CLI (an injected NTFS probe). */
+async function sealCopy(h, name) {
+  const drive = join(h.dir, name);
+  mkdirSync(drive);
+  const hooks = { secondCopyProbe: () => ({ type: 'ntfs', method: 'injected' }) };
+  const init = await h.run(['vault', 'copy', 'init', drive, '--label', name], { ...STDIN, hooks });
+  assert.equal(init.code, 0, init.stderr);
+  const sealed = await h.run(['vault', 'seal', drive], { ...STDIN, hooks });
+  assert.equal(sealed.code, 0, sealed.stderr);
+  return drive;
+}
+
+/** The working keyring version. */
+function workingVersion(home) {
+  const id = vaultIdOf(home);
+  const unlocked = decodeKeyring(readFileSync(join(home, 'vault', 'keyring', 'keyring.json')), { passphrase: PASSPHRASE }, id);
+  try {
+    return unlocked.keyring.version;
+  } finally {
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+  }
+}
+
+/** Seal times and destroyed_at have whole seconds: a seal before an erasure must fall in an earlier second. */
+const nextSecond = () => delay(1100);
+
+test('(P-2a r1 #7) a copy sealed at a higher keyring version before a restore of older working data is "not confirmed", never counted', async t => {
+  const h = await erasureHome(t);
+  // The working data of this moment is the later restore source (an older, valid, same-vault keyring and vault).
+  const backup = join(h.dir, 'backup-vault');
+  cpSync(join(h.home, 'vault'), backup, { recursive: true });
+  const restoredVersion = workingVersion(h.home);
+  // The working keyring moves on (three key changes), then copy A is sealed with the target key still active.
+  const id = vaultIdOf(h.home);
+  const keyringPath = join(h.home, 'vault', 'keyring', 'keyring.json');
+  for (const name of ['me/test-source/2031', 'me/test-source/2032', 'me/test-source/2033']) {
+    ensureCollectionKeys(keyringPath, id, { passphrase: PASSPHRASE }, 'me', [name]);
+  }
+  await sealCopy(h, 'copy-a');
+  await nextSecond();
+  assert.ok(workingVersion(h.home) >= restoredVersion + 3);
+  // Restore the older working data; the copy register in the Foundry home keeps A's receipt. The index belongs to the
+  // newer keyring (its keyring floor), so it goes too and is rebuilt by the erase.
+  rmSync(join(h.home, 'vault'), { recursive: true, force: true });
+  cpSync(backup, join(h.home, 'vault'), { recursive: true });
+  rmSync(join(h.home, 'index'), { recursive: true, force: true });
+  const erased = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json']);
+  assert.equal(erased.code, 0, erased.stderr);
+  const state = JSON.parse(erased.stdout);
+  assert.ok(workingVersion(h.home) < restoredVersion + 3, 'A\'s recorded version is above the destruction version');
+  assert.deepEqual(state.keyDestroyed, { onCopies: 1, ofCopies: 2, stillHolding: ['copy-a'] });
+  const text = await h.run(['erase', 'status', COLLECTION_2023]);
+  assert.equal(text.code, 0, text.stderr);
+  assert.match(text.stdout, /^Key destroyed: on 1 of 2 copies; not confirmed: copy-a/mu);
+});
+
+test('(P-2a r1 #7) crash after step 1, vault seal, resume: the copy sealed before step 2 is not counted', async t => {
+  const h = await erasureHome(t);
+  const crashed = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023], crashAt('after-event'));
+  assert.equal(crashed.code, 2);
+  await sealCopy(h, 'copy-b');
+  await nextSecond();
+  const resumed = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json']);
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.deepEqual(JSON.parse(resumed.stdout).keyDestroyed, { onCopies: 1, ofCopies: 2, stillHolding: ['copy-b'] });
+});
+
+test('(P-2a r1 #7) a seal after step 2 is counted', async t => {
+  const h = await erasureHome(t);
+  await sealCopy(h, 'copy-c');
+  await nextSecond();
+  const erased = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json']);
+  assert.equal(erased.code, 0, erased.stderr);
+  assert.deepEqual(JSON.parse(erased.stdout).keyDestroyed, { onCopies: 1, ofCopies: 2, stillHolding: ['copy-c'] });
+  // The keyring no longer holds the key; the next seal writes it to the copy, at or after destroyed_at.
+  const sealed = await h.run(['vault', 'seal', join(h.dir, 'copy-c')],
+    { ...STDIN, hooks: { secondCopyProbe: () => ({ type: 'ntfs', method: 'injected' }) } });
+  assert.equal(sealed.code, 0, sealed.stderr);
+  const status = JSON.parse((await h.ok(['erase', 'status', COLLECTION_2023, '--json'])).stdout);
+  assert.deepEqual(status.keyDestroyed, { onCopies: 2, ofCopies: 2, stillHolding: [] });
+  const text = await h.run(['erase', 'status', COLLECTION_2023]);
+  assert.match(text.stdout, /^Key destroyed: on 2 of 2 copies$/mu);
 });

@@ -92,6 +92,8 @@ export interface ErasureIndex {
 export interface ErasureCopy {
   readonly label: string;
   readonly keyringVersion: number | null;
+  /** R26-4: when that keyring was written to the copy (the seal time); null: none recorded. */
+  readonly writtenAt: string | null;
 }
 
 /**
@@ -283,6 +285,19 @@ function indexCurrent(
     || entry.key_id === generation.active);
 }
 
+/** The latest `destroyed_at` of the target's keys (milliseconds); undefined when none is recorded. */
+function latestDestroyedAt(unlocked: Unlocked, target: ErasureTarget, recordedKeyId: string | undefined): number | undefined {
+  const ids = new Set(listedKeys(unlocked, target, recordedKeyId));
+  let latest: number | undefined;
+  for (const entry of unlocked.keyring.keys) {
+    if (!ids.has(entry.key_id) || entry.state !== 'destroyed') continue;
+    const at = Date.parse(entry.destroyed_at);
+    if (Number.isNaN(at)) return undefined;
+    latest = latest === undefined ? at : Math.max(latest, at);
+  }
+  return latest;
+}
+
 function copiesOf(option: ErasureCopies | undefined): readonly ErasureCopy[] | undefined {
   if (option === undefined) return [];
   return typeof option === 'function' ? option() : option;
@@ -302,8 +317,14 @@ function stateOf(
       hidden, removedFromIndex, keyDestroyed: { copiesCounted: false, onWorkingKeyring: keysGone }, eventSeq: eventSeq ?? null,
     };
   }
+  // R26-4: a copy counts only with positive signs that it received a keyring written after the destruction: a recorded
+  // keyring version at least the working one (never below the destruction version) AND a seal time at or after the
+  // target keys' destroyed_at. A version alone can come from another history (a restore of older working data), so
+  // anything else is "not confirmed". Under-counting is the safe direction; a keyring digest at seal is P-2d.
   const version = unlocked.keyring.version;
-  const current = copies.filter(copy => keysGone && copy.keyringVersion !== null && copy.keyringVersion >= version);
+  const destroyedAt = keysGone ? latestDestroyedAt(unlocked, target, event.keyId) : undefined;
+  const current = copies.filter(copy => destroyedAt !== undefined && copy.keyringVersion !== null
+    && copy.keyringVersion >= version && copy.writtenAt !== null && Date.parse(copy.writtenAt) >= destroyedAt);
   return {
     hidden,
     removedFromIndex,

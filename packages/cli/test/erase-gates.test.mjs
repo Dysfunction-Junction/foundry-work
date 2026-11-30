@@ -150,7 +150,8 @@ test('P-2a gate 4: a restore from a second copy sealed before the erasure does n
   assert.equal(sealed.code, 0, sealed.stderr);
   const erased = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023]);
   assert.equal(erased.code, 0, erased.stderr);
-  assert.match(erased.stdout, /^Key destroyed: on 1 of 2 copies; still held by: test-copy/mu);
+  // R26-4: a copy without positive signs of a post-erasure keyring is listed as "not confirmed".
+  assert.match(erased.stdout, /^Key destroyed: on 1 of 2 copies; not confirmed: test-copy/mu);
   // The copy's keyring still holds the collection key active.
   const vaultDir = join(h.home, 'vault');
   const id = vaultIdOf(vaultDir);
