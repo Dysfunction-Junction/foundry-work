@@ -142,8 +142,12 @@ export interface TestHooks {
    * `after-keys` (step 2 durable) and `index-before-publish` (inside the step-3 rebuild, before its publish).
    */
   eraseCheckpoint?: (point: 'after-event' | 'before-keys' | 'after-keys' | 'index-before-publish') => void;
-  /** R26-2, inline only: the copy-register replay of `profile erase` / `collection erase` / `erase status` fails. */
-  eraseRegisterFault?: boolean;
+  /**
+   * R26-2, inline only: the copy-register read/replay of `profile erase` / `collection erase` / `erase status` fails.
+   * `true` throws a `VaultFormatError` (the existing fault); an Error object is thrown as-is (R27-2: a hook that
+   * carries an fs `code` such as EACCES exercises the "copies not counted" path, one without a code exercises INTERNAL).
+   */
+  eraseRegisterFault?: boolean | Error;
 }
 
 /** An errno-style error (maps to `IO`) whose message quotes the given secrets: test hooks only. */
@@ -1036,7 +1040,8 @@ async function erasureTargetOf(ctx: Context): Promise<ErasureTargetValue> {
  */
 function erasureCopiesOf(vault: VaultModule, ctx: Context, session: UnlockSession, id: string) {
   try {
-    if (ctx.hooks.eraseRegisterFault) throw new vault.VaultFormatError('HEAD', 'TEST ONLY register replay fault');
+    const fault = ctx.hooks.eraseRegisterFault;
+    if (fault) throw fault instanceof Error ? fault : new vault.VaultFormatError('HEAD', 'TEST ONLY register replay fault');
     const state = vault.loadCopyRegister(registerPath(ctx), id);
     const register = state.rebuild
       ? vault.replayCopyRegister(ctx.paths.vault, { session }, state.readable ? state.register : undefined)
@@ -1044,7 +1049,10 @@ function erasureCopiesOf(vault: VaultModule, ctx: Context, session: UnlockSessio
     // R27-1: a copy is matched by the digest of the keyring its last seal wrote (absent in an older register: null).
     return register.copies.map(copy => ({ label: copy.label, keyringSha256: copy.keyring?.sha256 ?? null }));
   } catch (error) {
-    if (error instanceof Error && (error.name === 'VaultFormatError' || error.name === 'SecondCopyError')) return undefined;
+    // R27-2: a file-system error at the register read/replay boundary (an error with a string fs `code`, e.g.
+    // EACCES, EPERM, EIO) gives "copies not counted"; the erase never fails for an unreadable register. Anything
+    // else still goes to the fixed INTERNAL line.
+    if (error instanceof Error && typeof (error as { code?: unknown }).code === 'string') return undefined;
     throw error;
   }
 }

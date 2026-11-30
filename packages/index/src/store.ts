@@ -302,6 +302,8 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
     ctx.options.staleCheckpoint?.('files-removed');
     // If the process stopped before staging a key, no entry exists to retire.
     if (stagedKey) retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, id);
+    // R27-5: also delete any evidence row of the stale generation.
+    ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(id);
     ctx.catalog.exec('UPDATE catalog SET staged=NULL, staged_snapshot=NULL, staged_version=NULL WHERE singleton=1');
     ctx.options.staleCheckpoint?.('pointer-cleared');
     id = null;
@@ -347,12 +349,15 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
   syncDirectory(ctx.directory);
   input.checkKeys();
   // R26-3: record, before publishing, which keys were destroyed when this generation's build started.
-  ctx.catalog.prepare('INSERT OR REPLACE INTO generation_evidence VALUES (?, ?)')
-    .run(id, JSON.stringify(input.destroyedKeys));
-  ctx.catalog.prepare(`
-    UPDATE catalog SET active=?, snapshot=?, last_seq=?, retiring=active,
-      staged=NULL, staged_snapshot=NULL, staged_version=NULL, keyring_floor=? WHERE singleton=1
-  `).run(id, input.stamp, result.lastEventSeq, input.ring.keyring.version);
+  // R27-5: the evidence row and the publication are written in the same catalog transaction.
+  transaction(ctx.catalog, () => {
+    ctx.catalog.prepare('INSERT OR REPLACE INTO generation_evidence VALUES (?, ?)')
+      .run(id, JSON.stringify(input.destroyedKeys));
+    ctx.catalog.prepare(`
+      UPDATE catalog SET active=?, snapshot=?, last_seq=?, retiring=active,
+        staged=NULL, staged_snapshot=NULL, staged_version=NULL, keyring_floor=? WHERE singleton=1
+    `).run(id, input.stamp, result.lastEventSeq, input.ring.keyring.version);
+  });
   input.close();
   ctx.options.afterPublish?.();
   retirePending(ctx);
@@ -475,8 +480,11 @@ export function rebuildIndexUnlessCurrent(
   options: IndexStoreOptions, isCurrent: (generation: IndexGeneration) => boolean,
 ): boolean {
   return withCatalog(options, ctx => {
-    if (isCurrent(generationOf(readCatalog(ctx.catalog), ctx.catalog))) return false;
+    // R27-4: finish a pending retiring generation BEFORE evaluating the step-3 done check. A retry after a stop
+    // between publication and retirement must finish retirement and then find the published generation current,
+    // without building another generation.
     retirePending(ctx);
+    if (isCurrent(generationOf(readCatalog(ctx.catalog), ctx.catalog))) return false;
     const input = capture(ctx);
     try {
       rebuildLocked(ctx, input);

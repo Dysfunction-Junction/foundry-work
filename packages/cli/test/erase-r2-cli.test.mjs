@@ -74,6 +74,36 @@ test('(P-2a r2 #1) Codex history: a copy sealed from a restored pre-erasure hist
   assert.deepEqual(status.keyDestroyed, { onCopies: 1, ofCopies: 2, stillHolding: ['copy-a'] });
 });
 
+test('(P-2a r2 #2) an EACCES register read after the erase gives "copies not counted"; a retry succeeds', async t => {
+  const h = await erasureHome(t);
+  await sealCopy(h, 'copy-e');
+  const eacces = Object.assign(new Error('TEST ONLY EACCES register read'), { code: 'EACCES' });
+  const erased = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json'], {
+    ...STDIN, hooks: { eraseRegisterFault: eacces },
+  });
+  assert.equal(erased.code, 0, erased.stderr);
+  const state = JSON.parse(erased.stdout);
+  assert.equal(state.hidden, true);
+  assert.equal(state.removedFromIndex, true);
+  assert.deepEqual(state.keyDestroyed, { copiesCounted: false, onWorkingKeyring: true });
+  // The erase committed; a retry without the fault succeeds and counts the copies.
+  const retried = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json'], { ...STDIN });
+  assert.equal(retried.code, 0, retried.stderr);
+  const again = JSON.parse(retried.stdout);
+  assert.equal(again.keyDestroyed.onCopies, 1);
+  assert.equal(again.keyDestroyed.ofCopies, 2);
+});
+
+test('(P-2a r2 #2) a non-fs error at the register boundary still gives INTERNAL', async t => {
+  const h = await erasureHome(t);
+  const plain = new Error('TEST ONLY non-fs register error');
+  const erased = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023], {
+    ...STDIN, hooks: { eraseRegisterFault: plain },
+  });
+  assert.equal(erased.code, 2);
+  assert.match(erased.stderr, /\[INTERNAL\]/u);
+});
+
 test('(P-2a r2 #1) a copy sealed after step 2 is "not confirmed" after any later key change', async t => {
   const h = await erasureHome(t);
   const id = decodeVaultMetadata(readFileSync(join(h.home, 'vault', 'VAULT.json'))).vault_id;
