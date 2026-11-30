@@ -91,6 +91,7 @@ test('(P-2a r3) a failed catalog publication rolls back the generation evidence 
   assert.ok(evidenceRows(options).includes(first), 'initial generation has an evidence row');
 
   // Abort UPDATE catalog only when active changes (staging updates staged, not active).
+  // R29-3: branch on evidence presence so a regression moving the insert after publication fails distinctly.
   const db = new DatabaseSync(join(options.directory, 'generations.sqlite'));
   try {
     db.exec(`
@@ -98,7 +99,11 @@ test('(P-2a r3) a failed catalog publication rolls back the generation evidence 
       BEFORE UPDATE ON catalog
       WHEN NEW.active IS NOT OLD.active
       BEGIN
-        SELECT RAISE(ABORT, 'TEST ONLY abort catalog publication');
+        SELECT CASE
+          WHEN EXISTS (SELECT 1 FROM generation_evidence WHERE generation = NEW.active)
+          THEN RAISE(ABORT, 'TEST ONLY abort catalog publication after evidence insert')
+          ELSE RAISE(ABORT, 'TEST ONLY evidence missing before catalog publication')
+        END;
       END;
     `);
   } finally {
@@ -106,7 +111,7 @@ test('(P-2a r3) a failed catalog publication rolls back the generation evidence 
   }
 
   vault.write(writer => note(writer, 'two', 'TEST ONLY r3 second note'));
-  assert.throws(() => rebuildIndex(options), /TEST ONLY abort catalog publication/u);
+  assert.throws(() => rebuildIndex(options), /TEST ONLY abort catalog publication after evidence insert/u);
 
   const after = catalog(options);
   assert.equal(after.active, first, 'active generation is unchanged');
