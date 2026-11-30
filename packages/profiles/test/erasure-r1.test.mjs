@@ -2,6 +2,7 @@
 // script lists its files explicitly). Every label, name and passphrase here is synthetic. Each test is named with the
 // review finding it covers, "(P-2a r1 #N)".
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempDisposableSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -242,22 +243,24 @@ test('(P-2a r1 #8) the key.destroyed body names the destroyed key (key_id): the 
   assert.equal(state.unexplainedDestroyedProfileKeys, 0);
 });
 
-test('(P-2a r1 #7) a copy counts only with a keyring version at least the working one AND a seal time at or after destroyed_at; otherwise "not confirmed"', t => {
+test('(P-2a r1 #7) a copy counts only with the digest of the working keyring (R27-1 replaces the version and seal-time rule); otherwise "not confirmed"', t => {
   const vault = r1Vault(t);
   const index = fakeIndex(vault);
   const target = { profile: 'partner', collection: DATA_A };
   profiles.eraseTarget(vault.vaultDir, vault.credential, target, { index });
   const version = withRing(vault, unlocked => unlocked.keyring.version);
+  const digest = createHash('sha256').update(readFileSync(vault.keyringPath)).digest('hex');
   const later = new Date(Date.now() + 60_000).toISOString();
   const copies = [
-    // The restore case: a high recorded version from another history, sealed before the destruction.
-    { label: 'TEST ONLY restored-history', keyringVersion: version + 5, writtenAt: '2020-01-01T00:00:00Z' },
-    { label: 'TEST ONLY no-seal-time', keyringVersion: version, writtenAt: null },
-    { label: 'TEST ONLY older-version', keyringVersion: version - 1, writtenAt: later },
-    { label: 'TEST ONLY confirmed', keyringVersion: version, writtenAt: later },
+    // The restore case: a keyring from another history (another digest), however high its version or late its seal.
+    { label: 'TEST ONLY restored-history', keyringSha256: 'e'.repeat(64), keyringVersion: version + 5, writtenAt: later },
+    // A version and a seal time that the R26-4 rule would have counted, but no digest (an older register).
+    { label: 'TEST ONLY no-digest', keyringSha256: null, keyringVersion: version, writtenAt: later },
+    { label: 'TEST ONLY digest-field-absent', keyringVersion: version, writtenAt: later },
+    { label: 'TEST ONLY confirmed', keyringSha256: digest },
   ];
   const status = profiles.erasureStatus(vault.vaultDir, vault.credential, target, { index, copies });
   assert.deepEqual(status.keyDestroyed, {
-    onCopies: 2, ofCopies: 5, stillHolding: ['TEST ONLY restored-history', 'TEST ONLY no-seal-time', 'TEST ONLY older-version'],
+    onCopies: 2, ofCopies: 5, stillHolding: ['TEST ONLY restored-history', 'TEST ONLY no-digest', 'TEST ONLY digest-field-absent'],
   });
 });

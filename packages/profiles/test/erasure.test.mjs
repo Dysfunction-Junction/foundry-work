@@ -1,6 +1,7 @@
 // TEST ONLY: P-2a (A-48) erasure tests for `foundry-profiles`. Imported from `profiles.test.mjs` (the package test
 // script lists its files explicitly). Every label, name and passphrase here is synthetic.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempDisposableSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -255,23 +256,17 @@ test('P-2a crash after step 2 and during step 3: the rerun only rebuilds the ind
   assert.equal(destroyedEvents(vault).length, 1);
 });
 
-test('P-2a erasureStatus: M = 1 + copies; a copy counts only with a keyring version at least the current one', t => {
+test('P-2a erasureStatus: M = 1 + copies; a copy counts only with the digest of the current working keyring', t => {
   const vault = erasureVault(t);
   const index = fakeIndex(vault);
   eraseTarget(vault.vaultDir, vault.credential, { profile: 'partner', collection: DATA_B }, { index });
-  const version = (() => {
-    const unlocked = decodeKeyring(readFileSync(vault.keyringPath), vault.credential, vault.vaultId);
-    try {
-      return unlocked.keyring.version;
-    } finally {
-      unlocked.masterKey.fill(0);
-    }
-  })();
+  // R27-1 (replaces the R26-4 version and seal-time rule): the copy's recorded keyring digest must equal the digest of
+  // the working keyring bytes.
+  const digest = createHash('sha256').update(readFileSync(vault.keyringPath)).digest('hex');
   const copies = [
-    // R26-4: a copy also needs a seal time at or after the keys' destruction (the erase above ran before now).
-    { label: 'TEST ONLY current', keyringVersion: version, writtenAt: new Date(Date.now() + 1000).toISOString() },
-    { label: 'TEST ONLY older', keyringVersion: version - 1, writtenAt: new Date(Date.now() + 1000).toISOString() },
-    { label: 'TEST ONLY unknown', keyringVersion: null, writtenAt: null },
+    { label: 'TEST ONLY current', keyringSha256: digest },
+    { label: 'TEST ONLY older', keyringSha256: 'f'.repeat(64) },
+    { label: 'TEST ONLY unknown', keyringSha256: null },
   ];
   const status = erasureStatus(vault.vaultDir, vault.credential, { profile: 'partner', collection: DATA_B }, { index, copies });
   assert.deepEqual(status.keyDestroyed, { onCopies: 2, ofCopies: 4, stillHolding: ['TEST ONLY older', 'TEST ONLY unknown'] });

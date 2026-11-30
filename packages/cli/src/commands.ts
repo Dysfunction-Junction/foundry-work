@@ -1030,7 +1030,7 @@ async function erasureTargetOf(ctx: Context): Promise<ErasureTargetValue> {
 }
 
 /**
- * The registered second copies with the keyring version each last received (A-48: N of M). R26-2: called only after
+ * The registered second copies with the keyring digest each last received (A-48: N of M). R26-2: called only after
  * the erasure steps, and never fails the erase: a register that cannot be read or rebuilt from the vault gives
  * undefined ("copies not counted"). Nothing is written here.
  */
@@ -1041,9 +1041,8 @@ function erasureCopiesOf(vault: VaultModule, ctx: Context, session: UnlockSessio
     const register = state.rebuild
       ? vault.replayCopyRegister(ctx.paths.vault, { session }, state.readable ? state.register : undefined)
       : state.register;
-    return register.copies.map(copy => ({
-      label: copy.label, keyringVersion: copy.keyring?.version ?? null, writtenAt: copy.keyring?.written_at ?? null,
-    }));
+    // R27-1: a copy is matched by the digest of the keyring its last seal wrote (absent in an older register: null).
+    return register.copies.map(copy => ({ label: copy.label, keyringSha256: copy.keyring?.sha256 ?? null }));
   } catch (error) {
     if (error instanceof Error && (error.name === 'VaultFormatError' || error.name === 'SecondCopyError')) return undefined;
     throw error;
@@ -1076,7 +1075,7 @@ function keyLine(keyDestroyed: ErasureStateValue['keyDestroyed']): string {
   }
   const holding = keyDestroyed.stillHolding.length === 0 ? ''
     : `; not confirmed: ${keyDestroyed.stillHolding.join(', ')} (a copy is confirmed after a \`foundry vault seal\``
-      + ' that follows the erasure)';
+      + ' that follows the erasure and every later key change)';
   return `Key destroyed: on ${keyDestroyed.onCopies} of ${keyDestroyed.ofCopies} copies${holding}`;
 }
 

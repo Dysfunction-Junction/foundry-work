@@ -414,7 +414,12 @@ export interface CopyRecord {
   label: string;
   created_at: string;
   head: CopyHead | null;
-  keyring: { version: number; written_at: string } | null;
+  /**
+   * The keyring the copy last received. R27-1 (A-48): `sha256` is the SHA-256 of the exact keyring bytes that seal
+   * wrote to the drive (optional: a register written before it existed has none, and such a copy is never counted as
+   * holding a keyring with an erased key destroyed).
+   */
+  keyring: { version: number; written_at: string; sha256?: string } | null;
 }
 
 export interface CopyRegister {
@@ -466,9 +471,13 @@ function validateRegister(value: unknown, vaultId: string): CopyRegister {
         if (copy.head.segment === 0) check(copy.head.manifest_sha256 === GENESIS_HASH);
       }
       if (copy.keyring !== null) {
-        object(copy.keyring, 'version written_at');
+        check(typeof copy.keyring === 'object' && !Array.isArray(copy.keyring));
+        // R27-1: `sha256` is optional (a register written before it existed has none).
+        const withDigest = Object.hasOwn(copy.keyring, 'sha256');
+        object(copy.keyring, withDigest ? 'version written_at sha256' : 'version written_at');
         integer(copy.keyring.version, 1);
         timestamp(copy.keyring.written_at);
+        if (withDigest) hex(copy.keyring.sha256, 32);
       }
     }
     if (value.last_check !== null) {
@@ -580,13 +589,22 @@ export function selectCopy(register: CopyRegister, label?: string): CopyRecord {
   return register.copies[0]!;
 }
 
-export function recordSeal(register: CopyRegister, copyId: string, result: Pick<SealResult, 'head' | 'sealedAt' | 'keyringVersion'>): CopyRegister {
+/** R27-1: the keyring digest of a seal result, when it carries one (never written as `undefined`). */
+function digestOf(result: Partial<Pick<SealResult, 'keyringSha256'>>): string | undefined {
+  return typeof result.keyringSha256 === 'string' ? result.keyringSha256 : undefined;
+}
+
+export function recordSeal(
+  register: CopyRegister, copyId: string,
+  result: Pick<SealResult, 'head' | 'sealedAt' | 'keyringVersion'> & Partial<Pick<SealResult, 'keyringSha256'>>,
+): CopyRegister {
+  const digest = digestOf(result);
   return {
     ...register,
     copies: register.copies.map(copy => copy.copy_id !== copyId ? copy : {
       ...copy,
       head: { segment: result.head.segment, manifest_sha256: result.head.hash, sealed_at: result.sealedAt },
-      keyring: { version: result.keyringVersion, written_at: result.sealedAt },
+      keyring: { version: result.keyringVersion, written_at: result.sealedAt, ...(digest === undefined ? {} : { sha256: digest }) },
     }),
   };
 }
@@ -613,13 +631,17 @@ export function copyRegisteredBody(
   };
 }
 
-/** The body of `copy.sealed`: everything the register needs, plus counts and hashes (Architecture 4.3). */
+/**
+ * The body of `copy.sealed`: everything the register needs, plus counts and hashes (Architecture 4.3). R27-1: it also
+ * carries `keyring_sha256`, the SHA-256 of the exact keyring bytes written to the drive (an optional field).
+ */
 export function copySealedBody(copy: CopyRecord, cadence: Cadence, result: SealResult): Record<string, Json> {
+  const digest = digestOf(result);
   return {
     copy_id: copy.copy_id, label: copy.label, cadence, previous_segment: result.previous.segment,
     segment: result.head.segment, manifest_sha256: result.head.hash, sealed_at: result.sealedAt,
     keyring_version: result.keyringVersion, segments_copied: result.segmentsCopied, files_copied: result.filesCopied,
-    bytes_copied: result.bytesCopied,
+    bytes_copied: result.bytesCopied, ...(digest === undefined ? {} : { keyring_sha256: digest }),
   };
 }
 
@@ -652,6 +674,9 @@ export function registerFromEvents(vaultId: string, events: Iterable<CopyEvent>,
         hex(body.manifest_sha256, 32);
         timestamp(body.sealed_at);
         integer(body.keyring_version, 1);
+        // R27-1: absent = no digest (an event written before it existed); present but malformed = a malformed event.
+        const withDigest = Object.hasOwn(body, 'keyring_sha256');
+        if (withDigest) hex(body.keyring_sha256, 32);
         if (body.segment === 0) check(body.manifest_sha256 === GENESIS_HASH);
         let record = copies.get(id);
         if (!record) {
@@ -660,7 +685,10 @@ export function registerFromEvents(vaultId: string, events: Iterable<CopyEvent>,
           copies.set(id, record);
         }
         record.head = { segment: body.segment, manifest_sha256: body.manifest_sha256, sealed_at: body.sealed_at };
-        record.keyring = { version: body.keyring_version, written_at: body.sealed_at };
+        record.keyring = {
+          version: body.keyring_version, written_at: body.sealed_at,
+          ...(withDigest ? { sha256: body.keyring_sha256 as string } : {}),
+        };
       } else {
         continue;
       }
@@ -1369,6 +1397,8 @@ export interface SealResult {
   filesCopied: number;
   bytesCopied: number;
   keyringVersion: number;
+  /** R27-1: SHA-256 (64 lowercase hex) of the exact keyring bytes this seal wrote to (or found on) the drive. */
+  keyringSha256: string;
   /** False when the drive already held exactly this keyring. */
   keyringWritten: boolean;
   anchor: VaultAnchor;
@@ -2237,6 +2267,8 @@ export function openSecondCopySession(workingVault: string, target: string, opti
         filesCopied,
         bytesCopied,
         keyringVersion,
+        // R27-1: the digest of the same Buffer that `publishDriveKeyring` wrote and re-read, never a re-serialisation.
+        keyringSha256: sha256(keyringBytes),
         keyringWritten,
         anchor: chainAnchor(meta.vault_id, meta.signing_public_key, position),
       };

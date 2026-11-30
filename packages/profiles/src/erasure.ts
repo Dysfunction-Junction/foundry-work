@@ -29,6 +29,7 @@
  * Credentials (V6_KEY_CACHE_FINDING item 7, A-34): an erasure always runs on a fresh passphrase or recovery key that
  * the caller has just read. No key cache is read or written here; `none` is the only key-cache adapter that exists.
  */
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
@@ -88,12 +89,14 @@ export interface ErasureIndex {
   ensure(isCurrent: (generation: ErasureIndexGeneration) => boolean): boolean;
 }
 
-/** One registered second copy: its label and the keyring version it last received (null: none recorded). */
+/** One registered second copy: its label and the digest of the keyring it last received. */
 export interface ErasureCopy {
   readonly label: string;
-  readonly keyringVersion: number | null;
-  /** R26-4: when that keyring was written to the copy (the seal time); null: none recorded. */
-  readonly writtenAt: string | null;
+  /**
+   * R27-1: SHA-256 (64 lowercase hex) of the exact keyring bytes the last seal wrote to the copy; null when none is
+   * recorded (never sealed, or a register or `copy.sealed` event written before the digest existed).
+   */
+  readonly keyringSha256: string | null;
 }
 
 /**
@@ -104,8 +107,8 @@ export type ErasureCopies = readonly ErasureCopy[] | (() => readonly ErasureCopy
 
 /**
  * The key state. Counted: `ofCopies` = 1 (the working keyring) + the registered second copies; `onCopies` = 1 when step
- * 2 is done, plus every copy that surely holds a keyring written after it (A-48); `stillHolding` lists the other copies
- * by label (not confirmed). Not counted (R26-2): the copy register could not be read or replayed, so only the working
+ * 2 is done, plus every copy whose recorded keyring digest equals the digest of the current working keyring (R27-1,
+ * A-48); `stillHolding` lists the other copies by label (not confirmed). Not counted (R26-2): the copy register could not be read or replayed, so only the working
  * keyring is known.
  */
 export type KeyDestroyedState =
@@ -241,10 +244,17 @@ function findErasureEvent(vaultDir: string, credential: Unlock, target: ErasureT
 
 type Unlocked = ReturnType<typeof decodeKeyring>;
 
-function withKeyring<T>(keyringPath: string, vaultId: string, credential: Unlock, work: (unlocked: Unlocked) => T): T {
-  const unlocked = decodeKeyring(readFileSync(keyringPath), credential, vaultId);
+/**
+ * Decode the working keyring once. `work` also gets the exact bytes that were decoded (R27-1: the copy count compares
+ * their digest, so it never reads the file a second time).
+ */
+function withKeyring<T>(
+  keyringPath: string, vaultId: string, credential: Unlock, work: (unlocked: Unlocked, bytes: Buffer) => T,
+): T {
+  const bytes = readFileSync(keyringPath);
+  const unlocked = decodeKeyring(bytes, credential, vaultId);
   try {
-    return work(unlocked);
+    return work(unlocked, bytes);
   } finally {
     unlocked.masterKey.fill(0);
     for (const key of unlocked.keys.values()) key.fill(0);
@@ -285,26 +295,13 @@ function indexCurrent(
     || entry.key_id === generation.active);
 }
 
-/** The latest `destroyed_at` of the target's keys (milliseconds); undefined when none is recorded. */
-function latestDestroyedAt(unlocked: Unlocked, target: ErasureTarget, recordedKeyId: string | undefined): number | undefined {
-  const ids = new Set(listedKeys(unlocked, target, recordedKeyId));
-  let latest: number | undefined;
-  for (const entry of unlocked.keyring.keys) {
-    if (!ids.has(entry.key_id) || entry.state !== 'destroyed') continue;
-    const at = Date.parse(entry.destroyed_at);
-    if (Number.isNaN(at)) return undefined;
-    latest = latest === undefined ? at : Math.max(latest, at);
-  }
-  return latest;
-}
-
 function copiesOf(option: ErasureCopies | undefined): readonly ErasureCopy[] | undefined {
   if (option === undefined) return [];
   return typeof option === 'function' ? option() : option;
 }
 
 function stateOf(
-  unlocked: Unlocked, target: ErasureTarget, event: ErasureEvent | undefined,
+  unlocked: Unlocked, keyringBytes: Buffer, target: ErasureTarget, event: ErasureEvent | undefined,
   generation: ErasureIndexGeneration | RecoveryNeeded | undefined, copies: readonly ErasureCopy[] | undefined,
 ): ErasureState {
   const eventSeq = event?.seq;
@@ -317,14 +314,14 @@ function stateOf(
       hidden, removedFromIndex, keyDestroyed: { copiesCounted: false, onWorkingKeyring: keysGone }, eventSeq: eventSeq ?? null,
     };
   }
-  // R26-4: a copy counts only with positive signs that it received a keyring written after the destruction: a recorded
-  // keyring version at least the working one (never below the destruction version) AND a seal time at or after the
-  // target keys' destroyed_at. A version alone can come from another history (a restore of older working data), so
-  // anything else is "not confirmed". Under-counting is the safe direction; a keyring digest at seal is P-2d.
-  const version = unlocked.keyring.version;
-  const destroyedAt = keysGone ? latestDestroyedAt(unlocked, target, event.keyId) : undefined;
-  const current = copies.filter(copy => destroyedAt !== undefined && copy.keyringVersion !== null
-    && copy.keyringVersion >= version && copy.writtenAt !== null && Date.parse(copy.writtenAt) >= destroyedAt);
+  // R27-1: a copy counts only with positive evidence that it holds the working keyring in which the target keys are
+  // destroyed: the digest recorded at its last seal (of the exact bytes written to the drive) equals the digest of the
+  // working keyring bytes decoded here. A version or a seal time cannot tell two histories apart (a restore of older
+  // working data), so anything else is "not confirmed": no digest, another digest, or any key change since the seal
+  // (until the next seal). Under-counting is the safe direction.
+  const digest = keysGone ? createHash('sha256').update(keyringBytes).digest('hex') : undefined;
+  const current = copies.filter(copy => digest !== undefined && typeof copy.keyringSha256 === 'string'
+    && copy.keyringSha256 === digest);
   return {
     hidden,
     removedFromIndex,
@@ -409,7 +406,7 @@ function eraseUnlocked(
   // R26-2: the copies are counted only now, after the steps.
   const copies = copiesOf(options.copies);
   const state = withKeyring(keyringPath, vaultId, credential,
-    unlocked => stateOf(unlocked, target, event, options.index.generation(), copies));
+    (unlocked, bytes) => stateOf(unlocked, bytes, target, event, options.index.generation(), copies));
   return { ...state, appendedEvent, keysDestroyed: destroyed, rebuiltIndex };
 }
 
@@ -434,6 +431,7 @@ export function erasureStatus(
     if (event === undefined && !known) throw new EraseNotAllowedError('unknown-target');
     const generation = options.index.generation();
     const copies = copiesOf(options.copies);
-    return withKeyring(keyringPath, vaultId, session, unlocked => stateOf(unlocked, target, event, generation, copies));
+    return withKeyring(keyringPath, vaultId, session,
+      (unlocked, bytes) => stateOf(unlocked, bytes, target, event, generation, copies));
   });
 }

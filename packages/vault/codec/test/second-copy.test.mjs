@@ -1729,3 +1729,77 @@ test('the register is rebuilt from copy.registered and copy.sealed events, idemp
   assert.deepEqual(replayed, rebuilt, 'only me/system copy events count');
   assert.deepEqual(tree(vault.working), before, 'the replay writes nothing');
 });
+
+test('(P-2a r2 #1) the seal records the SHA-256 of the exact keyring bytes on the drive: SealResult, copy.sealed body and register', t => {
+  const vault = setup(t);
+  vault.append([event('TEST ONLY r2 digest')], true);
+  vault.init();
+  const { result } = vault.session();
+  const onDrive = sha(readFileSync(keyringPath(vault.drive)));
+  assert.match(result.keyringSha256, /^[0-9a-f]{64}$/u);
+  assert.equal(result.keyringSha256, onDrive, 'the digest of the drive keyring file after seal');
+  assert.equal(result.keyringSha256, sha(readFileSync(keyringPath(vault.working))));
+  // A second seal finds the same bytes on the drive (nothing written) and records the same digest.
+  const again = vault.session().result;
+  assert.equal(again.keyringWritten, false);
+  assert.equal(again.keyringSha256, onDrive);
+  const copy = { copy_id: ID, label: 'offsite', created_at: '2026-01-01T00:00:00Z', head: null, keyring: null };
+  const body = copySealedBody(copy, 'weekly', result);
+  assert.equal(body.keyring_sha256, onDrive);
+  const register = recordSeal({ ...emptyRegister(identity.vaultId), copies: [copy] }, ID, result);
+  assert.deepEqual(register.copies[0].keyring, { version: result.keyringVersion, written_at: result.sealedAt, sha256: onDrive });
+  const path = join(vault.root, 'second-copies.json');
+  writeCopyRegister(path, register);
+  assert.deepEqual(readCopyRegister(path, identity.vaultId), register);
+  const events = [
+    { kind: COPY_REGISTERED, ts: '2026-01-01T00:00:00Z', body: copyRegisteredBody(copy, 'weekly', undefined) },
+    { kind: COPY_SEALED, ts: result.sealedAt, body },
+  ];
+  assert.equal(registerFromEvents(identity.vaultId, events).copies[0].keyring.sha256, onDrive);
+});
+
+test('(P-2a r2 #1) an old register and an old copy.sealed event without the digest still read; a malformed digest is refused or skipped', t => {
+  const vault = setup(t);
+  const id = identity.vaultId;
+  const path = join(vault.root, 'second-copies.json');
+  const copy = { copy_id: ID, label: 'offsite', created_at: '2026-01-01T00:00:00Z', head: null, keyring: null };
+  const old = {
+    ...emptyRegister(id), copies: [{
+      ...copy, head: { segment: 1, manifest_sha256: 'a'.repeat(64), sealed_at: '2026-01-02T00:00:00Z' },
+      keyring: { version: 2, written_at: '2026-01-02T00:00:00Z' },
+    }],
+  };
+  writeCopyRegister(path, old);
+  assert.deepEqual(readCopyRegister(path, id), old, 'a register without sha256 reads');
+  const withDigest = structuredClone(old);
+  withDigest.copies[0].keyring.sha256 = 'b'.repeat(64);
+  writeCopyRegister(path, withDigest);
+  assert.deepEqual(readCopyRegister(path, id), withDigest);
+  for (const bad of ['B'.repeat(64), 'b'.repeat(63), 7, null]) {
+    const damaged = structuredClone(old);
+    damaged.copies[0].keyring.sha256 = bad;
+    assert.throws(() => writeCopyRegister(path, damaged), { code: 'REGISTER' }, String(bad));
+  }
+  const extra = structuredClone(withDigest);
+  extra.copies[0].keyring.other = 1;
+  assert.throws(() => writeCopyRegister(path, extra), { code: 'REGISTER' }, 'no other keyring field');
+  // Events: absent = no digest; present and malformed = the event is skipped like any malformed event.
+  const seal = {
+    previous: { segment: 0, hash: '0'.repeat(64) }, head: { segment: 3, hash: 'd'.repeat(64) }, sealedAt: '2026-01-02T00:00:00Z',
+    segmentsCopied: 3, filesCopied: 9, bytesCopied: 900, keyringVersion: 2,
+  };
+  const oldBody = copySealedBody(copy, 'weekly', seal);
+  assert.equal(Object.hasOwn(oldBody, 'keyring_sha256'), false, 'no digest field without a digest');
+  const registered = { kind: COPY_REGISTERED, ts: '2026-01-01T00:00:00Z', body: copyRegisteredBody(copy, 'weekly', undefined) };
+  const fromOld = registerFromEvents(id, [registered, { kind: COPY_SEALED, ts: '2026-01-02T00:00:00Z', body: oldBody }]);
+  assert.deepEqual(fromOld.copies[0].keyring, { version: 2, written_at: '2026-01-02T00:00:00Z' });
+  const good = { kind: COPY_SEALED, ts: '2026-01-02T00:00:00Z', body: { ...oldBody, keyring_sha256: 'c'.repeat(64) } };
+  const malformed = {
+    kind: COPY_SEALED, ts: '2026-01-03T00:00:00Z',
+    body: { ...oldBody, segment: 4, manifest_sha256: 'e'.repeat(64), sealed_at: '2026-01-03T00:00:00Z', keyring_sha256: 'C'.repeat(64) },
+  };
+  const rebuilt = registerFromEvents(id, [registered, good, malformed]);
+  assert.deepEqual(rebuilt.copies[0].keyring, { version: 2, written_at: '2026-01-02T00:00:00Z', sha256: 'c'.repeat(64) },
+    'the malformed later event is skipped');
+  assert.equal(rebuilt.copies[0].head.segment, 3);
+});
