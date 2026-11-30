@@ -148,6 +148,10 @@ export interface TestHooks {
    * carries an fs `code` such as EACCES exercises the "copies not counted" path, one without a code exercises INTERNAL).
    */
   eraseRegisterFault?: boolean | Error;
+  /** R28-1, inline only: runs inside `vault seal` after writing the pending register and before appending `copy.unconfirmed`. */
+  sealAfterPendingRegister?: () => void;
+  /** R28-1, inline only: runs inside `vault seal` after appending `copy.sealed` and before clearing `pending_seals`. */
+  sealAfterReceiptEvent?: () => void;
 }
 
 /** An errno-style error (maps to `IO`) whose message quotes the given secrets: test hooks only. */
@@ -1047,7 +1051,12 @@ function erasureCopiesOf(vault: VaultModule, ctx: Context, session: UnlockSessio
       ? vault.replayCopyRegister(ctx.paths.vault, { session }, state.readable ? state.register : undefined)
       : state.register;
     // R27-1: a copy is matched by the digest of the keyring its last seal wrote (absent in an older register: null).
-    return register.copies.map(copy => ({ label: copy.label, keyringSha256: copy.keyring?.sha256 ?? null }));
+    // R28-1: any copy with an in-flight seal in `pending_seals` is unconfirmed until its matching receipt lands.
+    const pending = register.pending_seals ?? {};
+    return register.copies.map(copy => ({
+      label: copy.label,
+      keyringSha256: Object.hasOwn(pending, copy.copy_id) ? null : (copy.keyring?.sha256 ?? null),
+    }));
   } catch (error) {
     // R27-2: a file-system error at the register read/replay boundary (an error with a string fs `code`, e.g.
     // EACCES, EPERM, EIO) gives "copies not counted"; the erase never fails for an unreadable register. Anything
@@ -1229,11 +1238,11 @@ async function keyedRegister(ctx: Context, session: UnlockSession, id: string): 
   }
 }
 
-/** Append one `copy.*` event under `me`'s `system` key (counts, ids and hashes only). */
-async function appendCopyEvent(
-  ctx: Context, session: UnlockSession, id: string, keyId: string, kind: string, ts: string, body: Record<string, unknown>,
-): Promise<void> {
-  const vault = await import('vault/second-copy');
+/** Append one `copy.*` event synchronously under `me`'s `system` key (counts, ids and hashes only). */
+function appendCopyEventSync(
+  vault: VaultModule, ctx: Context, session: UnlockSession, id: string, keyId: string, kind: string, ts: string,
+  body: Record<string, unknown>,
+): void {
   const unlocked = vault.decodeKeyring(readKeyring(ctx), { session }, id);
   try {
     const writer = vault.VaultWriter.open(ctx.paths.vault, unlocked);
@@ -1246,6 +1255,14 @@ async function appendCopyEvent(
     unlocked.masterKey.fill(0);
     for (const key of unlocked.keys.values()) key.fill(0);
   }
+}
+
+/** Append one `copy.*` event under `me`'s `system` key (counts, ids and hashes only). */
+async function appendCopyEvent(
+  ctx: Context, session: UnlockSession, id: string, keyId: string, kind: string, ts: string, body: Record<string, unknown>,
+): Promise<void> {
+  const vault = await import('vault/second-copy');
+  appendCopyEventSync(vault, ctx, session, id, keyId, kind, ts, body);
 }
 
 /** `me`'s `system` collection key (created on first use), for the `copy.*` events. */
@@ -1490,6 +1507,19 @@ async function sealCommand(ctx: Context): Promise<void> {
     // Read-only so far: the register (or its replay) and the selected record.
     let register = await keyedRegister(ctx, session, id);
     const copy = selectSessionCopy(vault, register, ctx, id);
+    const sealId = vault.newSealId();
+    // R28-2: verify both the pending and completed register shapes fit within MAX_REGISTER_BYTES before touching the drive.
+    let headSegment = copy.head?.segment ?? 0;
+    try {
+      const head = JSON.parse(readFileSync(join(ctx.paths.vault, 'HEAD.json'), 'utf8')) as { segment?: unknown };
+      if (typeof head.segment === 'number' && Number.isSafeInteger(head.segment) && head.segment > headSegment) {
+        headSegment = head.segment;
+      }
+    } catch { /* best-effort upper bound; exact segment is checked again in beforeKeyring */ }
+    vault.assertSealFitsRegister(register, copy.copy_id, sealId, {
+      segment: Math.max(headSegment + 1, 1),
+      keyringVersion: Math.max((keyringVersionOf(ctx) ?? copy.keyring?.version ?? 0) + 1, 1),
+    });
     const recorded = copy.head === null ? null : { segment: copy.head.segment, hash: copy.head.manifest_sha256 };
     // Steps 1 to 3 (keyless, read-only), then the drive's lock and its recovery (R18-2).
     const copySession = vault.openSecondCopySession(ctx.paths.vault, target, {
@@ -1504,26 +1534,38 @@ async function sealCommand(ctx: Context): Promise<void> {
       // Working-device writes start only now, after the drive passed steps 1 to 3: an earlier command may have
       // stopped inside a segment seal, and the writer completes or rolls it back.
       await recoverVaultWriter(ctx, session, id);
-      // Before the keyring copy (step 7): `me`'s `system` key for the `copy.sealed` event exists, so the keyring on
-      // the drive already holds it.
+      // Before the keyring copy (step 7): `me`'s `system` key for the `copy.unconfirmed`/`copy.sealed` events exists,
+      // so the keyring on the drive already holds it.
       keyId = await systemKeyId(ctx, session, id);
       const unlocked = vault.decodeKeyring(readKeyring(ctx), { session }, id);
       try {
         stall(ctx.hooks);
-        result = copySession.seal(unlocked);
+        result = copySession.seal(unlocked, {
+          now: () => nowOf(ctx),
+          beforeKeyring: ({ startedAt, segment, keyringVersion }) => {
+            vault.assertSealFitsRegister(register, copy.copy_id, sealId, { segment, keyringVersion });
+            // R28-1: durably invalidate confirmation in both the register and vault events before `publishDriveKeyring`.
+            register = vault.beginCopySeal(register, copy.copy_id, sealId);
+            vault.writeCopyRegister(path, { ...register, needs_replay: true });
+            ctx.hooks.sealAfterPendingRegister?.();
+            appendCopyEventSync(vault, ctx, session, id, keyId, vault.COPY_UNCONFIRMED, startedAt,
+              vault.copyUnconfirmedBody(copy, register.cadence, sealId));
+          },
+        });
       } finally {
         unlocked.masterKey.fill(0);
         for (const key of unlocked.keys.values()) key.fill(0);
       }
+      // Step 8 under the drive lock (R18-2, R28-1): append `copy.sealed` carrying `seal_id` first, then clear
+      // `pending_seals` and `needs_replay` in the final register write.
+      appendCopyEventSync(vault, ctx, session, id, keyId, vault.COPY_SEALED, result.sealedAt,
+        vault.copySealedBody(copy, register.cadence, { ...result, sealId }));
+      ctx.hooks.sealAfterReceiptEvent?.();
+      register = vault.recordSeal(register, copy.copy_id, result);
+      vault.writeCopyRegister(path, { ...register, needs_replay: false });
     } finally {
       copySession.release();
     }
-    // Step 8, events first and register second (R18-2): a crash between them leaves the register flagged, and the
-    // next keyed second-copy command rebuilds it from the events.
-    vault.writeCopyRegister(path, { ...register, needs_replay: true });
-    await appendCopyEvent(ctx, session, id, keyId, vault.COPY_SEALED, result.sealedAt, vault.copySealedBody(copy, register.cadence, result));
-    register = vault.recordSeal(register, copy.copy_id, result);
-    vault.writeCopyRegister(path, { ...register, needs_replay: false });
     // The seal is committed. An optional SVG that cannot be written is a warning: the anchor text and step 9 below are
     // still printed (finding 18).
     let anchorSvgWritten = false;

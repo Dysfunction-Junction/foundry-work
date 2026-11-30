@@ -434,6 +434,17 @@ export interface CopyRegister {
    * second-copy command rebuilds the copies from a replay of the events (R18-2).
    */
   needs_replay: boolean;
+  /**
+   * R28-1: copies with an in-flight seal (`copy_id -> 16-byte hex seal_id`). Set durably before `publishDriveKeyring`
+   * and cleared only after the matching `copy.sealed` event is durable; omitted when empty.
+   */
+  pending_seals?: Record<string, string>;
+}
+
+function withoutEmptyPending(pending: Readonly<Record<string, string>> | undefined): { pending_seals?: Record<string, string> } {
+  if (!pending) return {};
+  const entries = Object.entries(pending);
+  return entries.length === 0 ? {} : { pending_seals: Object.fromEntries(entries) };
 }
 
 export function assertCadence(value: unknown): Cadence {
@@ -449,12 +460,16 @@ export function assertCopyLabel(value: unknown): string {
 
 function validateRegister(value: unknown, vaultId: string): CopyRegister {
   try {
-    object(value, 'format vault_id cadence copies last_check needs_replay');
+    const withPending = typeof value === 'object' && value !== null && Object.hasOwn(value, 'pending_seals');
+    object(value, withPending
+      ? 'format vault_id cadence copies last_check needs_replay pending_seals'
+      : 'format vault_id cadence copies last_check needs_replay');
     check(value.format === REGISTER_FORMAT && value.vault_id === vaultId && typeof value.needs_replay === 'boolean');
     assertCadence(value.cadence);
     check(Array.isArray(value.copies));
     const ids = new Set<string>();
     const labels = new Set<string>();
+    const byId = new Map<string, { keyring: { sha256?: string } | null }>();
     for (const copy of value.copies) {
       object(copy, 'copy_id label created_at head keyring');
       hex(copy.copy_id, 16);
@@ -478,6 +493,20 @@ function validateRegister(value: unknown, vaultId: string): CopyRegister {
         integer(copy.keyring.version, 1);
         timestamp(copy.keyring.written_at);
         if (withDigest) hex(copy.keyring.sha256, 32);
+      }
+      byId.set(copy.copy_id, copy as unknown as { keyring: { sha256?: string } | null });
+    }
+    if (withPending) {
+      const pending = (value as { pending_seals: unknown }).pending_seals;
+      check(typeof pending === 'object' && pending !== null && !Array.isArray(pending)
+        && Object.getPrototypeOf(pending) === Object.prototype);
+      const entries = Object.entries(pending as Record<string, unknown>);
+      check(entries.length > 0);
+      for (const [copyId, sealId] of entries) {
+        hex(copyId, 16);
+        hex(sealId, 16);
+        const target = byId.get(copyId);
+        check(target !== undefined && target.keyring?.sha256 === undefined);
       }
     }
     if (value.last_check !== null) {
@@ -564,6 +593,11 @@ export function newCopyId(): string {
   return randomBytes(16).toString('hex');
 }
 
+/** R28-1: a new random seal-attempt identity (16 bytes, hex) binding `copy.unconfirmed` to `copy.sealed`. */
+export function newSealId(): string {
+  return randomBytes(16).toString('hex');
+}
+
 export function addCopyRecord(
   register: CopyRegister, label: string | undefined, now: Date, copyId: string = newCopyId(),
 ): { register: CopyRegister; copy: CopyRecord } {
@@ -594,25 +628,72 @@ function digestOf(result: Partial<Pick<SealResult, 'keyringSha256'>>): string | 
   return typeof result.keyringSha256 === 'string' ? result.keyringSha256 : undefined;
 }
 
+/**
+ * R28-1: durably invalidate a copy's keyring confirmation before replacing the drive keyring: strips `sha256` from
+ * `copy.keyring` (preserving `head`, `version`, and `written_at`) and records `pending_seals[copyId] = sealId`.
+ */
+export function beginCopySeal(register: CopyRegister, copyId: string, sealId: string): CopyRegister {
+  hex(copyId, 16);
+  hex(sealId, 16);
+  if (!register.copies.some(copy => copy.copy_id === copyId)) throw new SecondCopyError('COPY_UNKNOWN');
+  return {
+    ...register,
+    copies: register.copies.map(copy => copy.copy_id !== copyId ? copy : {
+      ...copy,
+      keyring: copy.keyring === null ? null : { version: copy.keyring.version, written_at: copy.keyring.written_at },
+    }),
+    pending_seals: { ...(register.pending_seals ?? {}), [copyId]: sealId },
+  };
+}
+
 export function recordSeal(
   register: CopyRegister, copyId: string,
   result: Pick<SealResult, 'head' | 'sealedAt' | 'keyringVersion'> & Partial<Pick<SealResult, 'keyringSha256'>>,
 ): CopyRegister {
   const digest = digestOf(result);
+  const { pending_seals: prevPending, ...rest } = register;
+  const nextPending: Record<string, string> = { ...(prevPending ?? {}) };
+  delete nextPending[copyId];
   return {
-    ...register,
+    ...rest,
     copies: register.copies.map(copy => copy.copy_id !== copyId ? copy : {
       ...copy,
       head: { segment: result.head.segment, manifest_sha256: result.head.hash, sealed_at: result.sealedAt },
       keyring: { version: result.keyringVersion, written_at: result.sealedAt, ...(digest === undefined ? {} : { sha256: digest }) },
     }),
+    ...withoutEmptyPending(nextPending),
   };
 }
 
+/**
+ * R28-2: verify before touching the drive that both the pending register shape (`needs_replay: true`, `pending_seals`)
+ * and the completed register shape (with `head` and `keyring.sha256`) fit within `MAX_REGISTER_BYTES`.
+ */
+export function assertSealFitsRegister(
+  register: CopyRegister, copyId: string, sealId: string, bounds?: { segment?: number; keyringVersion?: number },
+): void {
+  const pending: CopyRegister = { ...beginCopySeal(register, copyId, sealId), needs_replay: true };
+  const existing = register.copies.find(copy => copy.copy_id === copyId);
+  const segment = bounds?.segment ?? Math.max((existing?.head?.segment ?? 0) + 1, 1);
+  const keyringVersion = bounds?.keyringVersion ?? Math.max((existing?.keyring?.version ?? 0) + 1, 1);
+  const completed: CopyRegister = {
+    ...recordSeal(pending, copyId, {
+      head: { segment, hash: '0'.repeat(64) }, sealedAt: '9999-12-31T23:59:59Z', keyringVersion,
+      keyringSha256: '0'.repeat(64),
+    }),
+    needs_replay: false,
+  };
+  if (Buffer.from(canonical(pending as unknown as Json)).length > MAX_REGISTER_BYTES
+    || Buffer.from(canonical(completed as unknown as Json)).length > MAX_REGISTER_BYTES) {
+    throw new SecondCopyError('REGISTER', 'too-large');
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
-// Events: the register is a projection of `copy.registered` and `copy.sealed` (R18-2).
+// Events: the register is a projection of `copy.registered`, `copy.unconfirmed` and `copy.sealed` (R18-2, R28-1).
 
 export const COPY_REGISTERED = 'copy.registered';
+export const COPY_UNCONFIRMED = 'copy.unconfirmed';
 export const COPY_SEALED = 'copy.sealed';
 
 export interface CopyEvent {
@@ -631,17 +712,29 @@ export function copyRegisteredBody(
   };
 }
 
+/** R28-1: the body of `copy.unconfirmed` appended before `publishDriveKeyring`. */
+export function copyUnconfirmedBody(copy: CopyRecord, cadence: Cadence, sealId: string): Record<string, Json> {
+  hex(sealId, 16);
+  return { copy_id: copy.copy_id, label: copy.label, cadence, seal_id: sealId };
+}
+
 /**
  * The body of `copy.sealed`: everything the register needs, plus counts and hashes (Architecture 4.3). R27-1: it also
- * carries `keyring_sha256`, the SHA-256 of the exact keyring bytes written to the drive (an optional field).
+ * carries `keyring_sha256`, the SHA-256 of the exact keyring bytes written to the drive (an optional field). R28-1: it
+ * optionally carries `seal_id` binding the receipt to its `copy.unconfirmed` attempt.
  */
-export function copySealedBody(copy: CopyRecord, cadence: Cadence, result: SealResult): Record<string, Json> {
+export function copySealedBody(
+  copy: CopyRecord, cadence: Cadence, result: SealResult & { sealId?: string },
+): Record<string, Json> {
   const digest = digestOf(result);
+  if (result.sealId !== undefined) hex(result.sealId, 16);
   return {
     copy_id: copy.copy_id, label: copy.label, cadence, previous_segment: result.previous.segment,
     segment: result.head.segment, manifest_sha256: result.head.hash, sealed_at: result.sealedAt,
     keyring_version: result.keyringVersion, segments_copied: result.segmentsCopied, files_copied: result.filesCopied,
-    bytes_copied: result.bytesCopied, ...(digest === undefined ? {} : { keyring_sha256: digest }),
+    bytes_copied: result.bytesCopied,
+    ...(digest === undefined ? {} : { keyring_sha256: digest }),
+    ...(result.sealId === undefined ? {} : { seal_id: result.sealId }),
   };
 }
 
@@ -652,9 +745,25 @@ export function copySealedBody(copy: CopyRecord, cadence: Cadence, result: SealR
  */
 export function registerFromEvents(vaultId: string, events: Iterable<CopyEvent>, base?: CopyRegister): CopyRegister {
   const copies = new Map<string, CopyRecord>();
+  const eventPending = new Map<string, string>();
+  const seenAttempts = new Map<string, Set<string>>();
+  const markSeen = (id: string, sid: string) => {
+    let set = seenAttempts.get(id);
+    if (!set) {
+      set = new Set();
+      seenAttempts.set(id, set);
+    }
+    set.add(sid);
+  };
   let cadence: Cadence | undefined;
   const claim = (id: string, label: string) => {
-    for (const [other, record] of copies) if (other !== id && record.label === label) copies.delete(other);
+    for (const [other, record] of copies) {
+      if (other !== id && record.label === label) {
+        copies.delete(other);
+        eventPending.delete(other);
+        seenAttempts.delete(other);
+      }
+    }
   };
   for (const event of events) {
     try {
@@ -669,6 +778,18 @@ export function registerFromEvents(vaultId: string, events: Iterable<CopyEvent>,
           claim(id, label);
           copies.set(id, { copy_id: id, label, created_at: event.ts, head: null, keyring: null });
         }
+      } else if (event.kind === COPY_UNCONFIRMED) {
+        hex(body.seal_id, 16);
+        let record = copies.get(id);
+        if (!record) {
+          claim(id, label);
+          record = { copy_id: id, label, created_at: event.ts, head: null, keyring: null };
+          copies.set(id, record);
+        } else if (record.keyring !== null) {
+          record.keyring = { version: record.keyring.version, written_at: record.keyring.written_at };
+        }
+        markSeen(id, body.seal_id);
+        eventPending.set(id, body.seal_id);
       } else if (event.kind === COPY_SEALED) {
         integer(body.segment);
         hex(body.manifest_sha256, 32);
@@ -677,6 +798,8 @@ export function registerFromEvents(vaultId: string, events: Iterable<CopyEvent>,
         // R27-1: absent = no digest (an event written before it existed); present but malformed = a malformed event.
         const withDigest = Object.hasOwn(body, 'keyring_sha256');
         if (withDigest) hex(body.keyring_sha256, 32);
+        const withSealId = Object.hasOwn(body, 'seal_id');
+        if (withSealId) hex(body.seal_id, 16);
         if (body.segment === 0) check(body.manifest_sha256 === GENESIS_HASH);
         let record = copies.get(id);
         if (!record) {
@@ -685,10 +808,18 @@ export function registerFromEvents(vaultId: string, events: Iterable<CopyEvent>,
           copies.set(id, record);
         }
         record.head = { segment: body.segment, manifest_sha256: body.manifest_sha256, sealed_at: body.sealed_at };
-        record.keyring = {
-          version: body.keyring_version, written_at: body.sealed_at,
-          ...(withDigest ? { sha256: body.keyring_sha256 as string } : {}),
-        };
+        // R28-1: an in-flight `copy.unconfirmed` is cleared only by a matching `seal_id` receipt with a digest.
+        const pendingSid = eventPending.get(id);
+        const matchesPending = pendingSid === undefined || (withSealId && body.seal_id === pendingSid);
+        if (withDigest && matchesPending) {
+          if (withSealId) markSeen(id, body.seal_id as string);
+          eventPending.delete(id);
+          record.keyring = {
+            version: body.keyring_version, written_at: body.sealed_at, sha256: body.keyring_sha256 as string,
+          };
+        } else {
+          record.keyring = { version: body.keyring_version, written_at: body.sealed_at };
+        }
       } else {
         continue;
       }
@@ -698,9 +829,25 @@ export function registerFromEvents(vaultId: string, events: Iterable<CopyEvent>,
       throw error;
     }
   }
+  // R28-1: if `base` carried a pending seal attempt whose `seal_id` was never witnessed in `events` (e.g. an older
+  // working vault was restored over it), keep that attempt pending and suppress any replayed `sha256`.
+  for (const [cid, baseSid] of Object.entries(base?.pending_seals ?? {})) {
+    if (!copies.has(cid)) continue;
+    if (!seenAttempts.get(cid)?.has(baseSid)) {
+      eventPending.set(cid, baseSid);
+    }
+  }
+  const pendingObj: Record<string, string> = {};
+  for (const [cid, sid] of eventPending) {
+    const rec = copies.get(cid);
+    if (!rec) continue;
+    if (rec.keyring !== null) rec.keyring = { version: rec.keyring.version, written_at: rec.keyring.written_at };
+    pendingObj[cid] = sid;
+  }
   const register: CopyRegister = {
     format: REGISTER_FORMAT, vault_id: vaultId, cadence: base?.cadence ?? cadence ?? 'weekly',
     copies: [...copies.values()], last_check: base?.last_check ?? null, needs_replay: false,
+    ...withoutEmptyPending(pendingObj),
   };
   return validateRegister(JSON.parse(JSON.stringify(register)), vaultId);
 }
@@ -717,7 +864,10 @@ export function replayCopyRegister(vaultDirectory: string, credential: Unlock, b
     for (const item of source.replay()) {
       if (item.type !== 'event') continue;
       const { kind, profile, collection, ts, body } = item.event;
-      if ((kind === COPY_REGISTERED || kind === COPY_SEALED) && profile === 'me' && collection === 'system') events.push({ kind, ts, body });
+      if ((kind === COPY_REGISTERED || kind === COPY_UNCONFIRMED || kind === COPY_SEALED)
+        && profile === 'me' && collection === 'system') {
+        events.push({ kind, ts, body });
+      }
     }
   } finally {
     source.close();
@@ -2122,7 +2272,14 @@ export function openSecondCopySession(workingVault: string, target: string, opti
     };
 
     /** Steps 4 to 7. `unlocked` must belong to the working vault (it signs nothing here; it closes the open segment). */
-    const seal = (unlocked: UnlockedKeyring, { now = () => new Date(), writer }: { now?: () => Date; writer?: string } = {}): SealResult => {
+    const seal = (
+      unlocked: UnlockedKeyring,
+      { now = () => new Date(), writer, beforeKeyring }: {
+        now?: () => Date;
+        writer?: string;
+        beforeKeyring?: (info: { startedAt: string; segment: number; keyringVersion: number }) => void;
+      } = {},
+    ): SealResult => {
       check(!released, 'KEY');
       const point = hooks.point;
       // Step 4. Opening the writer verifies the working chain's structure and hashes; damage there stops the session.
@@ -2238,6 +2395,14 @@ export function openSecondCopySession(workingVault: string, target: string, opti
       try {
         for (const { segment } of copied) protectSegment(join(target, 'segments', segmentName(segment)), segment, hooks, filesOnly);
         point('after-read-only', position.segment);
+      } catch (error) {
+        if (error instanceof VaultFormatError) throw new SecondCopyError('COPY_VERIFY_FAILED', error.code);
+        throw error;
+      }
+      // R28-1: run after `closeSegment()` and before `publishDriveKeyring` so any confirmation invalidation is durable
+      // before the drive keyring can change, without creating an extra segment on a same-head reseal.
+      beforeKeyring?.({ startedAt: nowStamp(now()), segment: position.segment, keyringVersion });
+      try {
         keyringWritten = writeProtected(() => publishDriveKeyring(target, keyringBytes,
           event => hooks.sync(event, position.segment), () => point('after-keyring-rename', position.segment)));
       } catch (error) {
