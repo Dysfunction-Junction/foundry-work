@@ -29,6 +29,7 @@
  * Credentials (V6_KEY_CACHE_FINDING item 7, A-34): an erasure always runs on a fresh passphrase or recovery key that
  * the caller has just read. No key cache is read or written here; `none` is the only key-cache adapter that exists.
  */
+import type { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';

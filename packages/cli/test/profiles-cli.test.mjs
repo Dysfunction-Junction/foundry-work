@@ -618,3 +618,4 @@ test('C3 (round 2): a mail whose archive label is sensitivity:public is personal
 await import('./erase-cli.test.mjs');
 await import('./erase-gates.test.mjs');
 await import('./erase-r1-cli.test.mjs');
+await import('./erase-r2-cli.test.mjs');
