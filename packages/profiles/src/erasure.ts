@@ -10,13 +10,21 @@
  *    Steps 1 and 2 run inside ONE vault writer session (the vault writer lock is held across both).
  * 3. Bring the index up to date and build a new index generation, retiring the old index key (the existing index
  *    rebuild path, under the index writer lock). The profiles package does not depend on the index package, so the
- *    caller passes this step in (`ErasureIndex`); the CLI passes `rebuildIndex` and the index catalog reader.
+ *    caller passes this step in (`ErasureIndex`); the CLI passes `rebuildIndexUnlessCurrent` and the catalog reader.
  *
  * The state is DERIVED, never stored in a progress file: step 1 done = the event exists; step 2 done = every key that
  * `erasureKeyIds` lists is destroyed (after a profile erasure the destroyed profile key has no label, so with the event
  * present and no active profile of that label, step 2 is done); step 3 done = the published index generation covers the
  * event's sequence, no generation is staged or retiring, and no other index key is active. A repeated erase continues
  * from the first step not done and is a no-op when all are done.
+ *
+ * R26-2 crash rule: each step's "done" check runs only after the matching writer has recovered and under its lock
+ * (the vault writer for steps 1 and 2; the index writer for step 3, whose catalog is opened for writing so SQLite rolls
+ * back a hot journal first). Step 2 starts only after step 1 is durable: an event reused from an earlier, interrupted
+ * run is synced (its open stream files and folders) under the vault writer lock first. The second copies are counted
+ * only after the steps; a register that cannot be read gives "copies not counted", never a failed erase.
+ * `erasureStatus` never recovers or writes: an interrupted seal or a hot index catalog journal gives "recovery needed"
+ * for the states it affects.
  *
  * Credentials (V6_KEY_CACHE_FINDING item 7, A-34): an erasure always runs on a fresh passphrase or recovery key that
  * the caller has just read. No key cache is read or written here; `none` is the only key-cache adapter that exists.
@@ -25,6 +33,7 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   assertErasable,
+  collectionKeyId,
   decodeKeyring,
   decodeVaultMetadata,
   destroyErasureKeys,
@@ -32,8 +41,10 @@ import {
   erasureKeyIds,
   openVaultReplay,
   unlockVault,
+  vaultNeedsRecovery,
+  VaultWriter,
 } from 'vault';
-import type { Unlock, VaultCredential } from 'vault';
+import type { Unlock, VaultCredential, VaultWriterOptions } from 'vault';
 import { ProfileError } from './errors.ts';
 import { withSystemEventWriter } from './store.ts';
 import type { ProfileId } from './types.ts';
@@ -52,12 +63,23 @@ export interface ErasureIndexGeneration {
   readonly lastSeq: number;
 }
 
+/** A state that a read-only status cannot derive until the matching writer has recovered (R26-2). */
+export type RecoveryNeeded = 'recovery-needed';
+export const RECOVERY_NEEDED: RecoveryNeeded = 'recovery-needed';
+
 /** Step 3, supplied by the caller (the profiles package does not depend on the index package). */
 export interface ErasureIndex {
-  /** The published generation, or undefined when no index exists yet. Read-only. */
-  generation(): ErasureIndexGeneration | undefined;
-  /** The existing index rebuild path: new generation from a full replay (withdrawals first), old key retired. */
-  rebuild(): void;
+  /**
+   * The published generation, read-only (it never recovers or writes): undefined when no index exists yet,
+   * `'recovery-needed'` when only the index writer can recover the catalog (a hot journal).
+   */
+  generation(): ErasureIndexGeneration | RecoveryNeeded | undefined;
+  /**
+   * Under the index writer lock, after the catalog's own recovery: when `isCurrent(published generation)` is false,
+   * the existing rebuild path builds a new generation from a full replay (withdrawals first) and retires the old index
+   * key. True when it rebuilt. The CLI passes `rebuildIndexUnlessCurrent`.
+   */
+  ensure(isCurrent: (generation: ErasureIndexGeneration) => boolean): boolean;
 }
 
 /** One registered second copy: its label and the keyring version it last received (null: none recorded). */
@@ -66,19 +88,30 @@ export interface ErasureCopy {
   readonly keyringVersion: number | null;
 }
 
+/**
+ * The registered second copies: a list, or a function the erasure calls only after its steps (R26-2). The function
+ * returns undefined when the copy register cannot be read or replayed: the copies are then "not counted".
+ */
+export type ErasureCopies = readonly ErasureCopy[] | (() => readonly ErasureCopy[] | undefined);
+
+/**
+ * The key state. Counted: `ofCopies` = 1 (the working keyring) + the registered second copies; `onCopies` = 1 when step
+ * 2 is done, plus every copy that surely holds a keyring written after it (A-48); `stillHolding` lists the other copies
+ * by label (not confirmed). Not counted (R26-2): the copy register could not be read or replayed, so only the working
+ * keyring is known.
+ */
+export type KeyDestroyedState =
+  | { readonly onCopies: number; readonly ofCopies: number; readonly stillHolding: readonly string[] }
+  | { readonly copiesCounted: false; readonly onWorkingKeyring: boolean };
+
 /** The three states, always reported separately (Architecture 5.7). */
 export interface ErasureState {
   /** Step 1: the `key.destroyed` event exists. */
-  readonly hidden: boolean;
+  readonly hidden: boolean | RecoveryNeeded;
   /** Step 3: the published index generation was built after the event and the old generation key is destroyed. */
-  readonly removedFromIndex: boolean;
-  /**
-   * Steps 2 and 4: `ofCopies` = 1 (the working keyring) + the registered second copies. `onCopies` = 1 when step 2 is
-   * done, plus every copy whose recorded keyring version is at least the working keyring's version now (only such a
-   * copy surely holds a keyring written after step 2; see A-48 for why this is conservative). `stillHolding` lists the
-   * other copies by label; a copy with no recorded keyring is always still holding.
-   */
-  readonly keyDestroyed: { readonly onCopies: number; readonly ofCopies: number; readonly stillHolding: readonly string[] };
+  readonly removedFromIndex: boolean | RecoveryNeeded;
+  /** Steps 2 and 4. */
+  readonly keyDestroyed: KeyDestroyedState | RecoveryNeeded;
   /** The event's sequence, when step 1 is done. */
   readonly eventSeq: number | null;
 }
@@ -92,20 +125,25 @@ export interface EraseResult extends ErasureState {
   readonly rebuiltIndex: boolean;
 }
 
-/** Test-only crash points between the steps (the CLI passes a hook to the index rebuild for step 3). */
-export type ErasureCheckpoint = 'after-event' | 'after-keys';
+/**
+ * Test-only points between the steps (the CLI passes a hook to the index rebuild for step 3): `after-event` (step 1
+ * durable), `before-keys` (step 2 starts), `after-keys` (step 2 durable, the vault writer released).
+ */
+export type ErasureCheckpoint = 'after-event' | 'before-keys' | 'after-keys';
 
 export interface EraseOptions {
   readonly index: ErasureIndex;
-  readonly copies?: readonly ErasureCopy[];
+  readonly copies?: ErasureCopies;
   readonly now?: () => Date;
-  /** TEST ONLY: called after each durable step; throwing from it simulates a crash at that boundary. */
+  /** TEST ONLY: called at each point; throwing from it simulates a crash at that boundary. */
   readonly checkpoint?: (point: ErasureCheckpoint) => void;
+  /** TEST ONLY: the vault writer's own checkpoints (crash points and the `syncOpen` order), for every writer opened. */
+  readonly writerCheckpoint?: VaultWriterOptions['checkpoint'];
 }
 
 export interface ErasureStatusOptions {
   readonly index: Pick<ErasureIndex, 'generation'>;
-  readonly copies?: readonly ErasureCopy[];
+  readonly copies?: ErasureCopies;
 }
 
 /**
@@ -215,17 +253,29 @@ function indexCurrent(unlocked: Unlocked, generation: ErasureIndexGeneration | u
     || entry.key_id === generation.active);
 }
 
+function copiesOf(option: ErasureCopies | undefined): readonly ErasureCopy[] | undefined {
+  if (option === undefined) return [];
+  return typeof option === 'function' ? option() : option;
+}
+
 function stateOf(
   unlocked: Unlocked, target: ErasureTarget, eventSeq: number | undefined,
-  generation: ErasureIndexGeneration | undefined, copies: readonly ErasureCopy[],
+  generation: ErasureIndexGeneration | RecoveryNeeded | undefined, copies: readonly ErasureCopy[] | undefined,
 ): ErasureState {
   const hidden = eventSeq !== undefined;
   const keysGone = hidden && keysDestroyed(unlocked, target);
+  const removedFromIndex = !hidden ? false
+    : generation === RECOVERY_NEEDED ? RECOVERY_NEEDED : indexCurrent(unlocked, generation, eventSeq);
+  if (copies === undefined) {
+    return {
+      hidden, removedFromIndex, keyDestroyed: { copiesCounted: false, onWorkingKeyring: keysGone }, eventSeq: eventSeq ?? null,
+    };
+  }
   const version = unlocked.keyring.version;
   const current = copies.filter(copy => keysGone && copy.keyringVersion !== null && copy.keyringVersion >= version);
   return {
     hidden,
-    removedFromIndex: hidden && indexCurrent(unlocked, generation, eventSeq),
+    removedFromIndex,
     keyDestroyed: {
       onCopies: keysGone ? 1 + current.length : 0,
       ofCopies: 1 + copies.length,
@@ -234,6 +284,16 @@ function stateOf(
     eventSeq: eventSeq ?? null,
   };
 }
+
+/** Open the vault writer once and release it: it finishes or rolls back an interrupted earlier append or seal. */
+function recoverVault(
+  root: string, vaultId: string, keyringPath: string, credential: Unlock, writerOptions: VaultWriterOptions | undefined,
+): void {
+  withKeyring(keyringPath, vaultId, credential, unlocked => VaultWriter.open(root, unlocked, writerOptions).release());
+}
+
+/** An empty erased-profile set: the lookup of `me`'s key below must not fall back to the conservative label rule. */
+const NO_ERASED_LABELS = { profiles: new Set<string>() };
 
 /**
  * Run (or resume) the erasure of `target`. The caller has the CLI's command lock and a fresh credential; see the
@@ -252,41 +312,59 @@ function eraseUnlocked(
 ): EraseResult {
   let appendedEvent = false;
   let destroyed = 0;
-  // Unknown target, refused before anything is written: no keys can be listed for it and no event names it.
-  const listed = withKeyring(keyringPath, vaultId, credential, unlocked => listedKeys(unlocked, target).length);
-  if (listed === 0 && findErasureEvent(root, credential, target) === undefined) {
-    throw new EraseNotAllowedError('unknown-target');
+  const writerOptions: VaultWriterOptions | undefined = options.writerCheckpoint === undefined ? undefined
+    : { checkpoint: options.writerCheckpoint };
+  const listedNow = (): number => withKeyring(keyringPath, vaultId, credential, unlocked => listedKeys(unlocked, target).length);
+  // Unknown target, refused before anything is written: no keys can be listed for it and no event names it. With no
+  // key left to list, only an earlier erasure's event can make the target known, and such an event lives under
+  // `me`/`system`: without that key there is none. Otherwise the vault writer recovers first (R26-2) and the event is
+  // looked up in the recovered vault.
+  if (listedNow() === 0) {
+    const hasSystemKey = withKeyring(keyringPath, vaultId, credential,
+      unlocked => collectionKeyId(unlocked, OWNER_PROFILE, SYSTEM_COLLECTION, NO_ERASED_LABELS) !== undefined);
+    if (!hasSystemKey) throw new EraseNotAllowedError('unknown-target');
+    recoverVault(root, vaultId, keyringPath, credential, writerOptions);
+    if (findErasureEvent(root, credential, target) === undefined) throw new EraseNotAllowedError('unknown-target');
   }
-  // Steps 1 and 2 under one vault writer session: opening it also recovers an interrupted earlier write.
-  const eventSeq = withSystemEventWriter(root, credential, OWNER_PROFILE, append => {
+  // Steps 1 and 2 under one vault writer session: opening it recovers an interrupted earlier write first, so both
+  // "done" checks below read the recovered vault and keyring under the vault writer lock.
+  const eventSeq = withSystemEventWriter(root, credential, OWNER_PROFILE, (append, _createdKey, syncOpen) => {
     let seq = findErasureEvent(root, credential, target);
     if (seq === undefined) {
+      if (listedNow() === 0) throw new EraseNotAllowedError('unknown-target');
       const ts = formatUtcTimestamp(options.now?.() ?? new Date());
       [seq] = append([{
         ts, kind: 'key.destroyed', profile: OWNER_PROFILE, collection: SYSTEM_COLLECTION, sensitivity: 'personal',
         body: eventBody(target),
       }]);
       appendedEvent = true;
+    } else {
+      // R26-2: the event of an earlier run may have been written but never synced. Make it durable before step 2.
+      syncOpen();
     }
     options.checkpoint?.('after-event');
+    options.checkpoint?.('before-keys');
     // Step 2: recomputed from the CURRENT keyring, so a key created after the event is destroyed too.
     destroyed = destroyErasureKeys(keyringPath, vaultId, credential, target).destroyed;
     return seq!;
-  });
+  }, undefined, writerOptions);
   options.checkpoint?.('after-keys');
-  // Step 3.
-  const needsIndex = withKeyring(keyringPath, vaultId, credential,
-    unlocked => !indexCurrent(unlocked, options.index.generation(), eventSeq));
-  if (needsIndex) options.index.rebuild();
+  // Step 3: decided under the index writer lock, after the catalog's own recovery.
+  const rebuiltIndex = options.index.ensure(generation => withKeyring(keyringPath, vaultId, credential,
+    unlocked => indexCurrent(unlocked, generation, eventSeq)));
+  // R26-2: the copies are counted only now, after the steps.
+  const copies = copiesOf(options.copies);
   const state = withKeyring(keyringPath, vaultId, credential,
-    unlocked => stateOf(unlocked, target, eventSeq, options.index.generation(), options.copies ?? []));
-  return { ...state, appendedEvent, keysDestroyed: destroyed, rebuiltIndex: needsIndex };
+    unlocked => stateOf(unlocked, target, eventSeq, options.index.generation(), copies));
+  return { ...state, appendedEvent, keysDestroyed: destroyed, rebuiltIndex };
 }
 
 /**
  * The three states of `target` without changing anything. It needs the credential: the event and the profile labels
  * are encrypted, and Architecture 5.4 accepts erasure states only from a MAC-verified keyring. A target that was never
- * erased and has no keys is ERASE_NOT_ALLOWED `unknown-target`.
+ * erased and has no keys is ERASE_NOT_ALLOWED `unknown-target`. R26-2: it never recovers or writes. A vault that only
+ * the vault writer can recover (an interrupted seal) gives "recovery needed" for all three states, because each is
+ * derived from the erasure event; a catalog that only the index writer can recover gives it for the index state.
  */
 export function erasureStatus(
   vaultDir: string, credential: Unlock, input: ErasureTarget, options: ErasureStatusOptions,
@@ -294,12 +372,14 @@ export function erasureStatus(
   const target = assertErasureTarget(input);
   const { root, vaultId, keyringPath } = paths(vaultDir);
   return withSession(keyringPath, vaultId, credential, session => {
+    if (vaultNeedsRecovery(root)) {
+      return { hidden: RECOVERY_NEEDED, removedFromIndex: RECOVERY_NEEDED, keyDestroyed: RECOVERY_NEEDED, eventSeq: null };
+    }
     const eventSeq = findErasureEvent(root, session, target);
-    return withKeyring(keyringPath, vaultId, session, unlocked => {
-      if (eventSeq === undefined && listedKeys(unlocked, target).length === 0) {
-        throw new EraseNotAllowedError('unknown-target');
-      }
-      return stateOf(unlocked, target, eventSeq, options.index.generation(), options.copies ?? []);
-    });
+    const known = withKeyring(keyringPath, vaultId, session, unlocked => listedKeys(unlocked, target).length > 0);
+    if (eventSeq === undefined && !known) throw new EraseNotAllowedError('unknown-target');
+    const generation = options.index.generation();
+    const copies = copiesOf(options.copies);
+    return withKeyring(keyringPath, vaultId, session, unlocked => stateOf(unlocked, target, eventSeq, generation, copies));
   });
 }

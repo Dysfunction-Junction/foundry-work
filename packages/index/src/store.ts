@@ -24,6 +24,11 @@ export interface IndexStoreOptions {
   projection?: ProjectionOptions;
   /** Test hook called after publication and before retirement. */
   afterPublish?: () => void;
+  /**
+   * TEST ONLY (R26-2, finding 9): called while a stale staged generation is discarded, after its files are deleted
+   * and synced (`files-removed`) and after its catalog entry is cleared (`pointer-cleared`).
+   */
+  staleCheckpoint?: (point: 'files-removed' | 'pointer-cleared') => void;
 }
 
 interface Catalog {
@@ -284,10 +289,14 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
   const stagedKey = input.ring.keyring.keys.find(key => key.key_id === id);
   if (id && (state.staged_snapshot !== input.stamp || state.staged_version !== version ||
       (stagedKey ? stagedKey.state !== 'active' : existsSync(indexPath(ctx, id))))) {
+    // R26-2 (finding 9): the files go first (deleted, folder synced), so a stop after the catalog entry is cleared
+    // cannot strand them. Then the key is retired (a repeat retire is a no-op), then the entry is cleared.
+    removeGeneration(ctx, id);
+    ctx.options.staleCheckpoint?.('files-removed');
     // If the process stopped before staging a key, no entry exists to retire.
     if (stagedKey) retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, id);
     ctx.catalog.exec('UPDATE catalog SET staged=NULL, staged_snapshot=NULL, staged_version=NULL WHERE singleton=1');
-    removeGeneration(ctx, id);
+    ctx.options.staleCheckpoint?.('pointer-cleared');
     id = null;
   }
   if (!id) {
@@ -392,14 +401,24 @@ export interface IndexGeneration {
   lastSeq: number;
 }
 
+function generationOf(state: Catalog): IndexGeneration {
+  return { active: state.active, staged: state.staged, retiring: state.retiring, lastSeq: state.last_seq };
+}
+
+/** SQLITE_READONLY_ROLLBACK: a read-only connection met a hot journal that only a writer may roll back. */
+const READONLY_ROLLBACK = 776;
+
 /**
- * A-48 (P-2a): read the generation catalog of `directory` read-only, without a key and without the writer lock, for an
- * erasure's derived step-3 state. Undefined when the folder or its catalog does not exist yet. A catalog of another
- * vault is CONFIG.
+ * A-48 (P-2a): read the generation catalog of `directory` read-only, without a key and without the writer lock, for
+ * `foundry erase status`. Undefined when the folder or its catalog does not exist yet. A catalog of another vault is
+ * CONFIG. R26-2: it never recovers or writes anything. A rollback journal beside the catalog (a writer stopped inside a
+ * catalog transaction) gives `'recovery-needed'`: only the index writer may roll it back (`rebuildIndexUnlessCurrent`).
  */
-export function readIndexGeneration(directory: string, vaultId: string): IndexGeneration | undefined {
+export function readIndexGeneration(directory: string, vaultId: string): IndexGeneration | 'recovery-needed' | undefined {
   const path = join(resolve(directory), 'generations.sqlite');
   if (!existsSync(path)) return undefined;
+  const journal = lstatSync(`${path}-journal`, { throwIfNoEntry: false });
+  if (journal !== undefined && (!journal.isFile() || journal.size > 0)) return 'recovery-needed';
   const catalog = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
   try {
     if (!catalog.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog'").get()) return undefined;
@@ -407,10 +426,35 @@ export function readIndexGeneration(directory: string, vaultId: string): IndexGe
     if (!row) return undefined;
     const state = readCatalog(catalog);
     if (state.vault_id !== vaultId) throw new IndexError('CONFIG', 'Index directory belongs to a different vault or adapter.');
-    return { active: state.active, staged: state.staged, retiring: state.retiring, lastSeq: state.last_seq };
+    return generationOf(state);
+  } catch (error) {
+    if ((error as { errcode?: unknown }).errcode === READONLY_ROLLBACK) return 'recovery-needed';
+    throw error;
   } finally {
     catalog.close();
   }
+}
+
+/**
+ * A-48, R26-2: an erasure's step 3. Under the index writer lock, with the catalog opened for writing (so SQLite first
+ * rolls back a hot journal left by a stopped writer), `isCurrent` decides from the published generation whether step 3
+ * is done. When it is not, the existing rebuild path builds and publishes a new generation (withdrawals first) and
+ * retires the old index key. True when it rebuilt. `isCurrent` runs under the lock and must not take it again.
+ */
+export function rebuildIndexUnlessCurrent(
+  options: IndexStoreOptions, isCurrent: (generation: IndexGeneration) => boolean,
+): boolean {
+  return withCatalog(options, ctx => {
+    if (isCurrent(generationOf(readCatalog(ctx.catalog)))) return false;
+    retirePending(ctx);
+    const input = capture(ctx);
+    try {
+      rebuildLocked(ctx, input);
+    } finally {
+      input.close();
+    }
+    return true;
+  });
 }
 
 export function updateIndex(options: IndexStoreOptions): ProjectionResult {

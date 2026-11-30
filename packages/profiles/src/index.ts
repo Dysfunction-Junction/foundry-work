@@ -76,17 +76,20 @@ export { filterItemsForModelPrompt, isPromptEligible } from './prompt-policy.ts'
 export { isTargetWithdrawn } from './withdrawn.ts';
 export type { WithdrawnTarget } from './withdrawn.ts';
 
-export { assertErasureTarget, eraseTarget, erasureStatus } from './erasure.ts';
+export { assertErasureTarget, eraseTarget, erasureStatus, RECOVERY_NEEDED } from './erasure.ts';
 export type {
   EraseOptions,
   EraseResult,
   ErasureCheckpoint,
+  ErasureCopies,
   ErasureCopy,
   ErasureIndex,
   ErasureIndexGeneration,
   ErasureState,
   ErasureStatusOptions,
   ErasureTarget,
+  KeyDestroyedState,
+  RecoveryNeeded,
 } from './erasure.ts';
 
 export {

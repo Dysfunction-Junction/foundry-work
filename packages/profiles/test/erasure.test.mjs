@@ -52,6 +52,12 @@ function fakeIndex(vault, { failBeforePublish = false } = {}) {
       generation = { active: null, staged: null, retiring: null, lastSeq: loadVaultProfileState(vault.vaultDir, vault.credential).lastEventSeq };
       generation.active = 'a'.repeat(32);
     },
+    // R26-2: the step-3 port decides under the index writer lock; this stand-in has no lock to take.
+    ensure(isCurrent) {
+      if (isCurrent(generation)) return false;
+      this.rebuild();
+      return true;
+    },
   };
 }
 

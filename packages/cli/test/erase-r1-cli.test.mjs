@@ -2,9 +2,13 @@
 // files explicitly). Every archive, word and label here is synthetic. Each test is named with the review finding it
 // covers, "(P-2a r1 #N)".
 import assert from 'node:assert/strict';
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { syntheticEmail } from 'importers';
-import { COLLECTION_2023, erasureHome, mailArchive } from './erase-cli.test.mjs';
+import { decodeKeyring, decodeVaultMetadata, ensureCollectionKeys, VaultWriter } from 'vault';
+import { COLLECTION_2023, erasureHome, mailArchive, WORDS } from './erase-cli.test.mjs';
 import { PASSPHRASE } from './helpers.mjs';
 
 const STDIN = { stdin: `${PASSPHRASE}\n` };
@@ -58,4 +62,172 @@ test('(P-2a r1 #1) collection list --reveal shows no name, count or policy of a 
   after = await listed(h);
   assert.equal(after.json.some(c => c.collection.startsWith('partner/') || c.profile === 'partner'), false, 'all steps done');
   assert.ok(after.json.some(c => c.collection.startsWith('me/')), 'the owner collections stay');
+});
+
+const vaultIdOf = home => decodeVaultMetadata(readFileSync(join(home, 'vault', 'VAULT.json'))).vault_id;
+
+/**
+ * The disk state of a writer stopped inside a segment seal after `HEAD.json.pending` is synced and before the segment
+ * rename (as when an erase's append crosses the segment limit). The 512 MiB limit is not reached in a test, so the seal
+ * is started directly, with one extra synthetic event in the open segment.
+ */
+export function stopInsideSeal(home) {
+  const vaultDir = join(home, 'vault');
+  const id = vaultIdOf(home);
+  const keyringPath = join(vaultDir, 'keyring', 'keyring.json');
+  const keyId = ensureCollectionKeys(keyringPath, id, { passphrase: PASSPHRASE }, 'me', ['system']).keyIds.get('system');
+  const unlocked = decodeKeyring(readFileSync(keyringPath), { passphrase: PASSPHRASE }, id);
+  try {
+    const writer = VaultWriter.open(vaultDir, unlocked, {
+      checkpoint: point => { if (point === 'after-head-fsync') throw new Error('TEST ONLY stop inside the seal'); },
+    });
+    try {
+      writer.appendBatch([{ type: 'event', keyId, event: {
+        ts: '2026-01-01T00:00:00Z', kind: 'test.only-marker', profile: 'me', collection: 'system', sensitivity: 'personal', body: {},
+      } }]);
+      assert.throws(() => writer.closeSegment(), /TEST ONLY stop inside the seal/u);
+    } finally {
+      writer.release();
+    }
+  } finally {
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+  }
+  assert.ok(existsSync(join(vaultDir, 'HEAD.json.pending')), 'the pending head is on disk');
+  assert.ok(existsSync(join(vaultDir, 'open')), 'the segment is not renamed yet');
+}
+
+/**
+ * The disk state of a process killed inside an index catalog transaction: a hot rollback journal next to a catalog
+ * whose pages the transaction already changed. A kill cannot be timed inside one SQLite statement, so the files are
+ * copied while the transaction is open (after a forced cache spill), then put back after it is rolled back.
+ */
+export function hotCatalogJournal(home) {
+  const path = join(home, 'index', 'generations.sqlite');
+  let snapshot;
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    db.exec('UPDATE catalog SET last_seq = last_seq + 1000 WHERE singleton=1');
+    db.exec('PRAGMA cache_size=1');
+    db.exec('CREATE TABLE test_only_pad (t TEXT)');
+    db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200) INSERT INTO test_only_pad SELECT hex(randomblob(500)) FROM n");
+    snapshot = { db: readFileSync(path), journal: readFileSync(`${path}-journal`) };
+    db.exec('ROLLBACK');
+  } finally {
+    db.close();
+  }
+  writeFileSync(path, snapshot.db);
+  writeFileSync(`${path}-journal`, snapshot.journal);
+  // The journal is hot: a read-only connection refuses the catalog (it would have to roll the journal back).
+  const probe = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.throws(() => probe.prepare('SELECT * FROM catalog').get(), /readonly/u);
+  } finally {
+    probe.close();
+  }
+}
+
+/** Bytes and modification time of every file under `vault/` and `index/` (the CLI lock file in H is left out). */
+export function snapshotFiles(home) {
+  const out = {};
+  const walk = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else out[full.slice(home.length)] = { bytes: readFileSync(full).toString('base64'), mtime: statSync(full).mtimeMs };
+    }
+  };
+  for (const name of ['vault', 'index']) if (existsSync(join(home, name))) walk(join(home, name));
+  return out;
+}
+
+test('(P-2a r1 #4) an erase after a stop inside a segment seal (HEAD.json.pending synced, segment not renamed) succeeds with a missing copy register', async t => {
+  const h = await erasureHome(t);
+  assert.equal(existsSync(join(h.home, 'second-copies.json')), false, 'no copy register: it is rebuilt by replay');
+  stopInsideSeal(h.home);
+  const erased = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json']);
+  assert.equal(erased.code, 0, erased.stderr);
+  const state = JSON.parse(erased.stdout);
+  assert.deepEqual([state.hidden, state.removedFromIndex], [true, true]);
+  assert.equal(state.keyDestroyed.onCopies, 1, 'the copies are counted after the steps');
+  assert.equal(state.keyDestroyed.ofCopies, 1);
+  assert.equal(existsSync(join(h.home, 'vault', 'HEAD.json.pending')), false, 'the vault writer recovered the seal');
+  const again = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json']);
+  assert.equal(again.code, 0, again.stderr);
+  assert.equal(await h.searchCount(WORDS.a2023), 0);
+});
+
+test('(P-2a r1 #5) a kill inside an index catalog transaction (hot journal): the retried erase recovers the catalog under the index writer lock and completes step 3', async t => {
+  const h = await erasureHome(t);
+  const crashed = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023], crashAt('after-keys'));
+  assert.equal(crashed.code, 2);
+  hotCatalogJournal(h.home);
+  const resumed = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json']);
+  assert.equal(resumed.code, 0, resumed.stderr);
+  const state = JSON.parse(resumed.stdout);
+  assert.deepEqual([state.hidden, state.removedFromIndex], [true, true]);
+  assert.equal(existsSync(join(h.home, 'index', 'generations.sqlite-journal')), false, 'the journal was rolled back');
+  const status = JSON.parse((await h.ok(['erase', 'status', COLLECTION_2023, '--json'])).stdout);
+  assert.equal(status.removedFromIndex, true);
+  assert.equal(await h.searchCount(WORDS.a2023), 0);
+  assert.equal(await h.searchCount(WORDS.b2024), 1);
+});
+
+test('(P-2a r1 #10) erase status after an interruption writes nothing and reports "recovery needed" for the affected states', async t => {
+  const h = await erasureHome(t);
+  const crashed = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023], crashAt('after-keys'));
+  assert.equal(crashed.code, 2);
+  // A hot catalog journal: the index state needs recovery; the vault states are known.
+  hotCatalogJournal(h.home);
+  let before = snapshotFiles(h.home);
+  let status = await h.run(['erase', 'status', COLLECTION_2023, '--json']);
+  assert.equal(status.code, 0, status.stderr);
+  assert.deepEqual(snapshotFiles(h.home), before, 'status wrote nothing (hot journal)');
+  let json = JSON.parse(status.stdout);
+  assert.equal(json.hidden, true);
+  assert.equal(json.removedFromIndex, 'recovery-needed');
+  assert.equal(json.keyDestroyed.onCopies, 1);
+  let text = await h.run(['erase', 'status', COLLECTION_2023]);
+  assert.equal(text.code, 0, text.stderr);
+  assert.match(text.stdout, /^Removed from the index: recovery needed/mu);
+  assert.match(text.stdout, /run the same erase again/u);
+  assert.deepEqual(snapshotFiles(h.home), before, 'status wrote nothing (text)');
+  // A pending vault head as well: the states read from the vault need recovery too.
+  stopInsideSeal(h.home);
+  before = snapshotFiles(h.home);
+  status = await h.run(['erase', 'status', COLLECTION_2023, '--json']);
+  assert.equal(status.code, 0, status.stderr);
+  assert.deepEqual(snapshotFiles(h.home), before, 'status wrote nothing (pending head)');
+  json = JSON.parse(status.stdout);
+  assert.deepEqual([json.hidden, json.removedFromIndex, json.keyDestroyed], ['recovery-needed', 'recovery-needed', 'recovery-needed']);
+  text = await h.run(['erase', 'status', COLLECTION_2023]);
+  assert.match(text.stdout, /^Hidden: recovery needed/mu);
+  assert.deepEqual(snapshotFiles(h.home), before, 'status wrote nothing (pending head, text)');
+  // The erase itself recovers both and finishes.
+  const resumed = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json']);
+  assert.equal(resumed.code, 0, resumed.stderr);
+  json = JSON.parse((await h.ok(['erase', 'status', COLLECTION_2023, '--json'])).stdout);
+  assert.deepEqual([json.hidden, json.removedFromIndex], [true, true]);
+});
+
+test('(P-2a r1 #4) a copy register that cannot be read or replayed gives "copies not counted" (text and --json), never a failed erase', async t => {
+  const h = await erasureHome(t);
+  const fault = { ...STDIN, hooks: { eraseRegisterFault: true } };
+  const erased = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023], fault);
+  assert.equal(erased.code, 0, erased.stderr);
+  const lines = erased.stdout.split('\n');
+  assert.deepEqual(lines.slice(0, 2), ['Hidden: yes', 'Removed from the index: yes']);
+  assert.equal(lines[2], 'Key destroyed: in the working keyring: yes; second copies not counted (the second-copy register could not be read)');
+  const json = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json'], fault);
+  assert.equal(json.code, 0, json.stderr);
+  const state = JSON.parse(json.stdout);
+  assert.deepEqual([state.hidden, state.removedFromIndex], [true, true]);
+  assert.deepEqual(state.keyDestroyed, { copiesCounted: false, onWorkingKeyring: true });
+  const status = await h.run(['erase', 'status', COLLECTION_2023, '--json'], fault);
+  assert.equal(status.code, 0, status.stderr);
+  assert.deepEqual(JSON.parse(status.stdout).keyDestroyed, { copiesCounted: false, onWorkingKeyring: true });
+  // Without the fault the copies are counted again.
+  const counted = JSON.parse((await h.ok(['erase', 'status', COLLECTION_2023, '--json'])).stdout);
+  assert.deepEqual(counted.keyDestroyed, { onCopies: 1, ofCopies: 1, stillHolding: [] });
 });

@@ -137,3 +137,49 @@ test('(P-2a r1 #1) one exported withdrawn check: event exists (keys active or no
   assert.throws(() => profiles.setCollectionPromptPolicy(vault.vaultDir, vault.credential, { collection: CHILD_A, allowChildModelPrompts: false }),
     { code: 'ERASED' });
 });
+
+test('(P-2a r1 #3) a reused step-1 event (written, killed before its fsync) is synced under the vault writer lock before step 2 starts', t => {
+  const vault = r1Vault(t);
+  const index = fakeIndex(vault);
+  const target = { profile: 'partner', collection: DATA_A };
+  // Kill after the complete record write, before the batch fsync.
+  assert.throws(() => profiles.eraseTarget(vault.vaultDir, vault.credential, target, {
+    index, writerCheckpoint: crashAt('before-batch-fsync'),
+  }), /TEST ONLY crash at before-batch-fsync/u);
+  // Without the TEST ONLY writer hook (an earlier build ignores it) nothing stops; this run then appended normally.
+  const order = [];
+  const resumed = profiles.eraseTarget(vault.vaultDir, vault.credential, target, {
+    index,
+    writerCheckpoint: point => { order.push(`writer:${point}`); },
+    checkpoint: point => { order.push(`erase:${point}`); },
+  });
+  assert.equal(resumed.appendedEvent, false, 'the record of the killed run is reused');
+  const synced = order.indexOf('writer:after-open-sync');
+  const keys = order.indexOf('erase:before-keys');
+  assert.ok(order.includes('writer:before-open-sync') && synced > order.indexOf('writer:before-open-sync'), JSON.stringify(order));
+  assert.ok(synced >= 0 && keys > synced, `step 2 starts only after the reused event is synced: ${JSON.stringify(order)}`);
+  assert.equal(resumed.keysDestroyed, 1);
+  // An event appended in this run is synced by its own batch; a rerun with every step done syncs the reused event again.
+  const again = [];
+  profiles.eraseTarget(vault.vaultDir, vault.credential, target, {
+    index, writerCheckpoint: point => { again.push(point); },
+  });
+  assert.ok(again.includes('after-open-sync'));
+});
+
+test('(P-2a r1 #4) the copies are counted only after steps 1 to 3; an unreadable register gives "copies not counted", never a failed erase', t => {
+  const vault = r1Vault(t);
+  const index = fakeIndex(vault);
+  const order = [];
+  const result = profiles.eraseTarget(vault.vaultDir, vault.credential, { profile: 'partner', collection: DATA_A }, {
+    index: { ...index, ensure: isCurrent => { order.push('step 3'); return index.ensure(isCurrent); } },
+    checkpoint: point => { order.push(point); },
+    copies: () => { order.push('copies'); return undefined; },
+  });
+  assert.deepEqual(order, ['after-event', 'before-keys', 'after-keys', 'step 3', 'copies']);
+  assert.deepEqual([result.hidden, result.removedFromIndex], [true, true]);
+  assert.deepEqual(result.keyDestroyed, { copiesCounted: false, onWorkingKeyring: true });
+  const status = profiles.erasureStatus(vault.vaultDir, vault.credential, { profile: 'partner', collection: DATA_A },
+    { index, copies: () => undefined });
+  assert.deepEqual(status.keyDestroyed, { copiesCounted: false, onWorkingKeyring: true });
+});

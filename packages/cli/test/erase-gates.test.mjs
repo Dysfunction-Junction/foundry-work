@@ -5,7 +5,7 @@ import { Buffer } from 'node:buffer';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { readIndexGeneration, rebuildIndex, searchIndex } from 'foundry-index';
+import { readIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex } from 'foundry-index';
 import { addSensitivityRule, eraseTarget, loadVaultProfileState } from 'foundry-profiles';
 import { decodeKeyring, decodeVaultMetadata, openVaultReplay } from 'vault';
 import { loadProjection } from '../dist/derive.js';
@@ -117,7 +117,7 @@ test('P-2a gate 3: after a collection erase the word is absent from every index 
   const old = readIndexGeneration(plain, id).active;
   assert.ok(old);
   const result = eraseTarget(vaultDir, credential, { profile: 'partner', collection: COLLECTION_2023 }, {
-    index: { generation: () => readIndexGeneration(plain, id), rebuild: () => { rebuildIndex(options); } },
+    index: { generation: () => readIndexGeneration(plain, id), ensure: isCurrent => rebuildIndexUnlessCurrent(options, isCurrent) },
   });
   // This gate adds a second index folder beside the CLI's own, so the keyring holds two active index keys and the
   // derived `removedFromIndex` stays false by design (it requires no other active index key). Check this folder.

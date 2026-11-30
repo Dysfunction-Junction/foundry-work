@@ -155,6 +155,20 @@ export function replaceHead(directory: string): void {
   syncDirectory(directory);
 }
 
+/**
+ * R26-2 (A-48): true when the vault holds the trace of an interrupted segment seal that only the vault writer can
+ * finish or roll back: a pending `HEAD.json.pending`, seal artifacts in `open/`, or a renamed segment that `HEAD.json`
+ * does not name yet. Reads only; never repairs. A read-only caller (`foundry erase status`) then reports "recovery
+ * needed" instead of opening the writer. A torn tail in `open/` is not listed: the read-only replay skips it itself.
+ */
+export function vaultNeedsRecovery(directory: string): boolean {
+  if (statIfPresent(join(directory, HEAD_PENDING))) return true;
+  const open = join(directory, 'open');
+  if (OPEN_ARTIFACTS.some(name => statIfPresent(join(open, name)) !== undefined)) return true;
+  const head = readHead(directory);
+  return statIfPresent(join(directory, 'segments', segmentName(head.segment + 1))) !== undefined;
+}
+
 export function segmentName(segment: number): string {
   integer(segment, 1);
   return String(segment).padStart(6, '0');

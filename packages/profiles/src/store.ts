@@ -20,7 +20,7 @@ import {
   VaultFormatError,
   VaultWriter,
 } from 'vault';
-import type { ErasedTargets, Unlock } from 'vault';
+import type { ErasedTargets, Unlock, VaultWriterOptions } from 'vault';
 import { ProfileError } from './errors.ts';
 import { PROFILE_IDS } from './types.ts';
 import type {
@@ -122,15 +122,19 @@ function appendSystemEvents(
  * Open ONE vault writer session for `<profile>`'s `'system'` collection (its key is created first if missing, with the
  * A-48 `erased` rule) and run `work` while the writer holds the vault writer lock. `append` stores events in batches of
  * 1,024 and returns their sequences. Opening the writer first recovers an interrupted earlier append or seal. A-48:
- * the erasure (`erasure.ts`) runs its steps 1 and 2 inside one such session. The writer and the unlocked keyring copy
- * are released and zeroed on every path.
+ * the erasure (`erasure.ts`) runs its steps 1 and 2 inside one such session. R26-2: `syncOpen` makes every record of
+ * the open segment durable (for a record an earlier, interrupted writer wrote); `writerOptions` passes the writer's
+ * TEST ONLY checkpoints. The writer and the unlocked keyring copy are released and zeroed on every path.
  */
 export function withSystemEventWriter<T>(
   vaultDir: string,
   credential: Unlock,
   encryptUnderProfile: ProfileId,
-  work: (append: (events: readonly Readonly<Record<string, unknown>>[]) => number[], createdKey: boolean) => T,
+  work: (
+    append: (events: readonly Readonly<Record<string, unknown>>[]) => number[], createdKey: boolean, syncOpen: () => void,
+  ) => T,
   erased?: ErasedTargets,
+  writerOptions?: VaultWriterOptions,
 ): T {
   const { metadataPath, keyringPath } = vaultPaths(vaultDir);
   const vaultId = decodeVaultMetadata(readFileSync(metadataPath)).vault_id;
@@ -150,7 +154,7 @@ export function withSystemEventWriter<T>(
   const unlocked = decodeKeyring(readFileSync(keyringPath), credential, vaultId);
   let writer: VaultWriter | undefined;
   try {
-    const opened = writer = VaultWriter.open(vaultDir, unlocked);
+    const opened = writer = VaultWriter.open(vaultDir, unlocked, writerOptions);
     const append = (events: readonly Readonly<Record<string, unknown>>[]): number[] => {
       const sequences: number[] = [];
       for (let start = 0; start < events.length; start += SYSTEM_EVENTS_PER_BATCH) {
@@ -165,7 +169,7 @@ export function withSystemEventWriter<T>(
       }
       return sequences;
     };
-    return work(append, ensured.created > 0);
+    return work(append, ensured.created > 0, () => opened.syncOpen());
   } finally {
     try {
       writer?.release();

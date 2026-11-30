@@ -139,7 +139,9 @@ export interface TestHooks {
    * P-2a, inline only: a crash point of `profile erase` / `collection erase`. `after-event` (step 1 durable),
    * `after-keys` (step 2 durable) and `index-before-publish` (inside the step-3 rebuild, before its publish).
    */
-  eraseCheckpoint?: (point: 'after-event' | 'after-keys' | 'index-before-publish') => void;
+  eraseCheckpoint?: (point: 'after-event' | 'before-keys' | 'after-keys' | 'index-before-publish') => void;
+  /** R26-2, inline only: the copy-register replay of `profile erase` / `collection erase` / `erase status` fails. */
+  eraseRegisterFault?: boolean;
 }
 
 /** An errno-style error (maps to `IO`) whose message quotes the given secrets: test hooks only. */
@@ -1021,30 +1023,69 @@ async function erasureTargetOf(ctx: Context): Promise<ErasureTargetValue> {
   return profiles.assertErasureTarget({ profile, collection });
 }
 
-/** The registered second copies with the keyring version each last received (A-48: N of M). */
-async function erasureCopies(ctx: Context, session: UnlockSession, id: string) {
-  const register = await keyedRegister(ctx, session, id);
-  return register.copies.map(copy => ({ label: copy.label, keyringVersion: copy.keyring?.version ?? null }));
+/**
+ * The registered second copies with the keyring version each last received (A-48: N of M). R26-2: called only after
+ * the erasure steps, and never fails the erase: a register that cannot be read or rebuilt from the vault gives
+ * undefined ("copies not counted"). Nothing is written here.
+ */
+function erasureCopiesOf(vault: VaultModule, ctx: Context, session: UnlockSession, id: string) {
+  try {
+    if (ctx.hooks.eraseRegisterFault) throw new vault.VaultFormatError('HEAD', 'TEST ONLY register replay fault');
+    const state = vault.loadCopyRegister(registerPath(ctx), id);
+    const register = state.rebuild
+      ? vault.replayCopyRegister(ctx.paths.vault, { session }, state.readable ? state.register : undefined)
+      : state.register;
+    return register.copies.map(copy => ({ label: copy.label, keyringVersion: copy.keyring?.version ?? null }));
+  } catch (error) {
+    if (error instanceof Error && (error.name === 'VaultFormatError' || error.name === 'SecondCopyError')) return undefined;
+    throw error;
+  }
 }
 
+type RecoveryValue = 'recovery-needed';
+
 interface ErasureStateValue {
-  hidden: boolean;
-  removedFromIndex: boolean;
-  keyDestroyed: { onCopies: number; ofCopies: number; stillHolding: readonly string[] };
+  hidden: boolean | RecoveryValue;
+  removedFromIndex: boolean | RecoveryValue;
+  keyDestroyed:
+    | { onCopies: number; ofCopies: number; stillHolding: readonly string[] }
+    | { copiesCounted: false; onWorkingKeyring: boolean }
+    | RecoveryValue;
+}
+
+/** R26-2: the fixed text of a state that only the matching writer can recover (the erase command recovers it). */
+const RECOVERY_TEXT = 'recovery needed (run the same erase again to finish it)';
+
+function yesNo(value: boolean | RecoveryValue): string {
+  return value === 'recovery-needed' ? RECOVERY_TEXT : value ? 'yes' : 'no';
+}
+
+function keyLine(keyDestroyed: ErasureStateValue['keyDestroyed']): string {
+  if (keyDestroyed === 'recovery-needed') return `Key destroyed: ${RECOVERY_TEXT}`;
+  if ('copiesCounted' in keyDestroyed) {
+    return `Key destroyed: in the working keyring: ${keyDestroyed.onWorkingKeyring ? 'yes' : 'no'}; second copies not `
+      + 'counted (the second-copy register could not be read)';
+  }
+  const holding = keyDestroyed.stillHolding.length === 0 ? ''
+    : `; still held by: ${keyDestroyed.stillHolding.join(', ')} (updated at its next \`foundry vault seal\`)`;
+  return `Key destroyed: on ${keyDestroyed.onCopies} of ${keyDestroyed.ofCopies} copies${holding}`;
 }
 
 /** The three states, on three lines (text) or as three fields (`--json`). */
 function printErasureState(ctx: Context, state: ErasureStateValue, limits: boolean): void {
   const { hidden, removedFromIndex, keyDestroyed } = state;
   if (ctx.request.json) {
-    ctx.out({ hidden, removedFromIndex, keyDestroyed: { ...keyDestroyed, stillHolding: [...keyDestroyed.stillHolding] } });
+    ctx.out({
+      hidden,
+      removedFromIndex,
+      keyDestroyed: typeof keyDestroyed === 'string' || 'copiesCounted' in keyDestroyed ? keyDestroyed
+        : { ...keyDestroyed, stillHolding: [...keyDestroyed.stillHolding] },
+    });
     return;
   }
-  const holding = keyDestroyed.stillHolding.length === 0 ? ''
-    : `; still held by: ${keyDestroyed.stillHolding.join(', ')} (updated at its next \`foundry vault seal\`)`;
-  ctx.out(`Hidden: ${hidden ? 'yes' : 'no'}\n`
-    + `Removed from the index: ${removedFromIndex ? 'yes' : 'no'}\n`
-    + `Key destroyed: on ${keyDestroyed.onCopies} of ${keyDestroyed.ofCopies} copies${holding}\n`);
+  ctx.out(`Hidden: ${yesNo(hidden)}\n`
+    + `Removed from the index: ${yesNo(removedFromIndex)}\n`
+    + `${keyLine(keyDestroyed)}\n`);
   if (limits) {
     ctx.out(`\n${ERASE_CONSENT_NOTE}\n\n${ERASE_LIMITS.join('\n')}\n`);
   }
@@ -1054,6 +1095,7 @@ async function eraseCommand(ctx: Context): Promise<void> {
   const target = await erasureTargetOf(ctx);
   const profiles = await import('foundry-profiles');
   const index = await import('foundry-index');
+  const secondCopy = await import('vault/second-copy');
   await keyed(ctx, async (session, id) => {
     const options = await indexOptions(ctx, session);
     const checkpoint = ctx.hooks.eraseCheckpoint;
@@ -1065,31 +1107,32 @@ async function eraseCommand(ctx: Context): Promise<void> {
         checkpoint('index-before-publish');
       } },
     };
-    const copies = await erasureCopies(ctx, session, id);
     stall(ctx.hooks);
+    // R26-2: no read-only replay before the steps. The vault writer recovers inside step 1, the index writer inside
+    // step 3, and the copies are counted afterwards.
     const result = profiles.eraseTarget(ctx.paths.vault, { session }, target, {
       index: {
         generation: () => index.readIndexGeneration(ctx.paths.index, id),
-        rebuild: () => { index.rebuildIndex(rebuildOptions); },
+        ensure: isCurrent => index.rebuildIndexUnlessCurrent(rebuildOptions, isCurrent),
       },
-      copies,
+      copies: () => erasureCopiesOf(secondCopy, ctx, session, id),
       ...(checkpoint === undefined ? {} : { checkpoint }),
     });
     printErasureState(ctx, result, true);
   });
 }
 
+/** R26-2: read-only. No writer is opened; a state that needs a writer's recovery prints "recovery needed". */
 async function eraseStatusCommand(ctx: Context): Promise<void> {
   const target = await erasureTargetOf(ctx);
   const profiles = await import('foundry-profiles');
   const index = await import('foundry-index');
+  const secondCopy = await import('vault/second-copy');
   await keyed(ctx, async (session, id) => {
-    await recoverVaultWriter(ctx, session, id);
-    const copies = await erasureCopies(ctx, session, id);
     stall(ctx.hooks);
     const state = profiles.erasureStatus(ctx.paths.vault, { session }, target, {
       index: { generation: () => index.readIndexGeneration(ctx.paths.index, id) },
-      copies,
+      copies: () => erasureCopiesOf(secondCopy, ctx, session, id),
     });
     printErasureState(ctx, state, false);
   });

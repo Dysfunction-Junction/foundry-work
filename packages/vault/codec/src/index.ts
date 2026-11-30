@@ -16,6 +16,7 @@ export { createVault, initializeVault, VaultWriter } from './vault-writer.ts';
 export type { VaultAppend, VaultAppendResult, VaultCrashPoint, VaultWriterOptions } from './vault-writer.ts';
 export { readVaultRecord, verifyVault, verifyVaultDeep } from './vault-reader.ts';
 export type { VaultRecordLocation } from './vault-reader.ts';
+export { vaultNeedsRecovery } from './vault-directory.ts';
 export type { VaultAnchor, VerifyOptions } from './vault-directory.ts';
 export type { UnlockedKeyring } from './record-file.ts';
 export { openVaultReplay } from './vault-replay.ts';
