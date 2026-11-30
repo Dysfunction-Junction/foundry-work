@@ -9,14 +9,14 @@ import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { verifyVault, VaultWriter } from '../src/index.ts';
+import { verifyVault, VaultWriter, ensureCollectionKeys, decodeKeyring } from '../src/index.ts';
 import {
   addCopyRecord, assertSealFitsRegister, beginCopySeal, checkSecondCopySession, COPY_REGISTERED, COPY_SEALED,
   COPY_UNCONFIRMED, copyInitRefusal, copyRegisteredBody, copyRegisterStatus, copySealedBody, copyUnconfirmedBody,
   diskRelation, emptyRegister, fsutilType, initSecondCopy, inspectCopyTarget, loadCopyRegister, MAX_REGISTER_BYTES,
-  mountInfoType, newSealId, openSecondCopySession, pathInside, probeFileSystem, readCopyIdentity, readCopyRegister,
-  recordSeal, registerFromEvents, MAX_ROOT_ENTRIES, MAX_SEGMENT_ENTRIES, replayCopyRegister, SecondCopyError,
-  selectCopy, setLockErrorHookForTest, setSegmentEntryCapForTest, verifySecondCopy, writeCopyRegister,
+  mountInfoType, newSealId, openSecondCopySession, pathInside, probeFileSystem, prospectiveSealBounds, readCopyIdentity,
+  readCopyRegister, recordSeal, registerFromEvents, MAX_ROOT_ENTRIES, MAX_SEGMENT_ENTRIES, replayCopyRegister,
+  SecondCopyError, selectCopy, setLockErrorHookForTest, setSegmentEntryCapForTest, verifySecondCopy, writeCopyRegister,
 } from '../src/second-copy.ts';
 import { blob, cases, event, fixture, identity, keyId, keyringPath } from './vault-fixture.mjs';
 
@@ -1939,4 +1939,127 @@ test('(P-2a r3 #2) assertSealFitsRegister rejects a legacy register near MAX_REG
   assert.ok(Buffer.from(JSON.stringify(reg)).length <= MAX_REGISTER_BYTES);
   assert.ok(Buffer.from(JSON.stringify(reg)).length > MAX_REGISTER_BYTES - 60);
   assert.throws(() => assertSealFitsRegister(reg, ID, sealId), { code: 'REGISTER', reason: 'too-large' });
+});
+
+test('(P-2a r4 #1) registerFromEvents preserves an unwitnessed pending seal across pre-registration vault restores and fails closed on label conflict', () => {
+  const id = identity.vaultId;
+  const s1 = '11'.repeat(16);
+  const copy = {
+    copy_id: ID, label: 'offsite', created_at: '2026-01-01T00:00:00Z',
+    head: { segment: 1, manifest_sha256: 'd'.repeat(64), sealed_at: '2026-01-02T00:00:00Z' },
+    keyring: { version: 2, written_at: '2026-01-02T00:00:00Z', sha256: 'a'.repeat(64) },
+  };
+  const pendingReg = beginCopySeal({ ...emptyRegister(id), copies: [copy] }, ID, s1);
+
+  // Restored vault predating copy registration (no copy.* events): copy is preserved without sha256 and pending_seals stays set.
+  const preserved = registerFromEvents(id, [], pendingReg);
+  assert.deepEqual(preserved.copies, [{
+    ...copy,
+    keyring: { version: 2, written_at: '2026-01-02T00:00:00Z' },
+  }]);
+  assert.deepEqual(preserved.pending_seals, { [ID]: s1 });
+
+  // If another copy_id in the restored vault already holds the same label, fail closed rather than dropping the pending copy.
+  const otherRegistered = {
+    kind: COPY_REGISTERED, ts: '2026-01-01T00:00:00Z',
+    body: copyRegisteredBody({ ...copy, copy_id: OTHER }, 'weekly', undefined),
+  };
+  assert.throws(() => registerFromEvents(id, [otherRegistered], pendingReg), { code: 'REGISTER', reason: 'pending-conflict' });
+
+  // When the pending attempt WAS witnessed before label reassignment, reassignment removes it cleanly without conflict.
+  const witnessedReassign = registerFromEvents(id, [
+    { kind: COPY_REGISTERED, ts: '2026-01-01T00:00:00Z', body: copyRegisteredBody(copy, 'weekly', undefined) },
+    { kind: COPY_UNCONFIRMED, ts: '2026-01-02T00:00:00Z', body: copyUnconfirmedBody(copy, 'weekly', s1) },
+    { kind: COPY_REGISTERED, ts: '2026-01-04T00:00:00Z', body: copyRegisteredBody({ ...copy, copy_id: OTHER }, 'weekly', undefined) },
+  ], pendingReg);
+  assert.equal(witnessedReassign.copies.length, 1);
+  assert.equal(witnessedReassign.copies[0].copy_id, OTHER);
+  assert.equal(Object.hasOwn(witnessedReassign, 'pending_seals'), false);
+});
+
+test('(P-2a r4 #2) prospectiveSealBounds computes exact prospective segment and keyringVersion read-only and assertSealFitsRegister accepts exact-fit version 9', t => {
+  const vault = setup(t);
+  const id = identity.vaultId;
+  const recovery = { recoveryKey: Buffer.from(cases.recovery_key, 'hex') };
+
+  // Genesis vault without me/system: segment 0, keyringVersion = version + 1.
+  assert.deepEqual(prospectiveSealBounds(vault.working, vault.unlocked), {
+    segment: 0, keyringVersion: vault.unlocked.keyring.version + 1,
+  });
+
+  // Unclosed event in open/: prospective segment becomes 1.
+  vault.append([event('TEST ONLY r4 open')], false);
+  assert.deepEqual(prospectiveSealBounds(vault.working, vault.unlocked), {
+    segment: 1, keyringVersion: vault.unlocked.keyring.version + 1,
+  });
+
+  // Closed segment 1: prospective segment remains 1.
+  vault.append([event('TEST ONLY r4 closed')], true);
+  assert.deepEqual(prospectiveSealBounds(vault.working, vault.unlocked), {
+    segment: 1, keyringVersion: vault.unlocked.keyring.version + 1,
+  });
+
+  // Once me/system exists, prospective keyringVersion equals current keyring.version (no +1 inflation).
+  ensureCollectionKeys(keyringPath(vault.working), id, recovery, 'me', ['system']);
+  const decoded = decodeKeyring(readFileSync(keyringPath(vault.working)), recovery, id);
+  try {
+    assert.deepEqual(prospectiveSealBounds(vault.working, decoded), {
+      segment: 1, keyringVersion: decoded.keyring.version,
+    });
+    // Damaged HEAD.json is rejected rather than silently swallowed.
+    writeFileSync(join(vault.working, 'HEAD.json'), Buffer.from('{"manifest_sha256":"' + 'f'.repeat(64) + '","segment":1}'));
+    assert.throws(() => prospectiveSealBounds(vault.working, decoded), { code: 'WORKING_VAULT_DAMAGED', reason: 'HEAD' });
+  } finally {
+    decoded.masterKey.fill(0);
+    for (const key of decoded.keys.values()) key.fill(0);
+  }
+
+  // Exact-fit completed register at version 9 fits MAX_REGISTER_BYTES while version 10 overflows by 1 byte.
+  const targetCopy = {
+    copy_id: ID, label: 'offsite', created_at: '2026-01-01T00:00:00Z',
+    head: null, keyring: null,
+  };
+  const extraCopies = [];
+  for (let i = 1; i <= 5000; i++) {
+    extraCopies.push({
+      copy_id: i.toString(16).padStart(32, '0'), label: `c-${i}`, created_at: '2026-01-01T00:00:00Z',
+      head: { segment: 1, manifest_sha256: 'a'.repeat(64), sealed_at: '2026-01-02T00:00:00Z' },
+      keyring: null,
+    });
+    if (i % 100 === 0) {
+      const preview = recordSeal({ ...emptyRegister(id), copies: [targetCopy, ...extraCopies] }, ID, {
+        head: { segment: 1, hash: '0'.repeat(64) }, sealedAt: '9999-12-31T23:59:59Z', keyringVersion: 9,
+        keyringSha256: '0'.repeat(64),
+      });
+      if (Buffer.from(JSON.stringify(preview)).length > MAX_REGISTER_BYTES - 250) break;
+    }
+  }
+  let reg = { ...emptyRegister(id), copies: [targetCopy, ...extraCopies] };
+  const completedSize = (r, keyringVersion) => {
+    const c = {
+      ...recordSeal(r, ID, {
+        head: { segment: 1, hash: '0'.repeat(64) }, sealedAt: '9999-12-31T23:59:59Z', keyringVersion,
+        keyringSha256: '0'.repeat(64),
+      }),
+      needs_replay: false,
+    };
+    return Buffer.from(JSON.stringify(c)).length;
+  };
+  while (completedSize(reg, 9) > MAX_REGISTER_BYTES) reg.copies.pop();
+  for (let idx = reg.copies.length - 1; idx >= Math.max(1, reg.copies.length - 10); idx--) {
+    const entry = reg.copies[idx];
+    for (let len = entry.label.length + 1; len <= 32; len++) {
+      const prev = entry.label;
+      entry.label = `p${idx}-${'x'.repeat(len - String(idx).length - 2)}`;
+      if (completedSize(reg, 9) > MAX_REGISTER_BYTES) {
+        entry.label = prev;
+        break;
+      }
+    }
+  }
+  assert.equal(completedSize(reg, 9), MAX_REGISTER_BYTES);
+  assert.equal(completedSize(reg, 10), MAX_REGISTER_BYTES + 1);
+  const sealId = newSealId();
+  assert.doesNotThrow(() => assertSealFitsRegister(reg, ID, sealId, { segment: 1, keyringVersion: 9 }));
+  assert.throws(() => assertSealFitsRegister(reg, ID, sealId, { segment: 1, keyringVersion: 10 }), { code: 'REGISTER', reason: 'too-large' });
 });

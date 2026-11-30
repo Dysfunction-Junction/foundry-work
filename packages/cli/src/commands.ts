@@ -1508,19 +1508,21 @@ async function sealCommand(ctx: Context): Promise<void> {
     let register = await keyedRegister(ctx, session, id);
     const copy = selectSessionCopy(vault, register, ctx, id);
     const sealId = vault.newSealId();
-    // R28-2: verify both the pending and completed register shapes fit within MAX_REGISTER_BYTES before touching the drive.
-    let headSegment = copy.head?.segment ?? 0;
-    try {
-      const head = JSON.parse(readFileSync(join(ctx.paths.vault, 'HEAD.json'), 'utf8')) as { segment?: unknown };
-      if (typeof head.segment === 'number' && Number.isSafeInteger(head.segment) && head.segment > headSegment) {
-        headSegment = head.segment;
-      }
-    } catch { /* best-effort upper bound; exact segment is checked again in beforeKeyring */ }
-    vault.assertSealFitsRegister(register, copy.copy_id, sealId, {
-      segment: Math.max(headSegment + 1, 1),
-      keyringVersion: Math.max((keyringVersionOf(ctx) ?? copy.keyring?.version ?? 0) + 1, 1),
-    });
     const recorded = copy.head === null ? null : { segment: copy.head.segment, hash: copy.head.manifest_sha256 };
+    // R29-2: run keyless phase-1 drive checks first, then bounded read-only working-vault preparation for exact
+    // prospective `segment` and `keyringVersion` before `assertSealFitsRegister` and before any write on either side.
+    vault.checkSecondCopySession(ctx.paths.vault, target, {
+      recorded, copyId: copy.copy_id, ...targetOptions(ctx),
+    });
+    const prepUnlocked = vault.decodeKeyring(readKeyring(ctx), { session }, id);
+    let bounds: { segment: number; keyringVersion: number };
+    try {
+      bounds = vault.prospectiveSealBounds(ctx.paths.vault, prepUnlocked);
+    } finally {
+      prepUnlocked.masterKey.fill(0);
+      for (const key of prepUnlocked.keys.values()) key.fill(0);
+    }
+    vault.assertSealFitsRegister(register, copy.copy_id, sealId, bounds);
     // Steps 1 to 3 (keyless, read-only), then the drive's lock and its recovery (R18-2).
     const copySession = vault.openSecondCopySession(ctx.paths.vault, target, {
       recorded, copyId: copy.copy_id, ...targetOptions(ctx),

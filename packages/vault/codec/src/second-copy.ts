@@ -57,6 +57,7 @@ import { platform as hostPlatform } from 'node:process';
 import { canonical, check, hex, integer, object, parseCanonical, sha256, timestamp, VaultFormatError } from './bytes.ts';
 import type { Json } from './bytes.ts';
 import { chainAnchor } from './anchor.ts';
+import { collectionKeyId } from './collection-keys.ts';
 import type { Unlock } from './keyring.ts';
 import { acquireWriterLock, renameWithRetry, syncDirectory } from './keyring-file.ts';
 import { checkManifestLink, checkManifestRecords, decodeManifest, GENESIS_HASH } from './manifest.ts';
@@ -66,8 +67,8 @@ import type { UnlockedKeyring } from './record-file.ts';
 import {
   checkRootInventory, COPY_IDENTITY, COPY_IDENTITY_PENDING, COPY_SESSION, COPY_SESSION_PENDING, HEAD, HEAD_PENDING,
   headMatches, LOCK, makeReadOnly,
-  MANIFEST, MANIFEST_PENDING, metadata, parseHead, publishHead, scanSealed, scanStreams, segmentName, SIGNATURE,
-  statIfPresent, streamNames, VAULT_METADATA, writePending,
+  MANIFEST, MANIFEST_PENDING, metadata, parseHead, publishHead, readHead, scanOpen, scanSealed, scanStreams,
+  segmentName, SIGNATURE, statIfPresent, streamNames, VAULT_METADATA, writePending,
 } from './vault-directory.ts';
 import type { VaultAnchor, VaultMetadata } from './vault-directory.ts';
 import { openVaultReplay } from './vault-replay.ts';
@@ -761,7 +762,6 @@ export function registerFromEvents(vaultId: string, events: Iterable<CopyEvent>,
       if (other !== id && record.label === label) {
         copies.delete(other);
         eventPending.delete(other);
-        seenAttempts.delete(other);
       }
     }
   };
@@ -829,13 +829,28 @@ export function registerFromEvents(vaultId: string, events: Iterable<CopyEvent>,
       throw error;
     }
   }
-  // R28-1: if `base` carried a pending seal attempt whose `seal_id` was never witnessed in `events` (e.g. an older
-  // working vault was restored over it), keep that attempt pending and suppress any replayed `sha256`.
+  // R28-1 / R29-1: if `base` carried a pending seal attempt whose `seal_id` was never witnessed in `events` (e.g. an
+  // older working vault was restored over it, even predating that copy's registration), preserve the copy from `base`
+  // with `sha256` stripped and keep that attempt pending. On a label conflict with another replayed copy, fail closed.
   for (const [cid, baseSid] of Object.entries(base?.pending_seals ?? {})) {
-    if (!copies.has(cid)) continue;
-    if (!seenAttempts.get(cid)?.has(baseSid)) {
-      eventPending.set(cid, baseSid);
+    if (seenAttempts.get(cid)?.has(baseSid)) continue;
+    if (!copies.has(cid)) {
+      const baseCopy = base?.copies.find(entry => entry.copy_id === cid);
+      if (!baseCopy || [...copies.values()].some(entry => entry.label === baseCopy.label)) {
+        throw new SecondCopyError('REGISTER', 'pending-conflict');
+      }
+      copies.set(cid, {
+        copy_id: baseCopy.copy_id,
+        label: baseCopy.label,
+        created_at: baseCopy.created_at,
+        head: baseCopy.head === null ? null : { ...baseCopy.head },
+        keyring: baseCopy.keyring === null ? null : {
+          version: baseCopy.keyring.version,
+          written_at: baseCopy.keyring.written_at,
+        },
+      });
     }
+    eventPending.set(cid, baseSid);
   }
   const pendingObj: Record<string, string> = {};
   for (const [cid, sid] of eventPending) {
@@ -2195,6 +2210,74 @@ export function verifySecondCopy(
     inspection = inspectDrive(target, { workingVault, working, recorded: trust.recorded, copyId: trust.copyId });
   }
   return { segment: inspection.position.segment, hash: inspection.position.hash, uncommitted: inspection.uncommitted.length };
+}
+
+/**
+ * R29-2: bounded, read-only preparation returning the exact closed `segment` and `keyringVersion` that `seal` will
+ * publish, before either the working vault or the second-copy drive is written.
+ */
+export function prospectiveSealBounds(
+  workingVault: string, unlocked: UnlockedKeyring,
+): { segment: number; keyringVersion: number } {
+  workingVault = resolve(workingVault);
+  try {
+    const meta = metadata(workingVault);
+    check(unlocked.keyring.vault_id === meta.vault_id, 'KEY');
+    const keyringVersion = collectionKeyId(unlocked, 'me', 'system') !== undefined
+      ? unlocked.keyring.version
+      : unlocked.keyring.version + 1;
+    const segRoot = join(workingVault, 'segments');
+    check(statIfPresent(segRoot)?.isDirectory(), 'INVENTORY');
+    const segments: number[] = [];
+    const dir = opendirSync(segRoot);
+    try {
+      for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+        const n = Number(entry.name);
+        check(entry.isDirectory() && Number.isSafeInteger(n) && n > 0 && entry.name === segmentName(n), 'INVENTORY');
+        segments.push(n);
+      }
+    } finally {
+      dir.closeSync();
+    }
+    segments.sort((a, b) => a - b);
+    for (let i = 0; i < segments.length; i++) check(segments[i] === i + 1, 'CHAIN');
+    const top = segments.length;
+    const head = readHead(workingVault);
+    const repaired = head.segment !== top;
+    check(!repaired || (top > 0 && head.segment === top - 1
+      && !statIfPresent(join(workingVault, 'open'))), 'HEAD');
+    const publicKey = Buffer.from(meta.signing_public_key, 'base64');
+    let lastEventSeq = 0;
+    if (top === 0) check(head.segment === 0 && head.hash === GENESIS_HASH, 'HEAD');
+    for (let n = top; n >= 1; n--) {
+      const folder = join(segRoot, segmentName(n));
+      const bytes = readRegularFile(join(folder, MANIFEST), MAX_MANIFEST_BYTES);
+      const sig = readRegularFile(join(folder, SIGNATURE), 64);
+      check(bytes !== undefined && sig !== undefined, 'INVENTORY');
+      const manifest = decodeManifest(bytes, sig, publicKey);
+      check(manifest.vault_id === meta.vault_id && manifest.segment === n, 'CHAIN');
+      if (n === top) {
+        const topHash = sha256(bytes);
+        if (!repaired) {
+          check(head.hash === topHash, 'HEAD');
+        } else {
+          check(head.hash === manifest.prev_manifest_sha256
+            && headMatches(readHead(workingVault, HEAD_PENDING), { segment: top, hash: topHash, lastEventSequence: 0 }), 'HEAD');
+        }
+      }
+      if (manifest.last_event_seq !== null) {
+        lastEventSeq = manifest.last_event_seq;
+        break;
+      }
+    }
+    const open = scanOpen(join(workingVault, 'open'), lastEventSeq, new StreamScanner(), unlocked, true);
+    return { segment: open.files.length > 0 ? top + 1 : top, keyringVersion };
+  } catch (error) {
+    if (error instanceof VaultFormatError && error.code !== 'KEY' && error.code !== 'ERASED') {
+      throw new SecondCopyError('WORKING_VAULT_DAMAGED', error.code);
+    }
+    throw error;
+  }
 }
 
 /**

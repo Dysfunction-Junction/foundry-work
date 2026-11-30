@@ -1,7 +1,7 @@
 // TEST ONLY: P-2a fix round 2 (R27) CLI tests. Every archive, word, label and passphrase here is synthetic. Each
 // test is named with the review finding it covers, "(P-2a r2 #N)".
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { decodeKeyring, decodeVaultMetadata, ensureCollectionKeys } from 'vault';
@@ -285,4 +285,130 @@ test('(P-2a r3 #2) vault seal refuses a legacy register near 1 MiB before changi
   assert.equal(readFileSync(regPath, 'utf8'), planted);
   assert.deepEqual(readFileSync(join(drive, 'keyring', 'keyring.json')), driveKeyringBefore);
   assert.deepEqual(readFileSync(join(h.home, 'vault', 'HEAD.json')), vaultHeadBefore);
+});
+
+test('(P-2a r4 #1) Codex history (pre-registration vault restore): unwitnessed pending seal preserves unconfirmed copy, and label conflict reports copies not counted', async t => {
+  const h = await erasureHome(t);
+  t.after(() => makeWritableTree(h.dir));
+  const ntfsHook = { secondCopyProbe: () => ({ type: 'ntfs', method: 'injected' }) };
+  const liveKeyring = readFileSync(join(h.home, 'vault', 'keyring', 'keyring.json'));
+
+  // 1. Erase COLLECTION_2023 and snapshot the erased vault BEFORE registering any copy.
+  await h.ok(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json']);
+  const preRegVault = join(h.dir, 'pre-reg-vault');
+  const preRegIndex = join(h.dir, 'pre-reg-index');
+  cpSync(join(h.home, 'vault'), preRegVault, { recursive: true });
+  cpSync(join(h.home, 'index'), preRegIndex, { recursive: true });
+
+  // 2. Init & seal copy-p, then snapshot post-registration vault+index.
+  const drive = await sealCopy(h, 'copy-p');
+  let status = JSON.parse((await h.ok(['erase', 'status', COLLECTION_2023, '--json'])).stdout);
+  assert.deepEqual(status.keyDestroyed, { onCopies: 2, ofCopies: 2, stillHolding: [] });
+  const postRegVault = join(h.dir, 'post-reg-vault');
+  const postRegIndex = join(h.dir, 'post-reg-index');
+  cpSync(join(h.home, 'vault'), postRegVault, { recursive: true });
+  cpSync(join(h.home, 'index'), postRegIndex, { recursive: true });
+
+  // 3. Put liveKeyring back on working vault and interrupt a reseal right after publishing it to the drive.
+  makeWritableTree(join(h.home, 'vault', 'keyring'));
+  writeFileSync(join(h.home, 'vault', 'keyring', 'keyring.json'), liveKeyring);
+  const interrupted = await h.run(['vault', 'seal', drive], {
+    ...STDIN,
+    hooks: {
+      ...ntfsHook,
+      copyCheckpoint: p => {
+        if (p === 'after-keyring-rename') throw Object.assign(new Error('TEST ONLY stop after keyring rename'), { code: 'EIO' });
+      },
+    },
+  });
+  assert.equal(interrupted.code, 2);
+  assert.deepEqual(readFileSync(join(drive, 'keyring', 'keyring.json')), liveKeyring);
+
+  // 4. Restore pre-registration vault+index while keeping second-copies.json: unwitnessed pending_seals preserves copy-p as unconfirmed.
+  makeWritableTree(join(h.home, 'vault'));
+  rmSync(join(h.home, 'vault'), { recursive: true, force: true });
+  cpSync(preRegVault, join(h.home, 'vault'), { recursive: true });
+  makeWritableTree(join(h.home, 'index'));
+  rmSync(join(h.home, 'index'), { recursive: true, force: true });
+  cpSync(preRegIndex, join(h.home, 'index'), { recursive: true });
+  status = JSON.parse((await h.ok(['erase', 'status', COLLECTION_2023, '--json'])).stdout);
+  assert.deepEqual(status.keyDestroyed, { onCopies: 1, ofCopies: 2, stillHolding: ['copy-p'] });
+
+  // 5. Label conflict against replayed copy.registered: fail closed as copiesCounted: false and leave register untouched.
+  const regPath = join(h.home, REGISTER_NAME);
+  const pendingReg = JSON.parse(readFileSync(regPath, 'utf8'));
+  const oldId = pendingReg.copies[0].copy_id;
+  const fakeId = 'f0'.repeat(16);
+  pendingReg.copies[0].copy_id = fakeId;
+  pendingReg.pending_seals = { [fakeId]: pendingReg.pending_seals[oldId] };
+  const plantedConflict = canonicalJson(pendingReg);
+
+  makeWritableTree(join(h.home, 'vault'));
+  rmSync(join(h.home, 'vault'), { recursive: true, force: true });
+  cpSync(postRegVault, join(h.home, 'vault'), { recursive: true });
+  makeWritableTree(join(h.home, 'index'));
+  rmSync(join(h.home, 'index'), { recursive: true, force: true });
+  cpSync(postRegIndex, join(h.home, 'index'), { recursive: true });
+  writeFileSync(regPath, plantedConflict);
+
+  status = JSON.parse((await h.ok(['erase', 'status', COLLECTION_2023, '--json'])).stdout);
+  assert.deepEqual(status.keyDestroyed, { copiesCounted: false, onWorkingKeyring: true });
+  assert.equal(readFileSync(regPath, 'utf8'), plantedConflict);
+});
+
+test('(P-2a r4 #2) vault seal accepts an exact-fit 1 MiB completed register at keyring version 9 when me/system already exists', async t => {
+  const h = await erasureHome(t);
+  t.after(() => makeWritableTree(h.dir));
+  const id = decodeVaultMetadata(readFileSync(join(h.home, 'vault', 'VAULT.json'))).vault_id;
+  const keyringPath = join(h.home, 'vault', 'keyring', 'keyring.json');
+  const drive = join(h.dir, 'copy-fit');
+  mkdirSync(drive);
+  const ntfsHook = { secondCopyProbe: () => ({ type: 'ntfs', method: 'injected' }) };
+  assert.equal((await h.run(['vault', 'copy', 'init', drive, '--label', 'copy-fit'], { ...STDIN, hooks: ntfsHook })).code, 0);
+
+  let padKey = 0;
+  while (workingVersion(keyringPath, id) < 9) {
+    ensureCollectionKeys(keyringPath, id, { passphrase: PASSPHRASE }, 'me', [`me/pad-version/${padKey++}`]);
+  }
+  assert.equal(workingVersion(keyringPath, id), 9);
+
+  const sealedAt = '2026-01-02T00:00:00Z';
+  const segCount = readdirSync(join(h.home, 'vault', 'segments')).length;
+  const targetSegment = existsSync(join(h.home, 'vault', 'open')) ? segCount + 1 : segCount;
+  const regPath = join(h.home, REGISTER_NAME);
+  const reg = JSON.parse(readFileSync(regPath, 'utf8'));
+  const completedSize = r => {
+    const c = structuredClone(r);
+    c.needs_replay = false;
+    c.copies[0].head = { manifest_sha256: '0'.repeat(64), sealed_at: sealedAt, segment: targetSegment };
+    c.copies[0].keyring = { sha256: '0'.repeat(64), version: 9, written_at: sealedAt };
+    return Buffer.byteLength(canonicalJson(c));
+  };
+  for (let i = 2; i <= 5000; i++) {
+    reg.copies.push({
+      copy_id: i.toString(16).padStart(32, '0'), label: `pad-${i}`, created_at: '2026-01-01T00:00:00Z',
+      head: { segment: 1, manifest_sha256: 'a'.repeat(64), sealed_at: '2026-01-02T00:00:00Z' }, keyring: null,
+    });
+    if (i % 100 === 0 && completedSize(reg) > 1024 * 1024 - 300) break;
+  }
+  while (completedSize(reg) > 1024 * 1024) reg.copies.pop();
+  for (let idx = reg.copies.length - 1; idx >= Math.max(1, reg.copies.length - 10); idx--) {
+    const entry = reg.copies[idx];
+    for (let len = entry.label.length + 1; len <= 32; len++) {
+      const prevLabel = entry.label;
+      entry.label = `p${idx}-${'x'.repeat(len - String(idx).length - 2)}`;
+      if (completedSize(reg) > 1024 * 1024) {
+        entry.label = prevLabel;
+        break;
+      }
+    }
+  }
+  assert.equal(completedSize(reg), 1024 * 1024);
+  writeFileSync(regPath, canonicalJson(reg));
+
+  const sealed = await h.run(['vault', 'seal', drive], {
+    ...STDIN, hooks: { ...ntfsHook, now: sealedAt },
+  });
+  assert.equal(sealed.code, 0, sealed.stderr);
+  assert.equal(statSync(regPath).size, 1024 * 1024);
 });
