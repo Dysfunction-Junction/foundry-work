@@ -82,3 +82,35 @@ test('(P-2a r2 #5) a stale staged generation has its evidence row removed by the
   assert.equal(evidenceRows(options).includes(staged), false, 'no evidence row remains for the deleted generation');
   assert.ok(!existsSync(join(options.directory, `generation-${staged}.sqlite`)), 'the stale generation file is gone');
 });
+
+test('(P-2a r3) a failed catalog publication rolls back the generation evidence insert in the same transaction', t => {
+  const { vault, options } = fixture(t);
+  vault.write(writer => note(writer, 'one', 'TEST ONLY r3 evidence rollback'));
+  rebuildIndex(options);
+  const first = catalog(options).active;
+  assert.ok(evidenceRows(options).includes(first), 'initial generation has an evidence row');
+
+  // Abort UPDATE catalog only when active changes (staging updates staged, not active).
+  const db = new DatabaseSync(join(options.directory, 'generations.sqlite'));
+  try {
+    db.exec(`
+      CREATE TRIGGER fail_catalog_publish
+      BEFORE UPDATE ON catalog
+      WHEN NEW.active IS NOT OLD.active
+      BEGIN
+        SELECT RAISE(ABORT, 'TEST ONLY abort catalog publication');
+      END;
+    `);
+  } finally {
+    db.close();
+  }
+
+  vault.write(writer => note(writer, 'two', 'TEST ONLY r3 second note'));
+  assert.throws(() => rebuildIndex(options), /TEST ONLY abort catalog publication/u);
+
+  const after = catalog(options);
+  assert.equal(after.active, first, 'active generation is unchanged');
+  assert.ok(after.staged && after.staged !== first, 'staged generation pointer remains');
+  assert.deepEqual(evidenceRows(options), [first],
+    'evidence insert for the staged generation rolled back with the aborted catalog update');
+});
