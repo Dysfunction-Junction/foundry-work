@@ -1052,7 +1052,11 @@ function erasureCopiesOf(vault: VaultModule, ctx: Context, session: UnlockSessio
     // R27-2: a file-system error at the register read/replay boundary (an error with a string fs `code`, e.g.
     // EACCES, EPERM, EIO) gives "copies not counted"; the erase never fails for an unreadable register. Anything
     // else still goes to the fixed INTERNAL line.
-    if (error instanceof Error && typeof (error as { code?: unknown }).code === 'string') return undefined;
+    // Node's own programming errors (`ERR_*` codes, e.g. ERR_INVALID_ARG_TYPE) are not fs errors: INTERNAL.
+    if (!(error instanceof Error)) throw error;
+    if (error.name === 'VaultFormatError' || error.name === 'SecondCopyError') return undefined;
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && /^E[A-Z0-9]+$/u.test(code)) return undefined;
     throw error;
   }
 }

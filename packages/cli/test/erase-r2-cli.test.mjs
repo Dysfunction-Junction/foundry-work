@@ -102,6 +102,13 @@ test('(P-2a r2 #2) a non-fs error at the register boundary still gives INTERNAL'
   });
   assert.equal(erased.code, 2);
   assert.match(erased.stderr, /\[INTERNAL\]/u);
+  // A Node programming error carries a string `code` too (ERR_*), but it is not an fs error: still INTERNAL.
+  const nodeError = Object.assign(new TypeError('TEST ONLY node arg error'), { code: 'ERR_INVALID_ARG_TYPE' });
+  const again = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023], {
+    ...STDIN, hooks: { eraseRegisterFault: nodeError },
+  });
+  assert.equal(again.code, 2);
+  assert.match(again.stderr, /\[INTERNAL\]/u);
 });
 
 test('(P-2a r2 #1) a copy sealed after step 2 is "not confirmed" after any later key change', async t => {
