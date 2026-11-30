@@ -53,6 +53,8 @@ function fakeIndex(vault, { failBeforePublish = false } = {}) {
       if (failBeforePublish) throw new Error('TEST ONLY crash before the index publish');
       generation = { active: null, staged: null, retiring: null, lastSeq: loadVaultProfileState(vault.vaultDir, vault.credential).lastEventSeq };
       generation.active = 'a'.repeat(32);
+      // R26-3: like the index, the stand-in records the keys destroyed when its build started.
+      generation.destroyedKeys = keyStates(vault).filter(line => line.endsWith(':destroyed')).map(line => line.split(':')[0]).sort();
     },
     // R26-2: the step-3 port decides under the index writer lock; this stand-in has no lock to take.
     ensure(isCurrent) {

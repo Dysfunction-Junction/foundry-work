@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { rebuildIndex } from '../dist/index.js';
-import { note, syntheticVault } from './fixture.mjs';
+import { openSqlDriver, readIndexGeneration, rebuildIndex, updateIndex } from '../dist/index.js';
+import { ids, note, syntheticVault, systemEvent } from './fixture.mjs';
 
 function fixture(t) {
   const temp = mkdtempDisposableSync(join(tmpdir(), 'foundry-p2a-r1-index-'));
@@ -50,4 +50,65 @@ test('(P-2a r1 #9) a stale staged generation: its files are deleted and synced b
   assert.deepEqual(generationFiles(options, stale), [], 'no file of the stale generation is stranded');
   const done = rebuildIndex(options);
   assert.equal(done.lastEventSeq, 2, 'a later rebuild completes from scratch');
+});
+
+const itemKey = n => n.toString(16).padStart(64, '0');
+
+function activeItemKeys(vault, options) {
+  const id = catalog(options).active;
+  const ring = vault.unlock();
+  const db = openSqlDriver(join(options.directory, `generation-${id}.sqlite`), { key: ring.keys.get(id) });
+  try {
+    return db.prepare('SELECT item_key FROM item_keys ORDER BY item_key').all().map(row => row.item_key);
+  } finally {
+    db.close();
+    ring.masterKey.fill(0);
+    for (const key of ring.keys.values()) key.fill(0);
+  }
+}
+
+test('(P-2a r1 #6) each published generation records the key IDs destroyed when its build started; no record reads as null', t => {
+  const { vault, options } = fixture(t);
+  vault.write(writer => note(writer, 'one', 'TEST ONLY evidence one'));
+  rebuildIndex(options);
+  const first = readIndexGeneration(options.directory, vault.vaultId);
+  assert.deepEqual(first.destroyedKeys, [], 'nothing was destroyed when the first generation was built');
+  vault.destroyCollection();
+  // An incremental update keeps the generation and its record: the record says what the build saw, never more.
+  updateIndex(options);
+  const updated = readIndexGeneration(options.directory, vault.vaultId);
+  if (updated.active === first.active) assert.deepEqual(updated.destroyedKeys, []);
+  rebuildIndex(options);
+  const second = readIndexGeneration(options.directory, vault.vaultId);
+  assert.notEqual(second.active, first.active);
+  assert.deepEqual(second.destroyedKeys, [ids.erase]);
+  // The record of a retired generation is deleted with it.
+  const db = new DatabaseSync(join(options.directory, 'generations.sqlite'));
+  try {
+    assert.deepEqual(db.prepare('SELECT generation FROM generation_evidence').all().map(row => row.generation), [second.active]);
+    // A catalog written before the record existed (no table) has no evidence: null, never "every key".
+    db.exec('DROP TABLE generation_evidence');
+  } finally {
+    db.close();
+  }
+  assert.equal(readIndexGeneration(options.directory, vault.vaultId).destroyedKeys, null);
+});
+
+test('(P-2a r1 #6) a key.destroyed target keeps no importer item key in a generation built while its key is live', t => {
+  const { vault, options } = fixture(t);
+  vault.write(writer => {
+    note(writer, 'kept', 'TEST ONLY kept item', { body: { item_key: itemKey(1) } });
+    note(writer, 'erased', 'TEST ONLY erased item', { keyId: ids.erase, collection: 'test-erased', body: { item_key: itemKey(2) } });
+  });
+  rebuildIndex(options);
+  assert.deepEqual(activeItemKeys(vault, options), [itemKey(1), itemKey(2)]);
+  // Step 1 of an erasure: the event exists, the key is still active (a stop before step 2).
+  vault.write(writer => writer.appendBatch([systemEvent('key.destroyed', { collection: 'test-erased', key_id: ids.erase })]));
+  rebuildIndex(options);
+  assert.deepEqual(activeItemKeys(vault, options), [itemKey(1)], 'the erased target left no fingerprint');
+  // The incremental path gives the same rows as a rebuild.
+  vault.write(writer => note(writer, 'late', 'TEST ONLY late erased item', { keyId: ids.erase, collection: 'test-erased',
+    body: { item_key: itemKey(3) } }));
+  updateIndex(options);
+  assert.deepEqual(activeItemKeys(vault, options), [itemKey(1)]);
 });

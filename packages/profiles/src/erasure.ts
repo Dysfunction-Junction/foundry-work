@@ -62,6 +62,11 @@ export interface ErasureIndexGeneration {
   readonly staged: string | null;
   readonly retiring: string | null;
   readonly lastSeq: number;
+  /**
+   * R26-3: the non-index key IDs that were destroyed when the active generation's build started. Null: no record.
+   * Step 3 is done only when this lists every key of the target; the current keyring version is never compared.
+   */
+  readonly destroyedKeys: readonly string[] | null;
 }
 
 /** A state that a read-only status cannot derive until the matching writer has recovered (R26-2). */
@@ -260,9 +265,20 @@ function keysDestroyed(unlocked: Unlocked, target: ErasureTarget, recordedKeyId:
   return unlocked.keyring.keys.every(entry => !ids.has(entry.key_id) || entry.state === 'destroyed');
 }
 
-function indexCurrent(unlocked: Unlocked, generation: ErasureIndexGeneration | undefined, eventSeq: number): boolean {
+/**
+ * Step 3 done: one published generation, built after the event and after every key of the target was destroyed. A
+ * generation built while a target key was still live may hold that target's importer item keys (R26-3), so the
+ * generation's own record of destroyed keys must contain every target key ID. No record, or no known target key, is
+ * "not done".
+ */
+function indexCurrent(
+  unlocked: Unlocked, generation: ErasureIndexGeneration | undefined, event: ErasureEvent, target: ErasureTarget,
+): boolean {
   if (!generation || generation.active === null || generation.staged !== null || generation.retiring !== null) return false;
-  if (generation.lastSeq < eventSeq) return false;
+  if (generation.lastSeq < event.seq) return false;
+  const targetKeys = listedKeys(unlocked, target, event.keyId);
+  const recorded = new Set(generation.destroyedKeys ?? []);
+  if (targetKeys.length === 0 || !targetKeys.every(id => recorded.has(id))) return false;
   return unlocked.keyring.keys.every(entry => entry.kind !== 'index' || entry.state !== 'active'
     || entry.key_id === generation.active);
 }
@@ -280,7 +296,7 @@ function stateOf(
   const hidden = event !== undefined;
   const keysGone = hidden && keysDestroyed(unlocked, target, event.keyId);
   const removedFromIndex = !hidden ? false
-    : generation === RECOVERY_NEEDED ? RECOVERY_NEEDED : indexCurrent(unlocked, generation, event.seq);
+    : generation === RECOVERY_NEEDED ? RECOVERY_NEEDED : indexCurrent(unlocked, generation, event, target);
   if (copies === undefined) {
     return {
       hidden, removedFromIndex, keyDestroyed: { copiesCounted: false, onWorkingKeyring: keysGone }, eventSeq: eventSeq ?? null,
@@ -365,11 +381,10 @@ function eraseUnlocked(
     destroyed = destroyErasureKeys(keyringPath, vaultId, credential, target).destroyed;
     return found;
   }, undefined, writerOptions);
-  const eventSeq = event.seq;
   options.checkpoint?.('after-keys');
   // Step 3: decided under the index writer lock, after the catalog's own recovery.
   const rebuiltIndex = options.index.ensure(generation => withKeyring(keyringPath, vaultId, credential,
-    unlocked => indexCurrent(unlocked, generation, eventSeq)));
+    unlocked => indexCurrent(unlocked, generation, event, target)));
   // R26-2: the copies are counted only now, after the steps.
   const copies = copiesOf(options.copies);
   const state = withKeyring(keyringPath, vaultId, credential,

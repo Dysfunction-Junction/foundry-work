@@ -146,6 +146,9 @@ function openCatalog<T>(store: Store, opts: IndexStoreOptions, credential: Unloc
         active TEXT, snapshot TEXT, staged TEXT, staged_snapshot TEXT, staged_version INTEGER,
         retiring TEXT, last_seq INTEGER NOT NULL DEFAULT 0, keyring_floor INTEGER NOT NULL DEFAULT 0
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS generation_evidence (
+        generation TEXT PRIMARY KEY, destroyed_keys TEXT NOT NULL
+      ) STRICT;
     `);
     const adapter = policy.adapter ?? 'sqlcipher';
     catalog.prepare('INSERT OR IGNORE INTO catalog (singleton, vault_id, adapter) VALUES (1, ?, ?)')
@@ -199,6 +202,7 @@ function retirePending(ctx: Context): void {
   if (!retiring) return;
   retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, retiring);
   removeGeneration(ctx, retiring);
+  ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(retiring);
   ctx.catalog.exec('UPDATE catalog SET retiring=NULL WHERE singleton=1');
 }
 
@@ -226,11 +230,14 @@ function capture(ctx: Context) {
     }
     const policy = policyHash(raw);
     const stamp = hash(JSON.stringify([replay.boundary, policy]));
+    // R26-3: the non-index keys already destroyed when this capture (and a build from it) started.
+    const destroyedKeys = ring.keyring.keys.filter(entry => entry.kind !== 'index' && entry.state === 'destroyed')
+      .map(entry => entry.key_id).sort();
     const tombstone = new Uint8Array(hkdfSync('sha256', ring.masterKey,
       Uint8Array.from(ctx.vaultId.match(/../gu)!, byte => Number.parseInt(byte, 16)),
       new TextEncoder().encode('foundry/tombstone/v1'), 32));
     return {
-      replay, ring, stamp, tombstone,
+      replay, ring, stamp, tombstone, destroyedKeys,
       checkKeys() {
         if (policyHash(readFileSync(ctx.keyring)) !== policy) {
           throw new IndexError('PROJECTION', 'Vault erasure or key rotation changed during indexing. Retry.');
@@ -339,6 +346,9 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
   syncPath(path, 'r+');
   syncDirectory(ctx.directory);
   input.checkKeys();
+  // R26-3: record, before publishing, which keys were destroyed when this generation's build started.
+  ctx.catalog.prepare('INSERT OR REPLACE INTO generation_evidence VALUES (?, ?)')
+    .run(id, JSON.stringify(input.destroyedKeys));
   ctx.catalog.prepare(`
     UPDATE catalog SET active=?, snapshot=?, last_seq=?, retiring=active,
       staged=NULL, staged_snapshot=NULL, staged_version=NULL, keyring_floor=? WHERE singleton=1
@@ -399,10 +409,30 @@ export interface IndexGeneration {
   staged: string | null;
   retiring: string | null;
   lastSeq: number;
+  /**
+   * R26-3: the non-index key IDs that were destroyed when the active generation's build started (sorted). Null when the
+   * catalog holds no record for it (no active generation, or a catalog written before the record existed).
+   */
+  destroyedKeys: readonly string[] | null;
 }
 
-function generationOf(state: Catalog): IndexGeneration {
-  return { active: state.active, staged: state.staged, retiring: state.retiring, lastSeq: state.last_seq };
+function evidenceOf(catalog: SqlDriver, active: string | null): readonly string[] | null {
+  if (active === null) return null;
+  if (!catalog.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='generation_evidence'").get()) return null;
+  const row = catalog.prepare('SELECT destroyed_keys FROM generation_evidence WHERE generation=?').get(active);
+  if (row === undefined) return null;
+  const ids = JSON.parse(String(row.destroyed_keys)) as unknown;
+  if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string' && /^[0-9a-f]{32}$/u.test(id))) {
+    throw new IndexError('FORMAT', 'The index generation catalog contains an invalid key record.');
+  }
+  return ids as string[];
+}
+
+function generationOf(state: Catalog, catalog: SqlDriver): IndexGeneration {
+  return {
+    active: state.active, staged: state.staged, retiring: state.retiring, lastSeq: state.last_seq,
+    destroyedKeys: evidenceOf(catalog, state.active),
+  };
 }
 
 /** SQLITE_READONLY_ROLLBACK: a read-only connection met a hot journal that only a writer may roll back. */
@@ -426,7 +456,7 @@ export function readIndexGeneration(directory: string, vaultId: string): IndexGe
     if (!row) return undefined;
     const state = readCatalog(catalog);
     if (state.vault_id !== vaultId) throw new IndexError('CONFIG', 'Index directory belongs to a different vault or adapter.');
-    return generationOf(state);
+    return generationOf(state, catalog);
   } catch (error) {
     if ((error as { errcode?: unknown }).errcode === READONLY_ROLLBACK) return 'recovery-needed';
     throw error;
@@ -445,7 +475,7 @@ export function rebuildIndexUnlessCurrent(
   options: IndexStoreOptions, isCurrent: (generation: IndexGeneration) => boolean,
 ): boolean {
   return withCatalog(options, ctx => {
-    if (isCurrent(generationOf(readCatalog(ctx.catalog)))) return false;
+    if (isCurrent(generationOf(readCatalog(ctx.catalog), ctx.catalog))) return false;
     retirePending(ctx);
     const input = capture(ctx);
     try {

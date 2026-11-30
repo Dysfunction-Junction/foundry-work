@@ -1,6 +1,8 @@
-/** Version 2 adds `item_keys`. An index at an older version is replaced by a rebuild. */
-export const SCHEMA_VERSION = 2;
-export const OLDER_SCHEMA_VERSIONS: ReadonlySet<number> = new Set([1]);
+/**
+ * Version 2 adds `item_keys`. Version 3 adds `erased` (R26-3). An index at an older version is replaced by a rebuild.
+ */
+export const SCHEMA_VERSION = 3;
+export const OLDER_SCHEMA_VERSIONS: ReadonlySet<number> = new Set([1, 2]);
 
 export const SCHEMA_SQL = `
 -- Importer item keys from every item.imported event (body.item_key), including hidden items, for
@@ -22,6 +24,14 @@ CREATE TABLE projection_state (
 
 CREATE TABLE hidden (
   scope TEXT NOT NULL CHECK (scope IN ('item', 'event', 'collection', 'profile', 'key', 'tombstone')),
+  target TEXT NOT NULL,
+  PRIMARY KEY (scope, target)
+) STRICT;
+
+-- R26-3: the targets of key.destroyed events only (A-48 erasure step 1). Unlike other withdrawals, an erased target
+-- keeps no importer item key: the projection checks this table before it records body.item_key.
+CREATE TABLE erased (
+  scope TEXT NOT NULL CHECK (scope IN ('collection', 'profile', 'key')),
   target TEXT NOT NULL,
   PRIMARY KEY (scope, target)
 ) STRICT;

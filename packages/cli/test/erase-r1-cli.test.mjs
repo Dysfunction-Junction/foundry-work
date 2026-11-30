@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { syntheticEmail } from 'importers';
-import { decodeKeyring, decodeVaultMetadata, ensureCollectionKeys, VaultWriter } from 'vault';
+import { openSqlDriver, readIndexGeneration } from 'foundry-index';
+import { decodeKeyring, decodeVaultMetadata, ensureCollectionKeys, openVaultReplay, VaultWriter } from 'vault';
 import { COLLECTION_2023, erasureHome, mailArchive, WORDS } from './erase-cli.test.mjs';
 import { PASSPHRASE } from './helpers.mjs';
 
@@ -230,4 +231,76 @@ test('(P-2a r1 #4) a copy register that cannot be read or replayed gives "copies
   // Without the fault the copies are counted again.
   const counted = JSON.parse((await h.ok(['erase', 'status', COLLECTION_2023, '--json'])).stdout);
   assert.deepEqual(counted.keyDestroyed, { onCopies: 1, ofCopies: 1, stillHolding: [] });
+});
+
+/** The `item_key` fingerprints that the vault's events record for `collection` (raw replay, keys still active). */
+function itemKeysOf(home, collection) {
+  const source = openVaultReplay(join(home, 'vault'), { passphrase: PASSPHRASE });
+  try {
+    const keys = [];
+    for (const entry of source.replay()) {
+      if (entry.type === 'blob') break;
+      if (entry.type === 'event' && entry.event.kind === 'item.imported' && entry.event.collection === collection) {
+        keys.push(entry.event.body.item_key);
+      }
+    }
+    return keys;
+  } finally {
+    source.close();
+  }
+}
+
+/** The `item_keys` rows of the published generation of the CLI's own (encrypted) index. */
+function publishedItemKeys(home) {
+  const id = vaultIdOf(home);
+  const generation = readIndexGeneration(join(home, 'index'), id);
+  const unlocked = decodeKeyring(readFileSync(join(home, 'vault', 'keyring', 'keyring.json')), { passphrase: PASSPHRASE }, id);
+  try {
+    const db = openSqlDriver(join(home, 'index', `generation-${generation.active}.sqlite`), { key: unlocked.keys.get(generation.active) });
+    try {
+      return { generation, rows: db.prepare('SELECT item_key FROM item_keys').all().map(row => row.item_key) };
+    } finally {
+      db.close();
+    }
+  } finally {
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+  }
+}
+
+function keyState(home, keyId) {
+  const id = vaultIdOf(home);
+  const unlocked = decodeKeyring(readFileSync(join(home, 'vault', 'keyring', 'keyring.json')), { passphrase: PASSPHRASE }, id);
+  try {
+    return unlocked.keyring.keys.find(entry => entry.key_id === keyId)?.state;
+  } finally {
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+  }
+}
+
+test('(P-2a r1 #6) stop after step 1, run search (it publishes a generation while the key is live), retry: the fingerprints and that generation are gone, and status says removed only then', async t => {
+  const h = await erasureHome(t);
+  const fingerprints = itemKeysOf(h.home, COLLECTION_2023);
+  assert.equal(fingerprints.length, 1);
+  const crashed = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023], crashAt('after-event'));
+  assert.equal(crashed.code, 2);
+  // `search` brings the index up to date: the new withdrawal makes it publish a new generation, the key still live.
+  assert.equal(await h.searchCount(WORDS.a2023), 0);
+  const live = publishedItemKeys(h.home);
+  const built = live.generation.active;
+  assert.equal(live.rows.some(row => fingerprints.includes(row)), false, 'the hidden check runs before the fingerprint insert');
+  let status = JSON.parse((await h.ok(['erase', 'status', COLLECTION_2023, '--json'])).stdout);
+  assert.deepEqual([status.hidden, status.removedFromIndex], [true, false], 'a generation built while the key was live is not step 3');
+  // Retry: step 2, then step 3 must build a new generation (the published one has no record of the destroyed key).
+  const resumed = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json']);
+  assert.equal(resumed.code, 0, resumed.stderr);
+  const after = publishedItemKeys(h.home);
+  assert.notEqual(after.generation.active, built, 'a new generation was published');
+  assert.equal(after.rows.some(row => fingerprints.includes(row)), false, 'no fingerprint of the target');
+  assert.equal(existsSync(join(h.home, 'index', `generation-${built}.sqlite`)), false, 'the retired generation file is gone');
+  assert.equal(keyState(h.home, built), 'destroyed', 'the retired generation key is destroyed');
+  assert.equal(JSON.parse(resumed.stdout).removedFromIndex, true);
+  status = JSON.parse((await h.ok(['erase', 'status', COLLECTION_2023, '--json'])).stdout);
+  assert.deepEqual([status.hidden, status.removedFromIndex], [true, true]);
 });
