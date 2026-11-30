@@ -436,13 +436,13 @@ test('P-2a destroyErasureKeys (collection): only that collection key; the profil
   assert.deepEqual(erasureKeyIds(unlocked, target), [id], 'a destroyed collection key is still listed');
 });
 
-test('P-2a refusals: me, <profile>/system and unknown targets fail ERASE_NOT_ALLOWED; nothing is written', t => {
+test('P-2a refusals: me and unknown targets fail ERASE_NOT_ALLOWED; nothing is written', t => {
   const ring = erasureRing(t);
+  // R26-6: `<profile>/system` is an ordinary data collection name now; without such a collection it is unknown.
   const refusals = [
     [{ profile: 'me' }, 'owner-profile'],
-    [{ profile: 'me', collection: 'me/system' }, 'system-collection'],
-    [{ profile: 'partner', collection: 'partner/system' }, 'system-collection'],
-    [{ profile: 'partner', collection: 'system' }, 'system-collection'],
+    [{ profile: 'me', collection: 'me/system' }, 'unknown-target'],
+    [{ profile: 'partner', collection: 'partner/system' }, 'unknown-target'],
     [{ profile: 'child' }, 'unknown-target'],
     [{ profile: 'partner', collection: 'partner/test-source/1999' }, 'unknown-target'],
   ];
@@ -451,16 +451,27 @@ test('P-2a refusals: me, <profile>/system and unknown targets fail ERASE_NOT_ALL
       'ERASE_NOT_ALLOWED', JSON.stringify(target));
     assert.throws(() => destroyErasureKeys(ring.path, ring.vaultId, ring.credential, target), { reason });
   }
-  // The me / system refusals run before any file read.
+  // The me refusal runs before any file read.
   const missing = join(ring.path, '..', 'missing.json');
-  for (const target of [{ profile: 'me' }, { profile: 'partner', collection: 'partner/system' }]) {
-    assert.throws(() => destroyErasureKeys(missing, ring.vaultId, ring.credential, target), { code: 'ERASE_NOT_ALLOWED' });
-  }
-  // A collection outside its profile or a malformed target is KEY, also before any file read.
+  assert.throws(() => destroyErasureKeys(missing, ring.vaultId, ring.credential, { profile: 'me' }), { code: 'ERASE_NOT_ALLOWED' });
+  // A collection outside its profile or a malformed target is KEY, also before any file read. The structural name
+  // (bare `system`) is not `<profile>/...`, so it is never a target.
   for (const target of [{ profile: 'partner', collection: 'me/test-source/2024' }, { profile: 'partner', collection: 'partner/' },
+    { profile: 'partner', collection: 'system' },
     { profile: '' }, null, { profile: 'partner', collection: 'foundry:x' }]) {
     assert.throws(() => destroyErasureKeys(missing, ring.vaultId, ring.credential, target), { code: 'KEY' }, JSON.stringify(target));
   }
+});
+
+test('(P-2a r1 #11) a data collection named <profile>/system is erasable and has its own key; the structural system key stays', t => {
+  const ring = erasureRing(t);
+  const data = ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'partner', ['partner/system']).keyIds.get('partner/system');
+  const structural = ring.partner.keyIds.get('system');
+  assert.notEqual(data, structural, 'separate keys');
+  const result = destroyErasureKeys(ring.path, ring.vaultId, ring.credential, { profile: 'partner', collection: 'partner/system' });
+  assert.equal(result.destroyed, 1);
+  assert.equal(stateOf(ring, data), 'destroyed');
+  assert.equal(stateOf(ring, structural), 'active', 'the structural system key is untouched');
 });
 
 test('P-2a destroyErasureKeys zeroes every unlocked key buffer (test hook), on success and on refusal', t => {

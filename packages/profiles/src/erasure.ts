@@ -350,7 +350,7 @@ const NO_ERASED_LABELS = { profiles: new Set<string>() };
 /**
  * Run (or resume) the erasure of `target`. The caller has the CLI's command lock and a fresh credential; see the
  * module comment for the steps and the derived resume rule. Refusals (before anything is written): INVALID_PROFILE,
- * INVALID_COLLECTION, ERASE_NOT_ALLOWED (`owner-profile`, `system-collection`, `unknown-target`).
+ * INVALID_COLLECTION, ERASE_NOT_ALLOWED (`owner-profile`, `unknown-target`).
  */
 export function eraseTarget(vaultDir: string, credential: Unlock, input: ErasureTarget, options: EraseOptions): EraseResult {
   const target = assertErasureTarget(input);

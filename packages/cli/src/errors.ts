@@ -130,7 +130,6 @@ const SECOND_COPY_REASON_MESSAGES: Readonly<Record<string, string>> = {
 /** P-2a (A-48): ERASE_NOT_ALLOWED, one fixed text per fixed reason (the target is never echoed). */
 export const ERASE_REFUSALS: Readonly<Record<string, string>> = {
   'owner-profile': 'profile "me" is the vault owner and cannot be erased; every erasure record is kept under it',
-  'system-collection': 'a profile\'s own system collection cannot be erased alone; erase the whole profile instead',
   'unknown-target': 'nothing to erase: the vault holds no such profile or collection, and no erasure of it',
 };
 
@@ -152,8 +151,9 @@ export const ERASE_LIMITS: readonly string[] = [
 ];
 
 /** P-2a (A-48 limit a): one fixed sentence, shown with the limits. */
-export const ERASE_CONSENT_NOTE = 'Consent records and their notes are kept under the owner\'s (me) key; this erasure '
-  + 'does not remove them.';
+/** R26-7: the fixed disclosure sentence of an erase (plain output, and the `disclosure` field of `--json`). */
+export const ERASE_CONSENT_NOTE = 'Consent records and their notes, and the names of custom collections, are kept under '
+  + 'the owner\'s (me) system key until P-2b; this erasure does not remove them.';
 
 const RECOVERY_FORMAT = new Set([
   'Invalid recovery key format.', 'Recovery key checksum mismatch.', 'Invalid recovery key padding.',

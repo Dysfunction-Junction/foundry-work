@@ -20,7 +20,9 @@ import type { ErasedTargets, UnlockSession } from 'vault';
 import type { CommandRunner, CopyCheckpoint, FileSystemProbe } from 'vault/second-copy';
 import { checkPathOperands, SECOND_COPY_COMMANDS } from './args.ts';
 import type { CommandName, SearchFilters } from './args.ts';
-import { CliError, debugText, ERASE_CONSENT_NOTE, ERASE_LIMITS, errorLine, isRecoveryFormatError, mapError } from './errors.ts';
+import {
+  CliError, debugText, ERASE_CONSENT_NOTE, ERASE_LIMITS, errorLine, isRecoveryFormatError, mapError, usage,
+} from './errors.ts';
 import { fixedFileError, homeSystemError, isSystemError, withFixedFileErrors, withHomeSystemErrors } from './files.ts';
 
 export const PROFILE: ProfileId = 'me';
@@ -701,6 +703,10 @@ async function importCommand(ctx: Context): Promise<void> {
     ctx.request.importCollection === undefined
       ? undefined
       : profiles.assertCollectionForProfile(profile, ctx.request.importCollection);
+  // R26-6: `<profile>/system` is a reserved name. A new import into it is refused before anything is read or written.
+  if (explicitCollection !== undefined && explicitCollection === `${profile}/system`) {
+    throw usage('the collection name <profile>/system is reserved; choose another --collection');
+  }
 
   await keyed(ctx, async (session, id) => {
     // An earlier command may have stopped inside a segment seal (a pending HEAD). The read-only replay of the index
@@ -1083,6 +1089,8 @@ function printErasureState(ctx: Context, state: ErasureStateValue, limits: boole
       removedFromIndex,
       keyDestroyed: typeof keyDestroyed === 'string' || 'copiesCounted' in keyDestroyed ? keyDestroyed
         : { ...keyDestroyed, stillHolding: [...keyDestroyed.stillHolding] },
+      // R26-7: an erase (not `erase status`) also carries the disclosure sentence, as its own field.
+      ...(limits ? { disclosure: ERASE_CONSENT_NOTE } : {}),
     });
     return;
   }

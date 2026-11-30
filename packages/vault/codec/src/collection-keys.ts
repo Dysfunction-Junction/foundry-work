@@ -227,7 +227,7 @@ export const SYSTEM_COLLECTION_NAME = 'system';
  */
 export type ErasureTarget = { readonly profile: string; readonly collection?: string };
 
-export type EraseRefusal = 'owner-profile' | 'system-collection' | 'unknown-target';
+export type EraseRefusal = 'owner-profile' | 'unknown-target';
 
 /** ERASE_NOT_ALLOWED with a fixed reason (never input text). */
 export class EraseNotAllowedError extends VaultFormatError {
@@ -241,9 +241,10 @@ export class EraseNotAllowedError extends VaultFormatError {
 
 /**
  * Validate a target before any file read. A profile target `me` is refused (`owner-profile`): every erasure event lives
- * under `me`/`system`, and it must stay readable for ever or the restore rule (Architecture 5.7) breaks. A collection
- * target `<profile>/system` (or bare `system`) is refused (`system-collection`): a profile's own structure collection
- * goes only with the whole profile. A collection must start with `<profile>/` and name at least one more segment (KEY).
+ * under `me`/`system`, and it must stay readable for ever or the restore rule (Architecture 5.7) breaks. R26-6: a data
+ * collection named `<profile>/system` has its own key (the A-41 ID of its full name), separate from the profile's
+ * structural `system` key, so erasing it is allowed and never touches the structural key. A collection must start with
+ * `<profile>/` and name at least one more segment (KEY); the structural name (bare `system`) is therefore never a target.
  */
 export function assertErasable(target: unknown): asserts target is ErasureTarget {
   check(target !== null && typeof target === 'object', 'KEY');
@@ -254,9 +255,6 @@ export function assertErasable(target: unknown): asserts target is ErasureTarget
     return;
   }
   validName(collection);
-  if (collection === SYSTEM_COLLECTION_NAME || collection === `${profile}/${SYSTEM_COLLECTION_NAME}`) {
-    throw new EraseNotAllowedError('system-collection');
-  }
   check(collection.startsWith(`${profile}/`) && collection.length > profile.length + 1, 'KEY');
 }
 

@@ -268,7 +268,7 @@ function missingPositionalMessage(kind: NonNullable<CommandSpec['positional']>):
 /**
  * P-2a (A-48): the checks of an erase command that need no key, so a refused erasure reads no secret and runs no KDF.
  * `--confirm` must repeat the target exactly (usage error otherwise; the text never quotes either value). Profile `me`
- * and a `<profile>/system` collection are refused with ERASE_NOT_ALLOWED (fixed text).
+ * is refused with ERASE_NOT_ALLOWED (fixed text). R26-6: a `<profile>/system` data collection may be erased.
  */
 function checkErase(command: CommandName, operand: string | undefined, confirm: string | boolean | undefined): void {
   if (command === 'profile erase' || command === 'collection erase') {
@@ -281,9 +281,6 @@ function checkErase(command: CommandName, operand: string | undefined, confirm: 
   const isCollection = command === 'collection erase' || (command === 'erase status' && operand.includes('/'));
   if (!isCollection && operand === 'me') {
     throw new CliError('ERASE_NOT_ALLOWED', ERASE_REFUSALS['owner-profile']!);
-  }
-  if (isCollection && (operand === 'system' || /^[^/]+\/system$/u.test(operand))) {
-    throw new CliError('ERASE_NOT_ALLOWED', ERASE_REFUSALS['system-collection']!);
   }
 }
 

@@ -10,7 +10,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { syntheticEmail } from 'importers';
 import { openSqlDriver, readIndexGeneration } from 'foundry-index';
 import { decodeKeyring, decodeVaultMetadata, ensureCollectionKeys, openVaultReplay, VaultWriter } from 'vault';
-import { COLLECTION_2023, erasureHome, mailArchive, WORDS } from './erase-cli.test.mjs';
+import { ERASE_CONSENT_NOTE } from '../dist/errors.js';
+import { COLLECTION_2023, erasureHome, keyStates, mailArchive, WORDS } from './erase-cli.test.mjs';
 import { PASSPHRASE } from './helpers.mjs';
 
 const STDIN = { stdin: `${PASSPHRASE}\n` };
@@ -389,4 +390,75 @@ test('(P-2a r1 #7) a seal after step 2 is counted', async t => {
   assert.deepEqual(status.keyDestroyed, { onCopies: 2, ofCopies: 2, stillHolding: [] });
   const text = await h.run(['erase', 'status', COLLECTION_2023]);
   assert.match(text.stdout, /^Key destroyed: on 2 of 2 copies$/mu);
+});
+
+/** Write one synthetic event into a data collection `name` of `profile` (its own key, created now). */
+function writeDataEvent(home, profile, name) {
+  const vaultDir = join(home, 'vault');
+  const id = vaultIdOf(home);
+  const keyringPath = join(vaultDir, 'keyring', 'keyring.json');
+  const keyId = ensureCollectionKeys(keyringPath, id, { passphrase: PASSPHRASE }, profile, [name]).keyIds.get(name);
+  const unlocked = decodeKeyring(readFileSync(keyringPath), { passphrase: PASSPHRASE }, id);
+  try {
+    const writer = VaultWriter.open(vaultDir, unlocked);
+    try {
+      writer.appendBatch([{ type: 'event', keyId, event: {
+        ts: '2026-01-01T00:00:00Z', kind: 'test.only-marker', profile, collection: name, sensitivity: 'personal', body: {},
+      } }]);
+    } finally {
+      writer.release();
+    }
+  } finally {
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+  }
+  return keyId;
+}
+
+test('(P-2a r1 #11) collection erase me/system (a data collection) is allowed; profile list and consent list keep working', async t => {
+  const h = await erasureHome(t);
+  const dataKey = writeDataEvent(h.home, 'me', 'me/system');
+  const erased = await h.run(['collection', 'erase', 'me/system', '--confirm', 'me/system']);
+  assert.equal(erased.code, 0, erased.stderr);
+  assert.match(erased.stdout, /^Hidden: yes$/mu);
+  const keys = keyStates(h.home);
+  assert.ok(keys.includes(`${dataKey}:destroyed`), 'the data collection key is destroyed');
+  const profileList = await h.ok(['profile', 'list', '--json']);
+  assert.deepEqual(JSON.parse(profileList.stdout).profiles.map(p => p.profile).sort(), ['me', 'partner']);
+  const consentList = await h.ok(['consent', 'list', '--json']);
+  assert.ok(consentList.stdout.includes('partner'), 'the consent of partner is still listed');
+  // Erasing another profile's data collection named `<profile>/system` works the same way.
+  writeDataEvent(h.home, 'partner', 'partner/system');
+  await h.ok(['collection', 'erase', 'partner/system', '--confirm', 'partner/system']);
+  await h.ok(['profile', 'list']);
+});
+
+test('(P-2a r1 #11) a new import into <profile>/system is a usage error before anything is written', async t => {
+  const h = await erasureHome(t);
+  const before = keyStates(h.home);
+  const head = readFileSync(join(h.home, 'vault', 'HEAD.json'));
+  for (const [profile, collection] of [['partner', 'partner/system'], ['me', 'me/system']]) {
+    const result = await h.run(['import', h.archives.partner, '--profile', profile, '--collection', collection]);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /reserved.*\[USAGE\]\n$/u);
+    assert.equal(result.kdf, 0, 'refused before any key derivation');
+  }
+  assert.deepEqual(keyStates(h.home), before, 'no key created');
+  assert.deepEqual(readFileSync(join(h.home, 'vault', 'HEAD.json')), head, 'no event written');
+});
+
+test('(P-2a r1 #12) the disclosure names consent records AND custom collection names, in plain output and as a --json field', async t => {
+  const h = await erasureHome(t);
+  assert.match(ERASE_CONSENT_NOTE, /Consent records/u);
+  assert.match(ERASE_CONSENT_NOTE, /names of custom collections/u);
+  assert.match(ERASE_CONSENT_NOTE, /P-2b/u);
+  const text = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023]);
+  assert.equal(text.code, 0, text.stderr);
+  assert.ok(text.stdout.includes(ERASE_CONSENT_NOTE));
+  const json = JSON.parse((await h.ok(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json'])).stdout);
+  assert.deepEqual(Object.keys(json), ['hidden', 'removedFromIndex', 'keyDestroyed', 'disclosure']);
+  assert.equal(json.disclosure, ERASE_CONSENT_NOTE);
+  // The three states stay separate fields; erase status has no disclosure field.
+  const status = JSON.parse((await h.ok(['erase', 'status', COLLECTION_2023, '--json'])).stdout);
+  assert.deepEqual(Object.keys(status), ['hidden', 'removedFromIndex', 'keyDestroyed']);
 });

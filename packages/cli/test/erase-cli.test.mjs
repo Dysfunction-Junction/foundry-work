@@ -87,7 +87,7 @@ export function keyStates(home) {
 
 export const recoveryOf = recoveryKey => ({ recoveryKey: decodeRecoveryKey(recoveryKey) });
 
-test('P-2a CLI parse: --confirm is required and must match; me and <profile>/system are refused; 0 KDF runs; nothing echoed', async t => {
+test('P-2a CLI parse: --confirm is required and must match; me is refused; 0 KDF runs; nothing echoed', async t => {
   const dir = scratch(t);
   const { home } = await initVault(dir);
   const planted = 'PLANTED-CONFIRM-TOKEN-4417';
@@ -98,9 +98,8 @@ test('P-2a CLI parse: --confirm is required and must match; me and <profile>/sys
     [['collection', 'erase', COLLECTION_2023, '--confirm', `${COLLECTION_2023}x`], 'USAGE', 1],
     [['collection', 'erase', COLLECTION_2023], 'USAGE', 1],
     [['profile', 'erase', 'me', '--confirm', 'me'], 'ERASE_NOT_ALLOWED', 2],
-    [['collection', 'erase', 'partner/system', '--confirm', 'partner/system'], 'ERASE_NOT_ALLOWED', 2],
+    // R26-6: `<profile>/system` is no longer refused before the key (see the r1 #11 tests).
     [['erase', 'status', 'me'], 'ERASE_NOT_ALLOWED', 2],
-    [['erase', 'status', 'partner/system'], 'ERASE_NOT_ALLOWED', 2],
   ]) {
     const result = await runInline(dir, [...argv, '--vault', home, '--passphrase-stdin'], STDIN);
     assert.equal(result.code, exit, argv.join(' '));
@@ -137,8 +136,10 @@ test('P-2a CLI collection erase: three states on three lines, the limits and the
   // A rerun finds every step done and reports the same states.
   const again = await h.run(['collection', 'erase', target, '--confirm', target, '--json']);
   assert.equal(again.code, 0, again.stderr);
+  // R26-7: an erase's --json also carries the disclosure sentence as its own field; erase status keeps three.
   assert.deepEqual(JSON.parse(again.stdout), {
     hidden: true, removedFromIndex: true, keyDestroyed: { onCopies: 1, ofCopies: 1, stillHolding: [] },
+    disclosure: ERASE_CONSENT_NOTE,
   });
   const status = await h.run(['erase', 'status', target, '--json']);
   assert.equal(status.code, 0, status.stderr);
@@ -195,6 +196,7 @@ for (const point of ['after-event', 'after-keys', 'index-before-publish']) {
     assert.equal(resumed.code, 0, resumed.stderr);
     assert.deepEqual(JSON.parse(resumed.stdout), {
       hidden: true, removedFromIndex: true, keyDestroyed: { onCopies: 1, ofCopies: 1, stillHolding: [] },
+      disclosure: ERASE_CONSENT_NOTE,
     });
     // Compare with an uninterrupted run on a second home: same key-state shape, same search results.
     const other = await erasureHome(t);

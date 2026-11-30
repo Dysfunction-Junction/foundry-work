@@ -171,13 +171,14 @@ test('P-2a eraseTarget (profile): body { profile }; profile key and all its coll
   verifyVault(vault.vaultDir);
 });
 
-test('P-2a refusals: me, <profile>/system, a foreign collection and an unknown target write nothing', t => {
+test('P-2a refusals: me, a foreign collection and an unknown target write nothing', t => {
   const vault = erasureVault(t);
   const index = fakeIndex(vault);
   const before = loadVaultProfileState(vault.vaultDir, vault.credential).lastEventSeq;
   const keys = keyStates(vault);
   for (const [target, code] of [
     [{ profile: 'me' }, 'ERASE_NOT_ALLOWED'],
+    // R26-6: `partner/system` is an ordinary data collection name; this vault has none, so it is an unknown target.
     [{ profile: 'partner', collection: 'partner/system' }, 'ERASE_NOT_ALLOWED'],
     [{ profile: 'child' }, 'ERASE_NOT_ALLOWED'],
     [{ profile: 'partner', collection: 'partner/test-source/1999' }, 'ERASE_NOT_ALLOWED'],
@@ -188,6 +189,8 @@ test('P-2a refusals: me, <profile>/system, a foreign collection and an unknown t
   }
   assert.throws(() => eraseTarget(vault.vaultDir, vault.credential, { profile: 'me' }, { index }), { reason: 'owner-profile' });
   assert.throws(() => eraseTarget(vault.vaultDir, vault.credential, { profile: 'child' }, { index }), { reason: 'unknown-target' });
+  assert.throws(() => eraseTarget(vault.vaultDir, vault.credential, { profile: 'partner', collection: 'partner/system' }, { index }),
+    { reason: 'unknown-target' });
   assert.throws(() => erasureStatus(vault.vaultDir, vault.credential, { profile: 'child' }, { index }), { reason: 'unknown-target' });
   assert.equal(loadVaultProfileState(vault.vaultDir, vault.credential).lastEventSeq, before, 'no event appended');
   assert.deepEqual(keyStates(vault), keys, 'no key changed');
