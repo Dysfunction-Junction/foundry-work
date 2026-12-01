@@ -2,7 +2,7 @@ name: V-8 tester package
 on:
   push:
     branches: [pkg/v-8, main]
-    paths: ['packaging/npm/**', '.github/workflows/v8-package.yml', 'packages/**', 'package-lock.json']
+    paths: ['packaging/npm/**', '.github/workflows/v8-package.yml', 'packages/**', 'package.json', 'package-lock.json']
   workflow_dispatch:
 
 permissions:
@@ -14,9 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-2024
+          - os: windows-2025
             target: win32-x64
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             target: linux-x64
     runs-on: ${{ matrix.os }}
     permissions:
@@ -29,13 +29,13 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
-      - run: npm ci --prefix benchmarks/v0 --ignore-scripts --no-audit --no-fund
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npx --yes node-gyp@13.1.0 rebuild --release --force_build=1
-        working-directory: benchmarks/v0/node_modules/better-sqlite3-multiple-ciphers
+        working-directory: node_modules/better-sqlite3-multiple-ciphers
       - shell: bash
         run: |
           mkdir native
-          cp benchmarks/v0/node_modules/better-sqlite3-multiple-ciphers/build/Release/better_sqlite3.node native/${{ matrix.target }}.node
+          cp node_modules/better-sqlite3-multiple-ciphers/build/Release/better_sqlite3.node native/${{ matrix.target }}.node
           sha256sum native/*.node
       - uses: actions/attest@v4
         with:
@@ -52,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2024]
+        os: [ubuntu-22.04, windows-2025]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read

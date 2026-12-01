@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -55,6 +55,17 @@ try {
   renameSync(binary + '.missing', binary);
 }
 const Database = requireInstalled('better-sqlite3-multiple-ciphers');
+const indexDir = join(consumer, 'home', 'index');
+const generations = readdirSync(indexDir).filter(file => /^generation-.*\.sqlite$/.test(file));
+assert(generations.length > 0, 'Expected an encrypted index after import');
+for (const file of generations) {
+  const unkeyed = new Database(join(indexDir, file), { readonly: true });
+  try {
+    assert.throws(() => unkeyed.prepare('SELECT count(*) FROM sqlite_master').get(), { code: 'SQLITE_NOTADB' });
+  } finally {
+    unkeyed.close();
+  }
+}
 const db = new Database(':memory:');
 db.exec('CREATE VIRTUAL TABLE ft USING fts5(text); CREATE VIRTUAL TABLE rt USING rtree(id, lo, hi)');
 assert(Object.keys(requireInstalled.cache).some(path => path.endsWith(binaryName) && digest(path) === digest(binary)));

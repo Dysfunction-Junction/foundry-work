@@ -40,8 +40,16 @@ for (const file of allowed) {
     assert(Object.hasOwn(sources, name));
     source = join(sources[name], relative);
     if (relative === 'package.json') {
-      const { version, type, main, exports, license } = JSON.parse(readFileSync(source));
-      writeFileSync(destination, JSON.stringify({ name, version, type, main, exports, license }, null, 2) + '\n');
+      const { version, type, main, exports, imports, license, dependencies: declared, optionalDependencies } =
+        JSON.parse(readFileSync(source));
+      const runtime = { ...declared };
+      // node-addon-api supplies C++ headers only. Both compiled addons are already staged.
+      if (name === addon) delete runtime['node-addon-api'];
+      assert.equal(Object.keys(optionalDependencies ?? {}).length, 0, 'Review optional dependencies of ' + name);
+      for (const [dependency, required] of Object.entries(runtime)) {
+        assert.equal(dependencies[dependency], required, 'Review bundled dependency of ' + name + ': ' + dependency);
+      }
+      writeFileSync(destination, JSON.stringify({ name, version, type, main, exports, imports, license, dependencies: runtime }, null, 2) + '\n');
       continue;
     }
     if (name === addon && relative.startsWith('prebuilds/')) {
