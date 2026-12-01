@@ -1,0 +1,64 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { writeMultiPartTakeoutFolder } from 'importers';
+
+const [stagePath, binaryDir, packJson] = process.argv.slice(2);
+const stage = resolve(stagePath);
+const packed = JSON.parse(readFileSync(packJson, 'utf8'))[0];
+const expected = readFileSync('packaging/npm/allowlist.txt', 'utf8').trim().split(/\r?\n/);
+assert.deepEqual(packed.files.map(f => f.path).sort(), expected.sort());
+const consumer = mkdtempSync(join(tmpdir(), 'foundry-v8-consumer-'));
+writeFileSync(join(consumer, 'package.json'), '{"name":"v8-consumer","version":"1.0.0","private":true}');
+const win = process.platform === 'win32';
+function command(program, args, input) {
+  const result = spawnSync(program, args, { cwd: consumer, input, encoding: 'utf8', timeout: 120000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
+const installArgs = ['install', '--offline', '--install-links', '--no-fund', '--no-audit', stage];
+if (process.env.V8_NPM_CLI) {
+  command(process.execPath, [process.env.V8_NPM_CLI, ...installArgs]);
+} else if (win) {
+  command('cmd.exe', ['/d', '/c', 'npm', ...installArgs]);
+} else {
+  command('npm', installArgs);
+}
+const bin = win ? 'node_modules\\.bin\\foundry.cmd' : './node_modules/.bin/foundry';
+function cli(args, input) {
+  return win ? command('cmd.exe', ['/d', '/c', bin, ...args], input) : command(bin, args, input);
+}
+assert.match(cli(['--version']), /0\.0\.0-v8\.0/);
+const pass = 'V8 synthetic fixture only\n';
+cli(['init', '--vault', 'home', '--passphrase-stdin'], pass);
+await writeMultiPartTakeoutFolder(join(consumer, 'takeout'), { contactsCount: 5, calendarEvents: 4, mailMessages: 6 });
+assert(JSON.parse(cli(['import', 'takeout', '--vault', 'home', '--passphrase-stdin', '--json'], pass)).itemsAdded > 0);
+assert(JSON.parse(cli(['search', 'Synthetic', '--vault', 'home', '--passphrase-stdin', '--json'], pass)).results.length > 0);
+cli(['vault', 'verify', '--vault', 'home']);
+const installed = join(consumer, 'node_modules/foundry-v8-testers');
+const requireInstalled = createRequire(join(installed, 'package.json'));
+const binaryName = process.platform + '-x64.node';
+const binary = join(installed, 'node_modules/better-sqlite3-multiple-ciphers/prebuilds', binaryName);
+const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+assert.equal(digest(binary), digest(join(binaryDir, binaryName)));
+renameSync(binary, binary + '.missing');
+try {
+  const missing = spawnSync(process.execPath, ['-e', "new (require('better-sqlite3-multiple-ciphers'))(':memory:')"], { cwd: installed });
+  assert.notEqual(missing.status, 0);
+  assert.match(String(missing.stderr), /binding|prebuild|MODULE_NOT_FOUND/i);
+} finally {
+  renameSync(binary + '.missing', binary);
+}
+const Database = requireInstalled('better-sqlite3-multiple-ciphers');
+const db = new Database(':memory:');
+db.exec('CREATE VIRTUAL TABLE ft USING fts5(text); CREATE VIRTUAL TABLE rt USING rtree(id, lo, hi)');
+assert(Object.keys(requireInstalled.cache).some(path => path.endsWith(binaryName) && digest(path) === digest(binary)));
+db.close();
+console.log(JSON.stringify({ node: process.version, abi: process.versions.modules, platform: process.platform,
+  arch: process.arch, glibc: process.report.getReport().header.glibcVersionRuntime, files: packed.files.length,
+  sha256: digest(join(binaryDir, binaryName)) }));
