@@ -1,0 +1,9 @@
+# V-8 npm package allowlist
+# This file lists the explicit set of files to include in the npm package
+
+packages/cli/bin/foundry.mjs
+packages/index/dist/index.js
+packages/vault/dist/index.js
+packages/facts-ledger/dist/cli.js
+MIT-LICENSE
+NOTICES

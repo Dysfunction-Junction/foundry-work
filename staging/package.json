@@ -1,0 +1,17 @@
+{
+  "name": "foundry-v8-testers",
+  "version": "0.0.0-v8.0",
+  "private": true,
+  "type": "module",
+  "description": "V-8 early npm package for testers",
+  "main": "foundry.mjs",
+  "bin": {
+    "foundry": "bin/foundry.mjs"
+  },
+  "scripts": {
+    "test": "echo \"No tests in V-8 package\""
+  },
+  "license": "MIT",
+  "bundleDependencies": false,
+  "dependencies": {}
+}
