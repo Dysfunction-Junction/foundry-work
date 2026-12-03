@@ -3,10 +3,11 @@
 // The bytes are read as Latin-1 (8-bit strings) and as UTF-16LE at both byte alignments (wide strings).
 import { readFileSync } from 'node:fs';
 
-const PATTERNS = [/[A-Za-z]:\\/g, /\/home\//g, /\/runner\//g, /D:\\a\\/g, /\/__w\//g];
+// Windows accepts both separators and either drive-letter case, so the strict runner prefix matches all spellings.
+const PATTERNS = [/[A-Za-z]:[\\/]/g, /\/home\//g, /\/runner\//g, /[Dd]:[\\/]a[\\/]/g, /\/__w\//g];
 // Three bytes such as `A:\` also occur by chance in machine code. A drive-letter match counts as a path when at
 // least 8 printable characters follow it; shorter matches are listed as ignored, so a reviewer can see them.
-const DRIVE = /[A-Za-z]:\\/.source;
+const DRIVE = /[A-Za-z]:[\\/]/.source;
 const PATH_TAIL = /^[\x20-\x7e]{8}/;
 const printable = text => text.replace(/[^\x20-\x7e]/g, '.');
 let found = 0;
