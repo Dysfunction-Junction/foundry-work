@@ -22,9 +22,8 @@ import {
   MAIL_SOURCE_ID,
   mailImporter,
   openArchive,
-  syntheticEmail,
-  writeZipArchive,
 } from '../dist/index.js';
+import { syntheticEmail, writeZipArchive } from '../dist/fixtures/generators.js';
 
 const LIMIT = 2048;
 

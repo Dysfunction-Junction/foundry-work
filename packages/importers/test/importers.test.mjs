@@ -12,9 +12,6 @@ import {
   contactsDeriver,
   contactsImporter,
   defaultCollectionName,
-  generateSyntheticIcalendar,
-  generateSyntheticMbox,
-  generateSyntheticVcards,
   isMboxSeparatorLine,
   ItemSkipError,
   mailDeriver,
@@ -23,8 +20,13 @@ import {
   parseContentLine,
   parseIcalendar,
   parseVcard,
-  syntheticEmail,
 } from '../dist/index.js';
+import {
+  generateSyntheticIcalendar,
+  generateSyntheticMbox,
+  generateSyntheticVcards,
+  syntheticEmail,
+} from '../dist/fixtures/generators.js';
 
 async function streamToBuffer(stream) {
   const chunks = [];

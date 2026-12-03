@@ -7,7 +7,7 @@
   "engines": {
     "node": "24.22.3"
   },
-  "exports": "./dist/index.js",
+  "exports": { ".": "./dist/index.js", "./fixtures": "./dist/fixtures/generators.js" },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",

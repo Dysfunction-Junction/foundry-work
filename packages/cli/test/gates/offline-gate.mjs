@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { writeMultiPartTakeoutFolder } from 'importers';
+import { writeMultiPartTakeoutFolder } from 'importers/fixtures';
 import { BIN, cleanChildEnv, cleanupDir } from './peak-rss.mjs';
 
 const PRELOAD_URL = pathToFileURL(fileURLToPath(new URL('./offline-preload.mjs', import.meta.url))).href;

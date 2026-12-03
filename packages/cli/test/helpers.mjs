@@ -6,7 +6,7 @@ import { chmodSync, closeSync, existsSync, mkdtempDisposableSync, openSync, read
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writeMultiPartTakeoutFolder } from 'importers';
+import { writeMultiPartTakeoutFolder } from 'importers/fixtures';
 import { runCli } from '../dist/cli.js';
 import { getKdfCallCountForTest, resetKdfCallCountForTest } from '../../vault/codec/dist/keyring.js';
 
