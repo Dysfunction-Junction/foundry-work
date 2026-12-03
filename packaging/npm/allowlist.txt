@@ -54,6 +54,7 @@ node_modules/foundry-profiles/dist/errors.js
 node_modules/foundry-profiles/dist/index.js
 node_modules/foundry-profiles/dist/policy-registry.js
 node_modules/foundry-profiles/dist/prompt-policy.js
+node_modules/foundry-profiles/dist/redaction.js
 node_modules/foundry-profiles/dist/sensitivity.js
 node_modules/foundry-profiles/dist/store.js
 node_modules/foundry-profiles/dist/types.js
