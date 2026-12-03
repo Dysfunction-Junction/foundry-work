@@ -49,6 +49,7 @@ node_modules/foundry-index/dist/store.js
 node_modules/foundry-index/dist/text.js
 node_modules/foundry-index/package.json
 node_modules/foundry-profiles/dist/default-collection.js
+node_modules/foundry-profiles/dist/erasure.js
 node_modules/foundry-profiles/dist/errors.js
 node_modules/foundry-profiles/dist/index.js
 node_modules/foundry-profiles/dist/policy-registry.js
@@ -57,6 +58,7 @@ node_modules/foundry-profiles/dist/sensitivity.js
 node_modules/foundry-profiles/dist/store.js
 node_modules/foundry-profiles/dist/types.js
 node_modules/foundry-profiles/dist/validation.js
+node_modules/foundry-profiles/dist/withdrawn.js
 node_modules/foundry-profiles/package.json
 node_modules/importers/dist/archive/errors.js
 node_modules/importers/dist/archive/multipart.js
