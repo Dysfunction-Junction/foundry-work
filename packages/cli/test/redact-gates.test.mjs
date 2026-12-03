@@ -13,7 +13,7 @@ import { tombstoneDigest } from 'importers';
 import { syntheticEmail, writeZipArchive } from 'importers/fixtures';
 import { decodeKeyring, decodeVaultMetadata, openVaultReplay, tombstoneKey, VaultWriter } from 'vault';
 import { loadProjection } from '../dist/derive.js';
-import { REDACT_LIMITS, REDACT_REFUSALS } from '../dist/errors.js';
+import { REDACT_LIMITS, REDACT_MIXED_LIMIT, REDACT_RECORD_LIMITS, REDACT_REFUSALS, redactLimitsFor } from '../dist/errors.js';
 import { keyStates } from './erase-cli.test.mjs';
 import { filesUnder } from './erase-gates.test.mjs';
 import { initVault, makeWritableTree, PASSPHRASE, runInline, scratch } from './helpers.mjs';
@@ -434,6 +434,13 @@ test('P-2b gate 7: after erasing partner, its consent record and custom binding 
   const out = JSON.parse((await h.ok([...redactArgv(seqs), '--json'])).stdout);
   assert.deepEqual(out.redactions.map(r => [r.seq, r.hidden, r.removedFromIndex, r.keyDestroyed, r.itemsHidden]),
     [[consentSeq, true, true, 'not-yet', 0], [bindingSeq, true, true, 'not-yet', 0]]);
+  // R31-10: record targets get their own fixed disclosure; no byte-based re-import refusal is promised (both formats).
+  assert.deepEqual(out.limits, REDACT_RECORD_LIMITS.slice(1));
+  assert.equal(JSON.stringify(out.limits).includes('tombstone'), false);
+  const recordText = await h.ok(redactArgv(seqs));
+  assert.ok(recordText.stdout.includes(REDACT_RECORD_LIMITS.join('\n')));
+  assert.equal(recordText.stdout.includes(REDACT_LIMITS[2]), false, 'no promise that the same bytes are refused');
+  assert.equal(recordText.stdout.includes('tombstone'), false);
   const redactions = vaultRecords(vaultDir).events.filter(e => e.kind === 'redaction.applied');
   assert.deepEqual(redactions.map(e => e.body), [{ target_ref: consentSeq }, { target_ref: bindingSeq }], 'the pinned case (ii) body');
   const stateAfter = loadVaultProfileState(vaultDir, credential);
@@ -724,4 +731,11 @@ test('R31-7: a 256-target batch of identical bytes counts each hidden item once'
   assert.ok(out.redactions.every(r => r.hidden === true && r.removedFromIndex === true && r.itemsHidden === 256));
   assert.equal(out.itemsHiddenTotal, 256, 'each matching event counted once for the whole batch');
   assert.equal(JSON.parse((await h.ok(['search', 'trevalquine', '--json'])).stdout).results.length, 0);
+});
+
+test('R31-10: the redaction disclosure follows the target kinds (items, records, or both)', () => {
+  assert.deepEqual(redactLimitsFor(['item']), REDACT_LIMITS);
+  assert.deepEqual(redactLimitsFor(['record', 'record']), REDACT_RECORD_LIMITS);
+  assert.deepEqual(redactLimitsFor(['record', 'item']), [...REDACT_LIMITS, REDACT_MIXED_LIMIT]);
+  assert.ok(REDACT_RECORD_LIMITS.every(line => !/refused at every later import|tombstone/u.test(line)));
 });

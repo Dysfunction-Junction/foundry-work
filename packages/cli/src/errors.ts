@@ -164,6 +164,31 @@ export const REDACT_LIMITS: readonly string[] = [
   '3. Items with exactly the same bytes anywhere in the vault are hidden too (a tombstone matches bytes, not paths).',
 ];
 
+/**
+ * R31-10 (A-49): the fixed limits of a redaction whose targets are only consent records or collection bindings. Their
+ * redaction carries no tombstone, so it promises no refusal of bytes at a later import.
+ */
+export const REDACT_RECORD_LIMITS: readonly string[] = [
+  'Limits of this redaction:',
+  '1. The record is hidden now: it is gone from the replayed profile state, the consent listings and the collection'
+    + ' list, and the index was rebuilt. The encrypted record stays in the vault, and in every second copy, until'
+    + ' `foundry vault rekey` (P-2c).',
+  '2. A consent record or a collection name has no bytes to match: this redaction refuses nothing at a later import.',
+];
+
+/** R31-10: the extra line when one batch redacts items AND consent records or bindings (after `REDACT_LIMITS`). */
+export const REDACT_MIXED_LIMIT = '4. The consent records and collection names in this batch carry no tombstone: for'
+  + ' them nothing is refused at a later import; their encrypted records stay in the vault until `foundry vault rekey`'
+  + ' (P-2c).';
+
+/** R31-10: the limits for a batch, by its target kinds: item text only for items, record text only for records. */
+export function redactLimitsFor(targets: readonly ('item' | 'record')[]): readonly string[] {
+  const items = targets.includes('item');
+  const records = targets.includes('record');
+  if (!items) return REDACT_RECORD_LIMITS;
+  return records ? [...REDACT_LIMITS, REDACT_MIXED_LIMIT] : REDACT_LIMITS;
+}
+
 /** P-2a: ERASED outside an import (an erased profile or collection cannot be added or written to again). */
 const ERASED_TARGET_MESSAGE = 'this profile or collection was erased; it cannot be added again';
 

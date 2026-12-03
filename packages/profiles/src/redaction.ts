@@ -59,6 +59,11 @@ export const KEY_DESTROYED_NOT_YET: KeyDestroyedNotYet = 'not-yet';
 export interface RedactionState {
   /** The target event's sequence. */
   readonly seq: number;
+  /**
+   * R31-10: `item` for an imported item (its redaction carries a tombstone, so its bytes are refused at later imports),
+   * `record` for a consent record or a collection binding (no bytes to match, no tombstone).
+   */
+  readonly target: 'item' | 'record';
   /** Step 1: a `redaction.applied` event names the target. */
   readonly hidden: boolean | RecoveryNeeded;
   /** Step 3: the published index generation covers the redaction and the old generation key is destroyed. */
@@ -139,6 +144,8 @@ interface Target {
   readonly blob: { readonly keyId: string; readonly blobId: string } | undefined;
   /** False for a target whose original cannot be read any more (its key is destroyed): no count. */
   readonly countable: boolean;
+  /** R31-10: an imported item (or an event under a destroyed key, which only an item can be redacted as) or a record. */
+  readonly target: 'item' | 'record';
 }
 
 interface Analysis {
@@ -339,7 +346,8 @@ function analyse(
       const item = event !== 'skipped' && event.kind === 'item.imported' ? blobOf(event) : undefined;
       // F1: status reads the blob of an item not redacted itself too, to find a redaction whose tombstone hides it.
       const blob = item;
-      targets.push({ seq, redactedBy, blob, countable: event !== 'skipped' });
+      const target = event === 'skipped' || event.kind === 'item.imported' ? 'item' : 'record';
+      targets.push({ seq, redactedBy, blob, countable: event !== 'skipped', target });
     }
     // R31-4: the read-only pre-check stops here (no original is decrypted).
     if (eligibilityOnly) return { targets, tombstones: new Map(), sameBytes: new Map(), shared: new Map() };
@@ -392,7 +400,8 @@ function stateOf(
   const removedFromIndex = !hidden ? false
     : generation === RECOVERY_NEEDED ? RECOVERY_NEEDED : generationCovers(unlocked, generation, eventSeq);
   return {
-    seq: target.seq, hidden, removedFromIndex, keyDestroyed: KEY_DESTROYED_NOT_YET, eventSeq: eventSeq ?? null,
+    seq: target.seq, target: target.target, hidden, removedFromIndex, keyDestroyed: KEY_DESTROYED_NOT_YET,
+    eventSeq: eventSeq ?? null,
     sameBytesAs: target.redactedBy === undefined && hidden ? analysis.shared.get(target.seq)?.target ?? null : null,
     itemsHidden: itemsHiddenOf(target, analysis, hidden),
   };
@@ -481,7 +490,7 @@ export function redactionStatus(
   return withSession(keyringPath, vaultId, credential, session => {
     if (vaultNeedsRecovery(root)) {
       return {
-        seq: target!, hidden: RECOVERY_NEEDED, removedFromIndex: RECOVERY_NEEDED, keyDestroyed: KEY_DESTROYED_NOT_YET,
+        seq: target!, target: 'item', hidden: RECOVERY_NEEDED, removedFromIndex: RECOVERY_NEEDED, keyDestroyed: KEY_DESTROYED_NOT_YET,
         eventSeq: null, sameBytesAs: null, itemsHidden: null,
       };
     }

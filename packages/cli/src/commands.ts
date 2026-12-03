@@ -22,7 +22,7 @@ import { checkPathOperands, SECOND_COPY_COMMANDS } from './args.ts';
 import type { CommandName, SearchFilters } from './args.ts';
 import {
   CliError, debugText, ERASE_CONSENT_NOTE, ERASE_LIMITS, errorLine, IMPORT_REFUSED_REDACTED_TEXT, isRecoveryFormatError,
-  mapError, REDACT_LIMITS, usage,
+  mapError, redactLimitsFor, usage,
 } from './errors.ts';
 import { fixedFileError, homeSystemError, isSystemError, withFixedFileErrors, withHomeSystemErrors } from './files.ts';
 
@@ -1264,16 +1264,18 @@ async function redactCommand(ctx: Context): Promise<void> {
       },
       ...(checkpoint === undefined ? {} : { checkpoint }),
     });
+    // R31-10: the disclosure follows the target kinds (byte refusal is promised only for item targets).
+    const limits = redactLimitsFor(result.redactions.map(state => state.target));
     if (ctx.request.json) {
       ctx.out({
         redactions: result.redactions.map(redactionJson), itemsHiddenTotal: result.itemsHiddenTotal,
-        limits: REDACT_LIMITS.slice(1),
+        limits: limits.slice(1),
       });
       return;
     }
     ctx.out(result.redactions.map(redactionLines).join('')
       + `Items hidden in total: ${itemsHiddenText(result.itemsHiddenTotal)}\n`
-      + `\n${REDACT_LIMITS.join('\n')}\n`);
+      + `\n${limits.join('\n')}\n`);
   });
 }
 
