@@ -30,13 +30,23 @@ jobs:
           node-version-file: package.json
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npx --yes node-gyp@13.1.0 rebuild --release --force_build=1
+      - if: runner.os == 'Linux'
+        run: npx --yes node-gyp@13.1.0 rebuild --release --force_build=1
         working-directory: node_modules/better-sqlite3-multiple-ciphers
+      - if: runner.os == 'Windows'
+        run: npx --yes node-gyp@13.1.0 rebuild --release --force_build=1
+        working-directory: node_modules/better-sqlite3-multiple-ciphers
+        env:
+          # link.exe reads LINK from the environment. The CodeView record then names only the PDB file, not its build path.
+          LINK: /PDBALTPATH:%_PDB%
       - shell: bash
         run: |
           mkdir native
           cp node_modules/better-sqlite3-multiple-ciphers/build/Release/better_sqlite3.node native/${{ matrix.target }}.node
-          sha256sum native/*.node
+      - name: Fail on absolute build paths in the addon
+        run: node packaging/npm/scan-paths.mjs native/${{ matrix.target }}.node
+      - shell: bash
+        run: sha256sum native/*.node
       - uses: actions/attest@v4
         with:
           subject-path: native/*.node
