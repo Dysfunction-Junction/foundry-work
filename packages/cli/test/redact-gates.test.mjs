@@ -162,6 +162,16 @@ test('P-2b gate 1: redacting one item hides it, the other item of the collection
   assert.match(again.stdout, /^Items hidden in total: 1$/mu);
   assert.ok(again.stdout.includes(REDACT_LIMITS.join('\n')));
   assert.doesNotMatch(again.stdout, /\bdeleted\b/iu);
+
+  // R31-8: a SEPARATE fixture interrupted after step 1 (the event is durable, step 3 never ran). Search right away
+  // (which may itself rebuild the index; only visibility is asserted) already hides the item and keeps the other one.
+  const cut = await redactionHome(t);
+  const cutSeq = await cut.seqOf(WORDS.gone);
+  const hooks = { redactCheckpoint: at => { if (at === 'after-event') throw new Error('TEST ONLY crash after step 1'); } };
+  const crashed = await cut.run(redactArgv([cutSeq]), { ...STDIN, hooks });
+  assert.notEqual(crashed.code, 0);
+  assert.equal((await cut.hits(WORDS.gone)).length, 0, 'search between step 1 and step 3 does not show the item');
+  assert.equal((await cut.hits(WORDS.kept)).length, 1);
 });
 
 test('P-2b gate 2: re-import of redacted bytes is refused for (a) the same archive, (b) a renamed path, (c) a different collection', async t => {
@@ -453,11 +463,33 @@ test('P-2b gate 7: after erasing partner, its consent record and custom binding 
   assert.ok(live.stderr.includes(REDACT_REFUSALS['subject-not-erased']));
 });
 
+/** R31-8: the visible and recorded state of a redaction home, without vault-specific bytes (keys, tombstones). */
+async function finalState(h, seq) {
+  const vaultDir = join(h.home, 'vault');
+  const { events } = vaultRecords(vaultDir);
+  const { staged, retiring, lastSeq } = readIndexGeneration(join(h.home, 'index'), vaultIdOf(vaultDir));
+  return {
+    gone: (await h.hits(WORDS.gone)).map(hit => hit.eventSeq),
+    kept: (await h.hits(WORDS.kept)).map(hit => hit.eventSeq),
+    status: JSON.parse((await h.ok(['redact', 'status', String(seq), '--json'])).stdout),
+    kinds: events.map(e => e.kind),
+    redactions: events.filter(e => e.kind === 'redaction.applied')
+      .map(e => ({ seq: e.seq, keys: Object.keys(e.body).sort(), target: e.body.target_ref })),
+    generation: { staged, retiring, lastSeq },
+  };
+}
+
 test('P-2b gate 8: a crash after step 1 (and inside the rebuild) resumes on the next run; a further run is a no-op', async t => {
+  // R31-8: an uninterrupted control fixture gives the final state every resumed run must reach.
+  const control = await redactionHome(t);
+  const controlSeq = await control.seqOf(WORDS.gone);
+  await control.ok(redactArgv([controlSeq]));
+  const expected = await finalState(control, controlSeq);
   for (const point of ['after-event', 'index-before-publish']) {
     const h = await redactionHome(t);
     const vaultDir = join(h.home, 'vault');
     const seq = await h.seqOf(WORDS.gone);
+    assert.equal(seq, controlSeq, 'the same synthetic history gives the same sequence numbers');
     const hooks = { redactCheckpoint: at => { if (at === point) throw new Error(`TEST ONLY crash at ${at}`); } };
     const crashed = await h.run(redactArgv([seq]), { ...STDIN, hooks });
     assert.notEqual(crashed.code, 0, `${point}: the command stops`);
@@ -469,7 +501,7 @@ test('P-2b gate 8: a crash after step 1 (and inside the rebuild) resumes on the 
     assert.deepEqual([resumed.redactions[0].hidden, resumed.redactions[0].removedFromIndex], [true, true]);
     assert.equal(lastEvent(vaultDir), afterCrash, `${point}: the resume appends no second redaction event`);
     assert.equal(vaultRecords(vaultDir).events.filter(e => e.kind === 'redaction.applied').length, 1);
-    assert.equal((await h.hits(WORDS.gone)).length, 0);
+    assert.deepEqual(await finalState(h, seq), expected, `${point}: the resumed state equals the uninterrupted control`);
     const snapshot = vaultSnapshot(vaultDir);
     const generation = readIndexGeneration(join(h.home, 'index'), vaultIdOf(vaultDir)).active;
     await h.ok(redactArgv([seq]));
