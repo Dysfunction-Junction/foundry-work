@@ -136,6 +136,33 @@ export const ERASE_REFUSALS: Readonly<Record<string, string>> = {
   'unknown-target': 'nothing to erase: the vault holds no such profile or collection, and no erasure of it',
 };
 
+/** P-2b (A-49): REDACT_NOT_ALLOWED, one fixed text per fixed reason. A refused batch writes nothing. */
+export const REDACT_REFUSALS: Readonly<Record<string, string>> = {
+  'unknown-seq': 'nothing to redact: the vault holds no event with that sequence number; nothing was changed',
+  'withdrawal-event': 'an erasure, consent withdrawal or redaction record cannot be redacted (that could undo it); '
+    + 'nothing was changed',
+  'key-destroyed': 'that item is already erased (its key is destroyed, or its profile or collection was erased); '
+    + 'nothing was changed',
+  'subject-not-erased': 'a consent record or a custom collection name can be redacted only after its profile or '
+    + 'collection is erased; nothing was changed',
+  'not-redactable': 'only an imported item, or the consent record or custom collection name of an erased profile or '
+    + 'collection, can be redacted; nothing was changed',
+};
+
+/**
+ * P-2b (A-49): the fixed limits of a redaction (Architecture 5.7 "Erase one item" and "Tombstones"), printed after
+ * every `foundry redact` and given as the `limits` field of its `--json`.
+ */
+export const REDACT_LIMITS: readonly string[] = [
+  'Limits of this redaction:',
+  '1. The item is hidden now and removed from the index. The encrypted original stays in the vault, and in every'
+    + ' second copy, until `foundry vault rekey` (P-2c) re-encrypts the rest of its collection and destroys the old key.',
+  '2. The redaction keeps a keyed fingerprint (tombstone) of the original bytes, so the same bytes are refused at every'
+    + ' later import, under any file name or collection. The trade: the vault\'s owner can later confirm that a given'
+    + ' file was once redacted.',
+  '3. Items with exactly the same bytes anywhere in the vault are hidden too (a tombstone matches bytes, not paths).',
+];
+
 /** P-2a: ERASED outside an import (an erased profile or collection cannot be added or written to again). */
 const ERASED_TARGET_MESSAGE = 'this profile or collection was erased; it cannot be added again';
 
@@ -196,6 +223,14 @@ export function mapError(
       };
     }
     return { code: error.code, message: VAULT_MESSAGES[error.code] ?? 'the vault reported an error', exit: 2 };
+  }
+  if (named(error, 'RedactNotAllowedError')) {
+    const reason = (error as { reason?: unknown }).reason;
+    return {
+      code: 'REDACT_NOT_ALLOWED',
+      message: (typeof reason === 'string' ? REDACT_REFUSALS[reason] : undefined) ?? 'this redaction is not allowed',
+      exit: 2,
+    };
   }
   if (named(error, 'IndexError') || named(error, 'OutdatedSchemaError')) {
     return { code: error.code, message: INDEX_MESSAGES[error.code] ?? 'the index reported an error', exit: 2 };

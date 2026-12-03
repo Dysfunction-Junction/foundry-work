@@ -22,7 +22,7 @@ import { checkPathOperands, SECOND_COPY_COMMANDS } from './args.ts';
 import type { CommandName, SearchFilters } from './args.ts';
 import {
   CliError, debugText, ERASE_CONSENT_NOTE, ERASE_LIMITS, errorLine, IMPORT_REFUSED_REDACTED_TEXT, isRecoveryFormatError,
-  mapError, usage,
+  mapError, REDACT_LIMITS, usage,
 } from './errors.ts';
 import { fixedFileError, homeSystemError, isSystemError, withFixedFileErrors, withHomeSystemErrors } from './files.ts';
 
@@ -70,6 +70,8 @@ export interface CommandRequest {
   anchor?: string;
   /** P-2a `erase status`: a profile or a `<profile>/<name>` collection. */
   eraseSubject?: string;
+  /** P-2b `redact` / `redact status`: event sequence numbers (validated by the argument parser). */
+  redactSeqs?: number[];
   /** Keyed commands: which secret unlocks the vault. */
   credential?: 'passphrase' | 'recovery';
   /**
@@ -143,6 +145,11 @@ export interface TestHooks {
    * `after-keys` (step 2 durable) and `index-before-publish` (inside the step-3 rebuild, before its publish).
    */
   eraseCheckpoint?: (point: 'after-event' | 'before-keys' | 'after-keys' | 'index-before-publish') => void;
+  /**
+   * P-2b, inline only: a crash point of `foundry redact`. `after-event` (step 1 durable) and `index-before-publish`
+   * (inside the step-3 rebuild, before its publish).
+   */
+  redactCheckpoint?: (point: 'after-event' | 'index-before-publish') => void;
   /**
    * R26-2, inline only: the copy-register read/replay of `profile erase` / `collection erase` / `erase status` fails.
    * `true` throws a `VaultFormatError` (the existing fault); an Error object is thrown as-is (R27-2: a hook that
@@ -393,7 +400,8 @@ async function search(ctx: Context): Promise<void> {
     }));
     if (ctx.request.json) ctx.out({ results });
     else if (results.length === 0) ctx.out('No results.\n');
-    else ctx.out(results.map(r => `${r.date}  ${r.source}  ${r.snippet}\n`).join(''));
+    // A-49: each line names its event sequence number, so a redaction target can be picked without --json.
+    else ctx.out(results.map(r => `${r.date}  ${r.source}  event ${r.eventSeq}  ${r.snippet}\n`).join(''));
   });
 }
 
@@ -1188,6 +1196,101 @@ async function eraseStatusCommand(ctx: Context): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// P-2b: erase one item by redaction (Architecture 5.7, A-49). Three states per target on three lines (text) or three
+// fields (`--json`), never one word; the key state is the fixed "not yet" until `foundry vault rekey` (P-2c). A
+// redaction never reads the second-copy register: no key is destroyed, so there is nothing to count.
+
+interface RedactionStateValue {
+  seq: number;
+  hidden: boolean | RecoveryValue;
+  removedFromIndex: boolean | RecoveryValue;
+  keyDestroyed: 'not-yet';
+  itemsHidden: number | null;
+}
+
+const REDACT_RECOVERY_TEXT = 'recovery needed (run the same redact again to finish it)';
+const KEY_NOT_YET_TEXT = 'not yet (the encrypted original stays in the vault until `foundry vault rekey`, P-2c)';
+
+function redactYesNo(value: boolean | RecoveryValue): string {
+  return value === 'recovery-needed' ? REDACT_RECOVERY_TEXT : value ? 'yes' : 'no';
+}
+
+function itemsHiddenText(count: number | null): string {
+  return count === null ? 'not counted (the original can no longer be read)' : String(count);
+}
+
+/** The three state fields of one target (`--json`), plus its sequence and count. */
+function redactionJson(state: RedactionStateValue) {
+  return {
+    seq: state.seq, hidden: state.hidden, removedFromIndex: state.removedFromIndex, keyDestroyed: state.keyDestroyed,
+    itemsHidden: state.itemsHidden,
+  };
+}
+
+function redactionLines(state: RedactionStateValue): string {
+  return `Event ${state.seq}:\n`
+    + `  Hidden: ${redactYesNo(state.hidden)}\n`
+    + `  Removed from the index: ${redactYesNo(state.removedFromIndex)}\n`
+    + `  Key destroyed: ${KEY_NOT_YET_TEXT}\n`
+    + `  Items hidden: ${itemsHiddenText(state.itemsHidden)}\n`;
+}
+
+async function redactCommand(ctx: Context): Promise<void> {
+  const seqs = ctx.request.redactSeqs;
+  if (seqs === undefined || seqs.length === 0) throw usage('give one or more event sequence numbers');
+  const profiles = await import('foundry-profiles');
+  const index = await import('foundry-index');
+  await keyed(ctx, async (session, id) => {
+    const options = await indexOptions(ctx, session);
+    const checkpoint = ctx.hooks.redactCheckpoint;
+    const base = options.projection ?? {};
+    const rebuildOptions: IndexStoreOptions = checkpoint === undefined ? options : {
+      ...options,
+      projection: { ...base, checkpoint: (phase, position) => {
+        base.checkpoint?.(phase, position);
+        checkpoint('index-before-publish');
+      } },
+    };
+    stall(ctx.hooks);
+    // A fresh credential was just read (never a key cache). The vault writer recovers inside step 1, the index writer
+    // inside step 3.
+    const result = profiles.redactEvents(ctx.paths.vault, { session }, seqs, {
+      index: {
+        generation: () => index.readIndexGeneration(ctx.paths.index, id),
+        ensure: isCurrent => index.rebuildIndexUnlessCurrent(rebuildOptions, isCurrent),
+      },
+      ...(checkpoint === undefined ? {} : { checkpoint }),
+    });
+    if (ctx.request.json) {
+      ctx.out({
+        redactions: result.redactions.map(redactionJson), itemsHiddenTotal: result.itemsHiddenTotal,
+        limits: REDACT_LIMITS.slice(1),
+      });
+      return;
+    }
+    ctx.out(result.redactions.map(redactionLines).join('')
+      + `Items hidden in total: ${itemsHiddenText(result.itemsHiddenTotal)}\n`
+      + `\n${REDACT_LIMITS.join('\n')}\n`);
+  });
+}
+
+/** Read-only: no writer is opened; a state that needs the vault writer's recovery prints "recovery needed". */
+async function redactStatusCommand(ctx: Context): Promise<void> {
+  const seq = ctx.request.redactSeqs?.[0];
+  if (seq === undefined) throw usage('give one event sequence number');
+  const profiles = await import('foundry-profiles');
+  const index = await import('foundry-index');
+  await keyed(ctx, async (session, id) => {
+    stall(ctx.hooks);
+    const state = profiles.redactionStatus(ctx.paths.vault, { session }, seq, {
+      index: { generation: () => index.readIndexGeneration(ctx.paths.index, id) },
+    });
+    if (ctx.request.json) ctx.out(redactionJson(state));
+    else ctx.out(redactionLines(state));
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // P-3: Mode B second copy, write-once export and reminders (Architecture 8.1, A-44).
 // Output never echoes the drive path or the home path (either could hold a pasted secret).
 
@@ -1845,6 +1948,8 @@ const BODIES: Readonly<Record<CommandName, (ctx: Context) => Promise<void>>> = {
   'profile erase': eraseCommand,
   'collection erase': eraseCommand,
   'erase status': eraseStatusCommand,
+  'redact': redactCommand,
+  'redact status': redactStatusCommand,
 };
 
 /** The P-3 path operands as typed and as resolved, for removal from `--debug` text (finding 16). */

@@ -26,6 +26,9 @@ export type CommandName =
   | 'profile erase'
   | 'collection erase'
   | 'erase status'
+  // P-2b: erase one item (or an erased subject's consent record or binding) by redaction (Architecture 5.7, A-49).
+  | 'redact'
+  | 'redact status'
   // P-3: Mode B second copy, write-once export and reminders (Architecture 8.1, A-44).
   | 'vault copy init'
   | 'vault seal'
@@ -59,6 +62,9 @@ export const DEFAULT_TIMEOUTS: Readonly<Record<CommandName, number>> = {
   'profile erase': 21600,
   'collection erase': 21600,
   'erase status': 120,
+  // A redaction ends with a full index rebuild (step 3); its status reads the events and the original once.
+  'redact': 21600,
+  'redact status': 3600,
   'vault verify': 3600,
   'import': 21600,
   'index rebuild': 21600,
@@ -78,8 +84,11 @@ export const MAX_TIMEOUT_SECONDS = 604800;
 
 interface CommandSpec {
   words: number;
-  /** `subject`: `erase status` takes a profile or a `<profile>/<name>` collection. */
-  positional?: 'path' | 'query' | 'profile' | 'collection' | 'target' | 'output' | 'subject';
+  /**
+   * `subject`: `erase status` takes a profile or a `<profile>/<name>` collection. `seqs`: `redact` takes one or more
+   * event sequence numbers; `seq`: `redact status` takes one.
+   */
+  positional?: 'path' | 'query' | 'profile' | 'collection' | 'target' | 'output' | 'subject' | 'seqs' | 'seq';
   options: readonly string[];
   keyed: boolean;
 }
@@ -109,6 +118,9 @@ const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   'collection erase': { words: 2, positional: 'collection', options: [...COMMON, ...CREDENTIAL, 'json', 'confirm'], keyed: true },
   // Keyed: the erasure event and the profile labels are encrypted (A-48).
   'erase status': { words: 2, positional: 'subject', options: [...COMMON, ...CREDENTIAL, 'json'], keyed: true },
+  // Keyed: the events are encrypted, and a redaction reads the original to compute its tombstone (A-49).
+  'redact': { words: 1, positional: 'seqs', options: [...COMMON, ...CREDENTIAL, 'json', 'confirm'], keyed: true },
+  'redact status': { words: 2, positional: 'seq', options: [...COMMON, ...CREDENTIAL, 'json'], keyed: true },
   // Keyed since fix round 1 (R18-2): it appends a `copy.registered` event before it writes the register.
   'vault copy init': { words: 3, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'label', 'adopt'], keyed: true },
   'vault seal': { words: 2, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'copy', 'anchor-svg', 'qr-invert'], keyed: true },
@@ -184,6 +196,8 @@ export type ParsedCommand =
     anchor?: string;
     /** P-2a `erase status`: a profile or a `<profile>/<name>` collection. */
     eraseSubject?: string;
+    /** P-2b `redact` / `redact status`: the event sequence numbers (validated, in the order given, no duplicates). */
+    redactSeqs?: number[];
   };
 
 function commandOf(positionals: readonly string[]): CommandName | undefined {
@@ -206,6 +220,7 @@ function commandOf(positionals: readonly string[]): CommandName | undefined {
     return `collection ${second}`;
   }
   if (first === 'erase' && second === 'status') return 'erase status';
+  if (first === 'redact') return second === 'status' ? 'redact status' : 'redact';
   return undefined;
 }
 
@@ -262,7 +277,42 @@ function missingPositionalMessage(kind: NonNullable<CommandSpec['positional']>):
       return 'name the image file to write, for example vault.iso';
     case 'subject':
       return 'give a profile (partner, child or other) or a collection (<profile>/<name>)';
+    case 'seqs':
+      return 'give one or more event sequence numbers (`foundry search` shows them as "event N")';
+    case 'seq':
+      return 'give one event sequence number';
   }
+}
+
+/** A-49: the most event sequence numbers one `foundry redact` takes (the library limit). */
+export const MAX_REDACT_SEQS = 256;
+/** An event sequence number as typed: a positive decimal integer without a sign, leading zero or fraction. */
+const SEQ_TEXT = /^[1-9][0-9]{0,15}$/u;
+
+function isSeqText(value: string): boolean {
+  return SEQ_TEXT.test(value) && Number.isSafeInteger(Number(value));
+}
+
+/**
+ * P-2b (A-49): the checks of a redaction that need no key, so a refused command reads no secret and runs no KDF. Every
+ * operand must be an event sequence number (at most `MAX_REDACT_SEQS`, no duplicate); `redact` needs `--confirm` with
+ * exactly the same numbers, comma-separated, in the same order. The usage text never quotes either value.
+ */
+function checkRedact(command: CommandName, operands: readonly string[], confirm: string | boolean | undefined): number[] {
+  if (operands.length === 0) throw usage(missingPositionalMessage(command === 'redact' ? 'seqs' : 'seq'));
+  if (command === 'redact status' && operands.length > 1) throw usage('too many arguments');
+  if (operands.length > MAX_REDACT_SEQS) throw usage(`give at most ${MAX_REDACT_SEQS} event sequence numbers in one redaction`);
+  if (!operands.every(isSeqText)) throw usage('an event sequence number is a whole number from 1 upwards (see `foundry search`)');
+  if (new Set(operands).size !== operands.length) throw usage('each event sequence number may be given only once');
+  if (command === 'redact') {
+    if (typeof confirm !== 'string' || confirm.length === 0) {
+      throw usage('--confirm is required: repeat the event sequence numbers to redact, comma-separated');
+    }
+    if (confirm !== operands.join(',')) {
+      throw usage('the --confirm value does not match what you asked to redact; nothing was changed');
+    }
+  }
+  return operands.map(Number);
 }
 
 /**
@@ -295,7 +345,12 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
   }
   const command = commandOf(loose.positionals);
   const spec = command === undefined ? undefined : COMMANDS[command];
-  const declared = spec === undefined ? Math.min(loose.positionals.length, 2) : spec.words + (spec.positional ? 1 : 0);
+  // A-49: `redact` declares one positional per operand that IS an event sequence number (at most the limit), so any
+  // other extra token (for example a pasted secret) still trips the guard.
+  const declared = spec === undefined ? Math.min(loose.positionals.length, 2)
+    : command === 'redact'
+      ? spec.words + Math.min(loose.positionals.slice(spec.words).filter(isSeqText).length, MAX_REDACT_SEQS)
+      : spec.words + (spec.positional ? 1 : 0);
   // Design 4.4: the secret-input guard runs first, before any other decision about the arguments.
   guardSecretInput({ tokens: loose.tokens ?? [] }, env, declared);
 
@@ -316,14 +371,16 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
   const { values, positionals } = parsed;
   if (values.help === true) return { kind: 'help', command };
   const operand = positionals[spec.words];
-  if (spec.positional) {
+  const redactSeqs = command === 'redact' || command === 'redact status'
+    ? checkRedact(command, positionals.slice(spec.words), values.confirm) : undefined;
+  if (spec.positional && redactSeqs === undefined) {
     const missing =
       operand === undefined ||
       ((spec.positional === 'path' || spec.positional === 'query' || spec.positional === 'target'
         || spec.positional === 'output') && operand === '');
     if (missing) throw usage(missingPositionalMessage(spec.positional));
   }
-  if (positionals.length > spec.words + (spec.positional ? 1 : 0)) throw usage('too many arguments');
+  if (redactSeqs === undefined && positionals.length > spec.words + (spec.positional ? 1 : 0)) throw usage('too many arguments');
   const passphraseStdin = values['passphrase-stdin'] === true;
   const recoveryKeyStdin = values['recovery-key-stdin'] === true;
   if (spec.keyed && passphraseStdin && recoveryKeyStdin) {
@@ -382,6 +439,7 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
     ...(spec.positional === 'target' ? { target: operand } : {}),
     ...(spec.positional === 'output' ? { output: operand } : {}),
     ...(spec.positional === 'subject' ? { eraseSubject: operand } : {}),
+    ...(redactSeqs !== undefined ? { redactSeqs } : {}),
     ...(SECOND_COPY_COMMANDS.includes(command) ? {
       label: textOption(values.label),
       copyLabel: textOption(values.copy),
@@ -418,6 +476,10 @@ Commands:
   collection erase <profile>/<name> --confirm <profile>/<name>
                                             Erase one collection by destroying its key.
   erase status <profile>[/<name>]           Show the three states of an erasure.
+  redact <seq> [<seq> ...] --confirm <seq,seq,...>
+                                            Hide one item (or an erased profile's consent record or
+                                            collection name) by redaction, then rebuild the index.
+  redact status <seq>                       Show the three states of a redaction.
   vault verify                             Check the vault without a key.
   vault reset-passphrase                    Set a new passphrase with the recovery key.
   index rebuild                             Build a new index from the vault.
@@ -481,6 +543,16 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  The output shows the same three states as `foundry profile erase`. If the command stops, run it again.\n',
   'erase status': 'Usage: foundry erase status <profile>[/<name>] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Shows hidden, removed from the index, and key destroyed on N of M copies, without changing anything.\n',
+  'redact': 'Usage: foundry redact <seq> [<seq> ...] --confirm <the same numbers, comma-separated> [--json]\n'
+    + '       [--passphrase-stdin | --recovery-key-stdin]\n'
+    + '  <seq> is an event sequence number: `foundry search` shows it as "event N" (`--json`: eventSeq).\n'
+    + '  Hides the item at once and records a keyed fingerprint (tombstone) of its bytes, so the same bytes are not\n'
+    + '  imported again under any name or collection. Identical bytes elsewhere in the vault are hidden too. Then the\n'
+    + '  index is rebuilt. A consent record or a custom collection name can be redacted only after its profile or\n'
+    + '  collection was erased. The output shows three states: hidden, removed from the index, and key destroyed\n'
+    + '  (not yet: the encrypted original stays in the vault until `foundry vault rekey`). If the command stops, run it again.\n',
+  'redact status': 'Usage: foundry redact status <seq> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
+    + '  Shows hidden, removed from the index, and key destroyed, without changing anything.\n',
   'vault copy init': 'Usage: foundry vault copy init <folder> [--label <name>] [--adopt] [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  The folder must be on an external drive formatted exFAT, NTFS, ext4, APFS or similar (FAT32 is refused).\n'

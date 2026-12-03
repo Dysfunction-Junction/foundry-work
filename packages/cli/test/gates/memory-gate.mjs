@@ -36,6 +36,8 @@ const CEILINGS_MIB = {
   'vault-reset-passphrase:recovery+passphrase': 256,
   // P-2a (A-48): an erasure ends with a full index rebuild, so it has the rebuild's ceiling.
   'profile-erase:recovery': 256,
+  // P-2b (A-49): a redaction ends with a full index rebuild, so it has the rebuild's ceiling too.
+  'redact:recovery': 256,
 };
 
 function checkMeasurement(command, credential, measured) {
@@ -153,6 +155,20 @@ try {
   assert.equal(eraseRes.status, 0, `profile erase failed: ${eraseRes.stderr}`);
   assert.equal(JSON.parse(eraseRes.stdout).removedFromIndex, true);
   results.push(checkMeasurement('profile-erase', 'recovery', eraseRes));
+
+  // 4c. redact (recovery key): one item of the owner's import, picked by its event sequence number (P-2b, A-49).
+  const pick = measureCliPeakRss(['search', 'Synthetic', '--limit', '1', '--vault', homeRec, '--recovery-key-stdin', '--json'], {
+    stdin: recoveryKey + '\n',
+  });
+  assert.equal(pick.status, 0, `search for a redaction target failed: ${pick.stderr}`);
+  const target = String(JSON.parse(pick.stdout).results[0].eventSeq);
+  const redactRes = measureCliPeakRss(
+    ['redact', target, '--confirm', target, '--vault', homeRec, '--recovery-key-stdin', '--json'],
+    { stdin: recoveryKey + '\n' },
+  );
+  assert.equal(redactRes.status, 0, `redact failed: ${redactRes.stderr}`);
+  assert.equal(JSON.parse(redactRes.stdout).redactions[0].removedFromIndex, true);
+  results.push(checkMeasurement('redact', 'recovery', redactRes));
 
   // 5. vault verify (no key)
   const verifyRes = measureCliPeakRss(['vault', 'verify', '--vault', homePass, '--json']);
