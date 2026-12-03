@@ -66,6 +66,12 @@ export interface RedactionState {
   /** The sequence of the `redaction.applied` event, when step 1 is done. */
   readonly eventSeq: number | null;
   /**
+   * F1: set only when the target itself was never redacted but its bytes match the tombstone of another redaction
+   * (so it is hidden by that redaction): the sequence of the event THAT redaction names. `hidden`,
+   * `removedFromIndex` and `eventSeq` then describe that redaction. Null otherwise.
+   */
+  readonly sameBytesAs: number | null;
+  /**
    * Imported items whose bytes equal the target's (Architecture 5.7: a tombstone matches bytes, not paths), the target
    * included: the items this redaction hides. 0 for a consent record or a binding, and for a target not redacted yet;
    * null when the original can no longer be read (its key is destroyed) or the vault needs recovery.
@@ -139,6 +145,28 @@ interface Analysis {
   readonly tombstones: ReadonlyMap<number, string>;
   /** Target seq -> the imported items with the same bytes (event sequences), for every target with a readable blob. */
   readonly sameBytes: ReadonlyMap<number, ReadonlySet<number>>;
+  /**
+   * F1 (status only): target seq -> the earlier redaction whose tombstone equals the target's own (the target was never
+   * redacted itself): the event that redaction names, and the redaction's own sequence.
+   */
+  readonly shared: ReadonlyMap<number, { readonly target: number; readonly redaction: number }>;
+}
+
+/** F1: tombstone -> the first `redaction.applied` that carries it (the event it names, and its own sequence). Events only. */
+function redactionTombstones(source: Replay): Map<string, { target: number; redaction: number }> {
+  const out = new Map<string, { target: number; redaction: number }>();
+  for (const entry of source.replay()) {
+    if (entry.type === 'blob' || (entry.type === 'skipped' && entry.recordType === 'blob')) break;
+    if (entry.type !== 'event' || entry.event.kind !== 'redaction.applied') continue;
+    const body = plainObject(entry.event.body);
+    const target = body?.target_ref;
+    const tombstone = body?.tombstone;
+    if (typeof target === 'number' && Number.isSafeInteger(target) && typeof tombstone === 'string' && HEX64.test(tombstone)
+      && !out.has(tombstone)) {
+      out.set(tombstone, { target, redaction: entry.seq });
+    }
+  }
+  return out;
 }
 
 function plainObject(value: unknown): Record<string, unknown> | undefined {
@@ -299,8 +327,8 @@ function analyse(root: string, vaultId: string, keyringPath: string, credential:
         if (refusal) throw refusal;
       }
       const item = event !== 'skipped' && event.kind === 'item.imported' ? blobOf(event) : undefined;
-      // Status of a target not redacted yet reads no blob: it hides nothing.
-      const blob = item !== undefined && (refuse || redactedBy !== undefined) ? item : undefined;
+      // F1: status reads the blob of an item not redacted itself too, to find a redaction whose tombstone hides it.
+      const blob = item;
       targets.push({ seq, redactedBy, blob, countable: event !== 'skipped' });
     }
     const wanted = new Map<string, { keyId: string; blobId: string }>();
@@ -318,7 +346,16 @@ function analyse(root: string, vaultId: string, keyringPath: string, credential:
         else candidates.set(id, [target.seq]);
       }
     }
-    return { targets, tombstones, sameBytes: countSameBytes(source, state, candidates) };
+    const shared = new Map<number, { target: number; redaction: number }>();
+    if (!refuse) {
+      const known = redactionTombstones(source);
+      for (const target of targets) {
+        const tombstone = tombstones.get(target.seq);
+        const match = tombstone === undefined || target.redactedBy !== undefined ? undefined : known.get(tombstone);
+        if (match !== undefined && match.target !== target.seq) shared.set(target.seq, match);
+      }
+    }
+    return { targets, tombstones, sameBytes: countSameBytes(source, state, candidates), shared };
   } finally {
     source.close();
   }
@@ -348,6 +385,7 @@ function stateOf(
     : generation === RECOVERY_NEEDED ? RECOVERY_NEEDED : generationCovers(unlocked, generation, eventSeq);
   return {
     seq: target.seq, hidden, removedFromIndex, keyDestroyed: KEY_DESTROYED_NOT_YET, eventSeq: eventSeq ?? null,
+    sameBytesAs: target.redactedBy === undefined && hidden ? analysis.shared.get(target.seq)?.target ?? null : null,
     itemsHidden: itemsHiddenOf(target, analysis, hidden),
   };
 }
@@ -427,12 +465,14 @@ export function redactionStatus(
     if (vaultNeedsRecovery(root)) {
       return {
         seq: target!, hidden: RECOVERY_NEEDED, removedFromIndex: RECOVERY_NEEDED, keyDestroyed: KEY_DESTROYED_NOT_YET,
-        eventSeq: null, itemsHidden: null,
+        eventSeq: null, sameBytesAs: null, itemsHidden: null,
       };
     }
     const analysis = analyse(root, vaultId, keyringPath, session, [target!], false);
     const found = analysis.targets[0]!;
     const generation = options.index.generation();
-    return withKeyring(keyringPath, vaultId, session, unlocked => stateOf(unlocked, generation, found, found.redactedBy, analysis));
+    // F1: an item never redacted itself is hidden by the redaction whose tombstone matches its bytes, if there is one.
+    const eventSeq = found.redactedBy ?? analysis.shared.get(found.seq)?.redaction;
+    return withKeyring(keyringPath, vaultId, session, unlocked => stateOf(unlocked, generation, found, eventSeq, analysis));
   });
 }

@@ -205,8 +205,20 @@ test('P-2b gate 4: identical bytes in two collections are both hidden by one red
   assert.equal(out.itemsHiddenTotal, 2);
   assert.equal((await h.hits(WORDS.gone)).length, 0, 'both copies are hidden');
   assert.equal((await h.hits(WORDS.kept)).length, 2, 'the other item stays in both collections');
-  const text = await h.ok(['redact', 'status', String(before[0].eventSeq)]);
+  const [first, second] = before.map(hit => hit.eventSeq);
+  const text = await h.ok(['redact', 'status', String(first)]);
   assert.match(text.stdout, /^  Items hidden: 2$/mu, 'the status of the redaction reports both copies');
+  assert.match(text.stdout, /^  Hidden: yes$/mu, 'the target itself: hidden, with no "same bytes" reason');
+  // F1: the second copy was never a target, but the shared tombstone hides it; its status says so, with the reason.
+  const firstJson = JSON.parse((await h.ok(['redact', 'status', String(first), '--json'])).stdout);
+  assert.deepEqual(firstJson, { seq: first, hidden: true, removedFromIndex: true, keyDestroyed: 'not-yet', itemsHidden: 2 });
+  const secondJson = JSON.parse((await h.ok(['redact', 'status', String(second), '--json'])).stdout);
+  assert.deepEqual(secondJson, {
+    seq: second, hidden: true, removedFromIndex: true, keyDestroyed: 'not-yet', itemsHidden: 2, sameBytesAs: first,
+  });
+  const secondText = await h.ok(['redact', 'status', String(second)]);
+  assert.match(secondText.stdout, new RegExp(`^  Hidden: yes \\(same bytes as redacted event ${first}\\)$`, 'mu'));
+  assert.match(secondText.stdout, /^  Removed from the index: yes$/mu);
 });
 
 test('P-2b gate 5: after a redaction the word is absent from every index file (database, WAL, journal); old index key retired', async t => {

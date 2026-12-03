@@ -1206,6 +1206,8 @@ interface RedactionStateValue {
   removedFromIndex: boolean | RecoveryValue;
   keyDestroyed: 'not-yet';
   itemsHidden: number | null;
+  /** F1: hidden only because its bytes match the redaction of this other event. */
+  sameBytesAs: number | null;
 }
 
 const REDACT_RECOVERY_TEXT = 'recovery needed (run the same redact again to finish it)';
@@ -1219,17 +1221,21 @@ function itemsHiddenText(count: number | null): string {
   return count === null ? 'not counted (the original can no longer be read)' : String(count);
 }
 
-/** The three state fields of one target (`--json`), plus its sequence and count. */
+/**
+ * The three state fields of one target (`--json`), plus its sequence and count. F1: `sameBytesAs` is added only when
+ * the target is hidden because its bytes match another event's redaction.
+ */
 function redactionJson(state: RedactionStateValue) {
   return {
     seq: state.seq, hidden: state.hidden, removedFromIndex: state.removedFromIndex, keyDestroyed: state.keyDestroyed,
     itemsHidden: state.itemsHidden,
+    ...(state.sameBytesAs === null ? {} : { sameBytesAs: state.sameBytesAs }),
   };
 }
 
 function redactionLines(state: RedactionStateValue): string {
   return `Event ${state.seq}:\n`
-    + `  Hidden: ${redactYesNo(state.hidden)}\n`
+    + `  Hidden: ${redactYesNo(state.hidden)}${state.sameBytesAs === null ? '' : ` (same bytes as redacted event ${state.sameBytesAs})`}\n`
     + `  Removed from the index: ${redactYesNo(state.removedFromIndex)}\n`
     + `  Key destroyed: ${KEY_NOT_YET_TEXT}\n`
     + `  Items hidden: ${itemsHiddenText(state.itemsHidden)}\n`;
