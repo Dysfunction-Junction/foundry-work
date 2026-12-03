@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { blobTombstone, readIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex } from 'foundry-index';
@@ -276,23 +276,24 @@ test('P-2b gate 6: a restore from a copy sealed before the redaction keeps the i
     assert.equal(done.code, 0, done.stderr);
   }
   await h.ok(redactArgv([seq]));
-  // Restore: a full home whose vault holds the copy's sealed files and keyring, plus the working open segment (the
-  // redaction event is there). The index is gone and is rebuilt from the restored vault.
+  // R31-2 (the P-2a gate 4 way): an EMPTY restore home whose vault is built from the copy's sealed files and keyring,
+  // plus the working open segment (the redaction event is there). No index: it is rebuilt from the restored vault.
   const restoreHome = join(h.dir, 'restore-home');
-  cpSync(h.home, restoreHome, { recursive: true });
   const restoredVault = join(restoreHome, 'vault');
+  mkdirSync(restoredVault, { recursive: true });
   for (const name of ['VAULT.json', 'HEAD.json', 'segments', 'keyring']) {
-    rmSync(join(restoredVault, name), { recursive: true, force: true });
     cpSync(join(drive, name), join(restoredVault, name), { recursive: true });
   }
-  // A sealed copy's folders are read-only on POSIX and cpSync keeps that mode. A restore makes the working vault
-  // writable again before the next write (the import below appends); P-4's restore drill owns doing this for users.
+  cpSync(join(vaultDir, 'open'), join(restoredVault, 'open'), { recursive: true });
+  // A sealed copy's folders are read-only on POSIX and cpSync keeps that mode. Every restored folder is made
+  // owner-writable (0700) BEFORE anything writes to it (the rebuild stages an index key, the import appends). Doing
+  // this for users belongs to a real restore command (follow-up PF-1, P-4); the scratch teardown restores write bits
+  // before it removes the tree (`makeWritableTree`), so cleanup cannot fail on Linux.
   const writable = dir => {
     chmodSync(dir, 0o700);
     for (const entry of readdirSync(dir, { withFileTypes: true })) if (entry.isDirectory()) writable(join(dir, entry.name));
   };
-  writable(restoredVault);
-  rmSync(join(restoreHome, 'index'), { recursive: true, force: true });
+  writable(restoreHome);
   const restored = { directory: join(h.dir, 'restore-index'), vaultDirectory: restoredVault, credential, projection: await loadProjection() };
   rebuildIndex(restored);
   assert.equal(searchIndex(restored, WORDS.gone, {}).length, 0, 'the item stays hidden after the restore');
