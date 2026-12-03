@@ -146,6 +146,8 @@ export const REDACT_REFUSALS: Readonly<Record<string, string>> = {
     + 'collection is erased; nothing was changed',
   'not-redactable': 'only an imported item, or the consent record or custom collection name of an erased profile or '
     + 'collection, can be redacted; nothing was changed',
+  'recovery-needed': 'the vault has an interrupted earlier write that must be finished before a redaction can be '
+    + 'checked (run `foundry profile list` once, then redact again); nothing was changed',
 };
 
 /**

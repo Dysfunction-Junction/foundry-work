@@ -32,7 +32,9 @@ export class ProfileError extends Error {
  * `subject-not-erased`: a consent record or collection binding whose profile or collection is not erased;
  * `not-redactable`: every other event.
  */
-export type RedactRefusal = 'unknown-seq' | 'withdrawal-event' | 'key-destroyed' | 'subject-not-erased' | 'not-redactable';
+/** `recovery-needed` (R31-4): the vault has an interrupted write only the vault writer can finish; nothing was changed. */
+export type RedactRefusal =
+  | 'unknown-seq' | 'withdrawal-event' | 'key-destroyed' | 'subject-not-erased' | 'not-redactable' | 'recovery-needed';
 
 /** REDACT_NOT_ALLOWED with a fixed reason (never input text). A refused batch writes nothing. */
 export class RedactNotAllowedError extends Error {

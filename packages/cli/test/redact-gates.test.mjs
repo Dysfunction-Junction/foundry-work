@@ -4,14 +4,14 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { blobTombstone, openSqlDriver, readIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex, updateIndex } from 'foundry-index';
 import { loadVaultProfileState, redactEvents } from 'foundry-profiles';
 import { tombstoneDigest } from 'importers';
 import { syntheticEmail, writeZipArchive } from 'importers/fixtures';
-import { decodeKeyring, decodeVaultMetadata, openVaultReplay, tombstoneKey } from 'vault';
+import { decodeKeyring, decodeVaultMetadata, openVaultReplay, tombstoneKey, VaultWriter } from 'vault';
 import { loadProjection } from '../dist/derive.js';
 import { REDACT_LIMITS, REDACT_REFUSALS } from '../dist/errors.js';
 import { keyStates } from './erase-cli.test.mjs';
@@ -116,6 +116,22 @@ function withdrawalRows(indexDir, vaultDir, { plain = false } = {}) {
   } finally {
     ring.masterKey.fill(0);
     for (const key of ring.keys.values()) key.fill(0);
+  }
+}
+
+/** TEST ONLY: append one event under `me`/`system` (key `keyId`) straight through the vault writer. */
+function appendSystemEvent(vaultDir, keyId, { kind, body }) {
+  const id = vaultIdOf(vaultDir);
+  const unlocked = decodeKeyring(readFileSync(join(vaultDir, 'keyring', 'keyring.json')), credential, id);
+  const writer = VaultWriter.open(vaultDir, unlocked);
+  try {
+    writer.appendBatch([{ type: 'event', keyId, event: {
+      ts: '2026-12-03T00:00:00Z', kind, profile: 'me', collection: 'system', sensitivity: 'personal', body,
+    } }]);
+  } finally {
+    writer.release();
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
   }
 }
 
@@ -475,14 +491,20 @@ test('P-2b gate 9: every refusal reason; a batch with one bad seq writes nothing
   const consentSeq = JSON.parse((await h.ok(['consent', 'list', '--json'])).stdout).consents[0].eventSeq;
   await h.ok(redactArgv([goneSeq]));
   await h.ok(['collection', 'erase', 'partner/google-takeout/mail/2023', '--confirm', 'partner/google-takeout/mail/2023']);
+  // R31-4: a `consent.withdrawn` event too (no CLI command writes one yet; appended under me/system like the others).
+  const systemKey = vaultRecords(vaultDir).events.find(e => e.kind === 'consent.recorded').keyId;
+  appendSystemEvent(vaultDir, systemKey, { kind: 'consent.withdrawn', body: { profile: 'partner' } });
+  await h.hits(WORDS.kept); // bring the index up to date before the snapshot below
   const events = vaultRecords(vaultDir).events;
   const redactionSeq = events.find(e => e.kind === 'redaction.applied').seq;
   const destroyedSeq = events.find(e => e.kind === 'key.destroyed').seq;
+  const withdrawnSeq = events.find(e => e.kind === 'consent.withdrawn').seq;
   const profileSeq = events.find(e => e.kind === 'profile.created').seq;
   const cases = [
     ['unknown-seq', 999_999],
     ['withdrawal-event', redactionSeq],
     ['withdrawal-event', destroyedSeq],
+    ['withdrawal-event', withdrawnSeq],
     ['key-destroyed', partnerSeq],
     ['subject-not-erased', consentSeq],
     ['not-redactable', profileSeq],
@@ -621,4 +643,38 @@ test('R31-5: between erase steps 1 and 2 the item key is still active, so the it
   const elsewhere = await h.importJson(['import', partnerArchive, '--collection', 'me/test-only-elsewhere']);
   assert.deepEqual([elsewhere.itemsAdded, elsewhere.itemsRefusedRedacted], [0, 1], 'the tombstone blocks the bytes elsewhere');
   assert.equal((await h.hits(WORDS.partner)).length, 0);
+});
+
+test('R31-4: a refused batch on a vault with a torn open tail leaves every vault byte unchanged', async t => {
+  const h = await redactionHome(t);
+  const vaultDir = join(h.home, 'vault');
+  const keptSeq = await h.seqOf(WORDS.kept);
+  // A torn tail: the first bytes of a record header at the end of the last open events stream (an append that stopped).
+  const openDir = join(vaultDir, 'open');
+  const last = readdirSync(openDir).filter(name => name.startsWith('events-')).sort().at(-1);
+  appendFileSync(join(openDir, last), Buffer.from('FVR'));
+  const snapshot = vaultSnapshot(vaultDir);
+  const batch = await h.run(redactArgv([keptSeq, 999_999]));
+  assert.equal(batch.code, 2, batch.stderr);
+  assert.equal(batch.stderr, `foundry: ${REDACT_REFUSALS['unknown-seq']} [REDACT_NOT_ALLOWED]
+`);
+  assert.deepEqual(vaultSnapshot(vaultDir), snapshot, 'validation ran read-only: the torn tail was not even repaired');
+  // A valid redaction afterwards recovers the tail, revalidates under the writer lock and appends.
+  const done = JSON.parse((await h.ok([...redactArgv([keptSeq]), '--json'])).stdout);
+  assert.deepEqual([done.redactions[0].hidden, done.redactions[0].removedFromIndex], [true, true]);
+  assert.equal((await h.hits(WORDS.kept)).length, 0);
+});
+
+test('R31-4: a vault that only the writer can recover is refused before anything is written', async t => {
+  const h = await redactionHome(t);
+  const vaultDir = join(h.home, 'vault');
+  const keptSeq = await h.seqOf(WORDS.kept);
+  // A pending HEAD (an interrupted seal) is a state the read-only replay cannot validate.
+  cpSync(join(vaultDir, 'HEAD.json'), join(vaultDir, 'HEAD.json.pending'));
+  const snapshot = vaultSnapshot(vaultDir);
+  const refused = await h.run(redactArgv([keptSeq]));
+  assert.equal(refused.code, 2, refused.stderr);
+  assert.equal(refused.stderr, `foundry: ${REDACT_REFUSALS['recovery-needed']} [REDACT_NOT_ALLOWED]
+`);
+  assert.deepEqual(vaultSnapshot(vaultDir), snapshot);
 });

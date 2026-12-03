@@ -34,7 +34,7 @@ import type { Unlock, VaultWriterOptions } from 'vault';
 import { isDefaultCollectionName } from './default-collection.ts';
 import { replayedErasures } from './policy-registry.ts';
 import { RedactNotAllowedError } from './errors.ts';
-import { generationCovers, paths, recoverVault, RECOVERY_NEEDED, withKeyring, withSession } from './erasure.ts';
+import { generationCovers, paths, RECOVERY_NEEDED, withKeyring, withSession } from './erasure.ts';
 import type { ErasureIndex, ErasureIndexGeneration, RecoveryNeeded, Unlocked } from './erasure.ts';
 import { loadVaultProfileState, redactedEventSeqs, withSystemEventWriter } from './store.ts';
 import type { ProfileId, VaultProfileState } from './types.ts';
@@ -312,7 +312,10 @@ function countSameBytes(
  * Read-only analysis of `seqs` in the vault as it is now. `refuse`: decide every refusal (the first refused target in
  * the given order throws, before anything is written). Without it (status), only an unknown target is refused.
  */
-function analyse(root: string, vaultId: string, keyringPath: string, credential: Unlock, seqs: readonly number[], refuse: boolean): Analysis {
+function analyse(
+  root: string, vaultId: string, keyringPath: string, credential: Unlock, seqs: readonly number[], refuse: boolean,
+  eligibilityOnly = false,
+): Analysis {
   const state = loadVaultProfileState(root, credential);
   const source = openVaultReplay(root, credential);
   try {
@@ -334,6 +337,8 @@ function analyse(root: string, vaultId: string, keyringPath: string, credential:
       const blob = item;
       targets.push({ seq, redactedBy, blob, countable: event !== 'skipped' });
     }
+    // R31-4: the read-only pre-check stops here (no original is decrypted).
+    if (eligibilityOnly) return { targets, tombstones: new Map(), sameBytes: new Map(), shared: new Map() };
     const wanted = new Map<string, { keyId: string; blobId: string }>();
     for (const target of targets) if (target.blob) wanted.set(`${target.blob.keyId}/${target.blob.blobId}`, target.blob);
     const digests = withKeyring(keyringPath, vaultId, credential, unlocked => digestBlobs(source, unlocked, vaultId, wanted));
@@ -403,8 +408,8 @@ function totalOf(states: readonly RedactionState[], analysis: Analysis): number 
 /**
  * Run (or resume) the redaction of `seqs` (event sequence numbers). The caller holds the CLI's command lock and has
  * just read a fresh credential; see the module comment for the steps and the derived resume rule. Refusals (before
- * anything is written): REDACT_NOT_ALLOWED `unknown-seq`, `withdrawal-event`, `key-destroyed`, `subject-not-erased`,
- * `not-redactable`.
+ * anything is written, vault recovery included): REDACT_NOT_ALLOWED `unknown-seq`, `withdrawal-event`, `key-destroyed`,
+ * `subject-not-erased`, `not-redactable`, `recovery-needed` (R31-4).
  */
 export function redactEvents(vaultDir: string, credential: Unlock, seqs: readonly number[], options: RedactOptions): RedactResult {
   const wanted = assertSeqs(seqs);
@@ -412,30 +417,32 @@ export function redactEvents(vaultDir: string, credential: Unlock, seqs: readonl
   return withSession(keyringPath, vaultId, credential, session => {
     const writerOptions: VaultWriterOptions | undefined = options.writerCheckpoint === undefined ? undefined
       : { checkpoint: options.writerCheckpoint };
-    // R26-2 rule (as A-48): the vault writer recovers an interrupted earlier write first, so the analysis reads the
-    // recovered vault. The CLI's command lock is held for the whole command, so nothing else writes in between.
-    recoverVault(root, vaultId, keyringPath, session, writerOptions);
-    const analysis = analyse(root, vaultId, keyringPath, session, wanted, true);
+    // R31-4: every target is validated READ-ONLY before anything can write, recovery included: a refused batch leaves
+    // every vault byte unchanged, also on a vault with a torn open tail (the read-only replay authenticates every
+    // complete record and skips the torn tail itself). A vault in a state only the writer can recover (a pending HEAD,
+    // seal artifacts in `open/`, a renamed segment HEAD does not name yet) cannot be validated read-only: refused
+    // `recovery-needed`, nothing written.
+    if (vaultNeedsRecovery(root)) throw new RedactNotAllowedError(RECOVERY_NEEDED);
+    analyse(root, vaultId, keyringPath, session, wanted, true, true);
+    let analysis: Analysis | undefined;
     let appendedEvents = 0;
-    // Step 1, under the vault writer lock: the existing redactions are read again from the recovered vault, so a rerun
-    // appends nothing for a target that an earlier (interrupted) run already redacted, and makes that event durable.
+    // Step 1, under the vault writer lock. Opening the writer recovers an interrupted earlier write (R26-2); then every
+    // target is validated AGAIN on the recovered vault under the lock before the append (R31-4), and the existing
+    // redactions are read from it, so a rerun appends nothing for a target an earlier (interrupted) run already
+    // redacted, and makes that event durable.
     const eventSeqs = withSystemEventWriter(root, session, OWNER_PROFILE, (append, _createdKey, syncOpen) => {
-      const source = openVaultReplay(root, session);
-      let existing: Map<number, number>;
-      try {
-        existing = redactedEventSeqs(source);
-      } finally {
-        source.close();
-      }
+      const checked = analysis = analyse(root, vaultId, keyringPath, session, wanted, true);
+      const existing = new Map<number, number>();
+      for (const target of checked.targets) if (target.redactedBy !== undefined) existing.set(target.seq, target.redactedBy);
       const result = new Map<number, number>();
-      const missing = analysis.targets.filter(target => !existing.has(target.seq));
-      for (const target of analysis.targets) if (existing.has(target.seq)) result.set(target.seq, existing.get(target.seq)!);
+      const missing = checked.targets.filter(target => !existing.has(target.seq));
+      for (const target of checked.targets) if (existing.has(target.seq)) result.set(target.seq, existing.get(target.seq)!);
       if (result.size > 0) syncOpen();
       if (missing.length > 0) {
         const ts = formatUtcTimestamp(options.now?.() ?? new Date());
         const sequences = append(missing.map(target => ({
           ts, kind: 'redaction.applied', profile: OWNER_PROFILE, collection: SYSTEM_COLLECTION, sensitivity: 'personal',
-          body: eventBody(target, analysis),
+          body: eventBody(target, checked),
         })));
         missing.forEach((target, index) => result.set(target.seq, sequences[index]!));
         appendedEvents = missing.length;
@@ -448,9 +455,10 @@ export function redactEvents(vaultDir: string, credential: Unlock, seqs: readonl
     const rebuiltIndex = options.index.ensure(generation => withKeyring(keyringPath, vaultId, session,
       unlocked => generationCovers(unlocked, generation, newest)));
     const generation = options.index.generation();
-    const redactions = withKeyring(keyringPath, vaultId, session, unlocked => analysis.targets.map(target =>
-      stateOf(unlocked, generation, target, eventSeqs.get(target.seq), analysis)));
-    return { redactions, itemsHiddenTotal: totalOf(redactions, analysis), appendedEvents, rebuiltIndex };
+    const final = analysis!;
+    const redactions = withKeyring(keyringPath, vaultId, session, unlocked => final.targets.map(target =>
+      stateOf(unlocked, generation, target, eventSeqs.get(target.seq), final)));
+    return { redactions, itemsHiddenTotal: totalOf(redactions, final), appendedEvents, rebuiltIndex };
   });
 }
 
