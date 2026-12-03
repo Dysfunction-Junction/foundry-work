@@ -12,7 +12,7 @@ import { join, resolve as resolvePath } from 'node:path';
 import process from 'node:process';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import type { IndexStoreOptions, TombstoneSet } from 'foundry-index';
+import type { IndexStoreOptions } from 'foundry-index';
 import type { ConsentRecord, ProfileId, UserSensitivityRule } from 'foundry-profiles';
 import type { ImportResult } from 'importers';
 import type { ErasedTargets, UnlockSession } from 'vault';
@@ -629,7 +629,6 @@ async function importRun(
   explicitCollection: string | undefined,
   sensitivityRules: readonly UserSensitivityRule[],
   erased: ErasedTargets,
-  tombstones: TombstoneSet,
 ) {
   const vault = await import('vault');
   const importers = await import('importers');
@@ -694,7 +693,8 @@ async function importRun(
       vaultDir: ctx.paths.vault,
       unlocked,
       itemKeys: lookup,
-      tombstones: { key: tombstoneKey, set: tombstones },
+      // A-49, R31-6: the tombstone set comes from the same lookup (one freshness check, no vault scan of its own).
+      tombstones: { key: tombstoneKey, set: lookup.tombstones },
       batchMaxBytes: IMPORT_BATCH_MAX_BYTES,
       batchMaxItems: IMPORT_BATCH_MAX_ITEMS,
       // Not called while `itemKeys` is given; bound to this run's unlocked keyring for type safety.
@@ -754,12 +754,11 @@ async function importCommand(ctx: Context): Promise<void> {
     profiles.assertImportConsent(profileState, profile);
 
     const options = await indexOptions(ctx, session);
-    const { loadTombstones, updateIndex } = await import('foundry-index');
+    const { updateIndex } = await import('foundry-index');
     const { ensureCollectionKeys } = await import('vault');
-    updateIndex(options); // catch-up after an earlier crash: the item-key lookup needs a current index
-    // A-49: the redaction tombstones, read ONCE from the index just brought up to date (same freshness rule as the
-    // item-key lookup; no vault scan). Both runs use this set.
-    const tombstones = loadTombstones(options);
+    // Catch-up after an earlier crash: the item-key lookup (which also reads the A-49 tombstone set) needs a current
+    // index.
+    updateIndex(options);
     const path = ctx.request.path!;
     const parts = await resolveArchiveParts(path);
     const stamps = await stampParts(parts);
@@ -774,7 +773,6 @@ async function importCommand(ctx: Context): Promise<void> {
       explicitCollection,
       profileState.sensitivityRules,
       erased,
-      tombstones,
     );
     let runB: ImportResult | undefined;
     let collectionsCreated = 0;
@@ -808,7 +806,6 @@ async function importCommand(ctx: Context): Promise<void> {
         explicitCollection,
         profileState.sensitivityRules,
         erased,
-        tombstones,
       );
       if (runB.missingCollections.length > 0) {
         throw new CliError('INTERNAL', 'internal error: the second import run still found collections without a key');

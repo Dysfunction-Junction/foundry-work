@@ -1,5 +1,6 @@
 // V-7 phase 1 (A-36 (d)): the durable, index-backed item-key lookup and the item_keys projection.
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { mkdtempDisposableSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +10,7 @@ import { importArchive, mailImporter, openArchive } from 'importers';
 import { generateSyntheticMbox, writeZipArchive } from 'importers/fixtures';
 import { openVaultReplay, readVaultRecord, VaultWriter } from 'vault';
 import { applyIncremental, initializeSchema, openItemKeyLookup, openSqlDriver, rebuildIndex, searchIndex, updateIndex } from '../dist/index.js';
-import { ids, note, syntheticVault, systemEvent } from './fixture.mjs';
+import { ids, note, syntheticVault, systemEvent, tombstone } from './fixture.mjs';
 
 const MESSAGES = 10;
 const BATCH = 4; // 10 messages -> import batches of 4, 4 and 2: the vault is larger than one batch.
@@ -191,6 +192,29 @@ test('the lookup needs a current index, validates keys, and releases the writer 
   assert.throws(() => lookup.has(itemKey(1)), { code: 'CONFIG' });
   assert.equal(updateIndex(options).lastEventSeq, 2);
   assert.equal(searchIndex(options, 'two').length, 1);
+});
+
+test('R31-6: the lookup carries the tombstone set of the same current generation, packed and binary-searchable', t => {
+  const { vault, options } = fixture(t);
+  const texts = ['TEST ONLY redacted a', 'TEST ONLY redacted b', 'TEST ONLY redacted c'];
+  const digests = texts.map(text => tombstone(vault, Buffer.from(text)));
+  vault.write(writer => {
+    const seqs = texts.map((text, i) => note(writer, `r-${i}`, text));
+    writer.appendBatch(seqs.map((seq, i) => systemEvent('redaction.applied', { target_ref: seq, tombstone: digests[i] })));
+    note(writer, 'kept', 'TEST ONLY kept');
+  });
+  // No current index: the lookup (and so the tombstone set) refuses; nothing reads the tombstones from a stale index.
+  assert.throws(() => openItemKeyLookup(options), { code: 'PROJECTION' });
+  updateIndex(options);
+  const lookup = openItemKeyLookup(options);
+  try {
+    assert.equal(lookup.tombstones.size, 3);
+    for (const digest of digests) assert.equal(lookup.tombstones.has(digest), true);
+    assert.equal(lookup.tombstones.has(tombstone(vault, Buffer.from('TEST ONLY kept'))), false);
+    assert.equal(lookup.tombstones.has('not hex'), false);
+  } finally {
+    lookup.close();
+  }
 });
 
 test('an index at schema version 1 is replaced by a rebuild that fills item_keys', t => {

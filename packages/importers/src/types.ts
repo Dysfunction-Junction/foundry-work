@@ -174,7 +174,7 @@ export interface UnlockedKeyringLike {
  * Durable lookup of item keys already stored in the vault (for example backed by the working index).
  * `importArchive` calls `add` only after the batch holding that item is durably appended to the vault.
  */
-/** A-49: the redaction tombstones of the vault (for example `loadTombstones` from the index package). */
+/** A-49: the redaction tombstones of the vault (the CLI passes the index item-key lookup's `tombstones`). */
 export interface TombstoneLookup {
   readonly size: number;
   has(tombstone: string): boolean;

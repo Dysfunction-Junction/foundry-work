@@ -623,10 +623,16 @@ export interface IndexItemKeyLookup {
   has(itemKey: string): boolean;
   add(itemKey: string): void;
   close(): void;
+  /**
+   * A-49, R31-6: every redaction tombstone of the same current generation, read once when the lookup opens (the one
+   * freshness check, `vaultExtendsIndexed` included). 32 bytes per tombstone; no vault scan of its own.
+   */
+  readonly tombstones: TombstoneSet;
 }
 
 /**
- * Opens a durable item-key lookup over the current working index generation (`item_keys` table).
+ * Opens a durable item-key lookup over the current working index generation (`item_keys` table), with the
+ * generation's redaction tombstones (`tombstones`, A-49).
  *
  * - The index must be current: run `updateIndex` first. A stale or missing index is a PROJECTION error.
  * - Memory does not grow with the vault: every `has` is one primary-key lookup in the open index.
@@ -685,13 +691,22 @@ function writeTombstone(hex: string, target: Uint8Array, offset: number): void {
   for (let i = 0; i < 32; i++) target[offset + i] = Number.parseInt(hex.slice(2 * i, 2 * i + 2), 16);
 }
 
-function tombstoneSet(sorted: readonly string[]): TombstoneSet {
-  const size = sorted.length;
-  const bytes = new Uint8Array(size * 32);
-  sorted.forEach((hex, position) => {
-    if (!TOMBSTONE_HEX.test(hex)) throw new IndexError('FORMAT', 'The index holds an invalid tombstone.');
-    writeTombstone(hex, bytes, position * 32);
-  });
+/**
+ * R31-6: the tombstones of an open generation, packed straight from the rows (no intermediate array of hex strings).
+ * Lowercase hex sorts in byte order, so `ORDER BY target` gives a binary-searchable array.
+ */
+function readTombstones(db: SqlDriver): TombstoneSet {
+  const count = Number(db.prepare("SELECT count(*) AS n FROM hidden WHERE scope='tombstone'").get()?.n ?? 0);
+  const bytes = new Uint8Array(count * 32);
+  let size = 0;
+  for (const row of db.prepare("SELECT target FROM hidden WHERE scope='tombstone' ORDER BY target").iterate()) {
+    const hex = row.target;
+    if (size >= count || typeof hex !== 'string' || !TOMBSTONE_HEX.test(hex)) {
+      throw new IndexError('FORMAT', 'The index holds an invalid tombstone.');
+    }
+    writeTombstone(hex, bytes, size++ * 32);
+  }
+  if (size !== count) throw new IndexError('FORMAT', 'The index holds an invalid tombstone.');
   const probe = new Uint8Array(32);
   const compare = (position: number): number => {
     for (let i = 0; i < 32; i++) {
@@ -717,24 +732,6 @@ function tombstoneSet(sorted: readonly string[]): TombstoneSet {
       return false;
     },
   };
-}
-
-/**
- * A-49 (P-2b): load every redaction tombstone (`hidden` rows of scope `tombstone`) of the current working index
- * generation ONCE, for one import. Same freshness rule as `openItemKeyLookup` (run `updateIndex` first; a stale or
- * missing index is PROJECTION), so the set holds every `redaction.applied` event in the vault. No vault scan. The set
- * costs 32 bytes per tombstone; lowercase hex sorts in byte order, so a lookup is a binary search.
- */
-export function loadTombstones(options: IndexStoreOptions): TombstoneSet {
-  return withCatalog(options, ctx => {
-    const db = openCurrentGeneration(ctx, options);
-    try {
-      const rows = db.prepare("SELECT target FROM hidden WHERE scope='tombstone' ORDER BY target").all();
-      return tombstoneSet(rows.map(row => String(row.target)));
-    } finally {
-      db.close();
-    }
-  });
 }
 
 function openLookup(store: Store, options: IndexStoreOptions, credential: Unlock): IndexItemKeyLookup {
@@ -780,9 +777,11 @@ function openLookup(store: Store, options: IndexStoreOptions, credential: Unlock
   };
   let hasKey: SqlStatement;
   let addKey: SqlStatement;
+  let tombstones: TombstoneSet;
   try {
     hasKey = index.prepare('SELECT 1 AS found FROM item_keys WHERE item_key = ?');
     addKey = index.prepare('INSERT OR IGNORE INTO item_keys VALUES (?)');
+    tombstones = readTombstones(index);
   } catch (error) {
     release();
     throw error;
@@ -803,5 +802,6 @@ function openLookup(store: Store, options: IndexStoreOptions, credential: Unlock
       addKey.run(usable(itemKey));
     },
     close: release,
+    tombstones,
   };
 }
