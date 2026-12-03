@@ -4,17 +4,29 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 // The generator comes from the checkout (the workspace link), never from the installed tester package.
 import { writeMultiPartTakeoutFolder } from 'importers/fixtures';
 
-const [stagePath, binaryDir, packJson] = process.argv.slice(2);
-const stage = resolve(stagePath);
+// Usage: node packaging/npm/smoke.mjs PACKED_TGZ VERIFIED_BINARIES DRY_RUN_PACK_JSON
+const [tgzPath, binaryDir, packJson] = process.argv.slice(2);
+const tgz = resolve(tgzPath);
 const packed = JSON.parse(readFileSync(packJson, 'utf8'))[0];
 const expected = readFileSync('packaging/npm/allowlist.txt', 'utf8').trim().split(/\r?\n/);
 assert.deepEqual(packed.files.map(f => f.path).sort(), expected.sort());
+// The real archive holds exactly the allowlisted files. tar gets the bare file name from the archive's folder: GNU
+// tar would read a `D:` path prefix as a remote host name.
+const listing = spawnSync('tar', ['-tzf', basename(tgz)], { cwd: dirname(tgz), encoding: 'utf8' });
+assert.ifError(listing.error);
+assert.equal(listing.status, 0, listing.stderr);
+const entries = listing.stdout.split(/\r?\n/).filter(Boolean);
+assert(entries.every(entry => entry.startsWith('package/')), 'Every archive entry is under package/');
+assert.deepEqual(entries.map(entry => entry.slice('package/'.length)).sort(), expected.sort());
 const consumer = mkdtempSync(join(tmpdir(), 'foundry-v8-consumer-'));
 writeFileSync(join(consumer, 'package.json'), '{"name":"v8-consumer","version":"1.0.0","private":true}');
+// An empty npm cache of this run only: nothing can come from an earlier download.
+const cache = mkdtempSync(join(tmpdir(), 'foundry-v8-npm-cache-'));
+assert.deepEqual(readdirSync(cache), []);
 const win = process.platform === 'win32';
 function command(program, args, input) {
   const result = spawnSync(program, args, { cwd: consumer, input, encoding: 'utf8', timeout: 120000 });
@@ -22,7 +34,7 @@ function command(program, args, input) {
   assert.equal(result.status, 0, result.stderr);
   return result.stdout;
 }
-const installArgs = ['install', '--offline', '--install-links', '--no-fund', '--no-audit', stage];
+const installArgs = ['install', '--offline', '--no-audit', '--no-fund', '--cache', cache, tgz];
 if (process.env.V8_NPM_CLI) {
   command(process.execPath, [process.env.V8_NPM_CLI, ...installArgs]);
 } else if (win) {
@@ -74,5 +86,5 @@ db.exec('CREATE VIRTUAL TABLE ft USING fts5(text); CREATE VIRTUAL TABLE rt USING
 assert(Object.keys(requireInstalled.cache).some(path => path.endsWith(binaryName) && digest(path) === digest(binary)));
 db.close();
 console.log(JSON.stringify({ node: process.version, abi: process.versions.modules, platform: process.platform,
-  arch: process.arch, glibc: process.report.getReport().header.glibcVersionRuntime, files: packed.files.length,
+  arch: process.arch, glibc: process.report.getReport().header.glibcVersionRuntime, files: entries.length,
   sha256: digest(join(binaryDir, binaryName)) }));
