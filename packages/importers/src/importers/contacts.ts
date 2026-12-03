@@ -493,6 +493,7 @@ async function* splitVcardStream(entry: ArchiveEntry, options?: SplitOptions): A
     const sourceTs = extractRevFromCard(completed.card);
     return {
       bytes: Readable.from([completed.card]),
+      bytesHandedOver: true,
       path: `${entry.path}#${completed.ordinal}`,
       mime: 'text/vcard',
       sourceTs,

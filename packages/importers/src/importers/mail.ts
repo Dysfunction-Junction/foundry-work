@@ -436,6 +436,7 @@ async function* splitMboxStream(entry: ArchiveEntry, options?: SplitOptions): As
 
     yield {
       bytes: blockStream(messageBlocks),
+      bytesHandedOver: true,
       path: itemPath,
       mime: 'message/rfc822',
       sourceTs: meta.sourceTs,

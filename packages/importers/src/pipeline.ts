@@ -138,29 +138,59 @@ export interface ImportArchiveOptions {
   checkpoint?: (point: ImportCrashPoint, info: ImportCheckpointInfo) => void;
 }
 
+/**
+ * R31-9 (A-49) buffer ownership. The pipeline always copies an item's chunks into ONE item buffer that it owns; the
+ * caller zeroes that buffer on every refusal (tombstone, deferred collection, duplicate), on errors and after it is
+ * written. The chunks themselves: when the splitter HANDS THEM OVER (`RawItem.bytesHandedOver`: mail `blockStream`
+ * drops each block as it pushes it; calendar and contacts wrap one buffer they no longer use), every chunk is zeroed
+ * as soon as it is no longer needed: after the copy, when the item is over the limit (each chunk as it is dropped or
+ * drained), and when reading fails. Borrowed chunks (the default) are never written to: a splitter may share one
+ * backing Buffer between items (V-7a).
+ */
 async function readItemBytesBounded(
   stream: Readable,
   maxBytes: number,
+  handedOver: boolean,
 ): Promise<{ buffer: Buffer; exceeded: false } | { exceeded: true; observedBytes: number }> {
   const chunks: Buffer[] = [];
   let total = 0;
   let exceeded = false;
-
-  for await (const rawChunk of stream) {
-    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
-    total += chunk.length;
-    if (exceeded) continue;
-    if (total > maxBytes) {
-      // Drop accumulated references immediately and drain the remainder without buffering.
-      chunks.length = 0;
-      exceeded = true;
-      continue;
+  const release = () => {
+    if (handedOver) for (const chunk of chunks) chunk.fill(0);
+    chunks.length = 0;
+  };
+  const drop = (chunk: Buffer) => {
+    if (handedOver) chunk.fill(0);
+  };
+  try {
+    for await (const rawChunk of stream) {
+      let chunk: Buffer;
+      if (Buffer.isBuffer(rawChunk)) {
+        chunk = rawChunk;
+      } else {
+        const view = rawChunk as unknown;
+        chunk = Buffer.from(view as Uint8Array);
+        if (handedOver && view instanceof Uint8Array) view.fill(0);
+      }
+      total += chunk.length;
+      if (exceeded) {
+        drop(chunk);
+        continue;
+      }
+      if (total > maxBytes) {
+        // Drop (and zero) the accumulated chunks immediately and drain the remainder without buffering.
+        release();
+        drop(chunk);
+        exceeded = true;
+        continue;
+      }
+      chunks.push(chunk);
     }
-    chunks.push(chunk);
+    if (exceeded) return { exceeded: true, observedBytes: total };
+    return { buffer: chunks.length === 1 ? Buffer.from(chunks[0]!) : Buffer.concat(chunks), exceeded: false };
+  } finally {
+    release();
   }
-
-  if (exceeded) return { exceeded: true, observedBytes: total };
-  return { buffer: chunks.length === 1 ? Buffer.from(chunks[0]!) : Buffer.concat(chunks), exceeded: false };
 }
 
 async function drainEntryStream(entry: ArchiveEntry): Promise<void> {
@@ -481,7 +511,7 @@ async function runImportArchive(options: ImportArchiveOptions): Promise<ImportRe
       };
       for await (const rawItem of importer.split(entry, { maxItemBytes, onItemError: onSplitError })) {
         globalItemIndex++;
-        const read = await readItemBytesBounded(rawItem.bytes, maxItemBytes);
+        const read = await readItemBytesBounded(rawItem.bytes, maxItemBytes, rawItem.bytesHandedOver === true);
         if (read.exceeded) {
           recordItemError({
             code: 'ITEM_TOO_LARGE',

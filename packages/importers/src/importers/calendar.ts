@@ -276,6 +276,7 @@ export const calendarImporter: Importer = {
     if (parsed.calendarName) tags.push(parsed.calendarName.toLowerCase());
     yield {
       bytes: Readable.from([raw]),
+      bytesHandedOver: true,
       path: entry.path,
       mime: 'text/calendar',
       sourceTs,

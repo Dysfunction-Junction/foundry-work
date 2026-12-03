@@ -17,7 +17,7 @@ import {
   VaultWriter,
 } from '../../vault/codec/dist/index.js';
 import {
-  CONTACTS_SOURCE_ID, contactsImporter, importArchive, loadExistingItemKeys, mailImporter, openArchive,
+  CONTACTS_SOURCE_ID, contactsImporter, importArchive, loadExistingItemKeys, mailImporter, openArchive, tombstoneDigest,
 } from '../dist/index.js';
 import { generateSyntheticMbox, generateSyntheticVcards, writeZipArchive } from '../dist/fixtures/generators.js';
 
@@ -131,6 +131,8 @@ async function runImport({ zipPath, vaultDir, collectionKeyId, unlock }, extra) 
       batchMaxItems: BATCH,
       itemKeys: extra.itemKeys,
       checkpoint: extra.checkpoint,
+      ...(extra.tombstones ? { tombstones: extra.tombstones } : {}),
+      ...(extra.maxItemBytes ? { maxItemBytes: extra.maxItemBytes } : {}),
     });
   } finally {
     writer.release();
@@ -388,4 +390,59 @@ test('two items sharing one backing Buffer: deferring or skipping one never zero
   assert.equal(third.totalItemsDeferred, 0);
   assert.equal(storedBlobs(ctx).length, 2);
   assert.equal(storedCount(ctx), 2);
+});
+
+const OWNED_ENTRY = 'Takeout/TestOnly/owned.bin';
+
+/** R31-9: a splitter that HANDS OVER fresh chunks (`bytesHandedOver`) and keeps references only so the test can look. */
+function handedOverImporter(kept, items) {
+  return {
+    id: 'test-only/owned',
+    matches: entry => entry.path === OWNED_ENTRY,
+    async *split(entry) {
+      for await (const _chunk of entry.open()) { /* drain */ }
+      for (const [index, item] of items.entries()) {
+        const chunks = item.parts.map(part => Buffer.from(part));
+        kept.push(...chunks);
+        const bytes = item.fail
+          ? Readable.from((async function* failing() { yield chunks[0]; throw new Error('TEST ONLY read failure'); })())
+          : Readable.from(chunks);
+        yield { bytes, bytesHandedOver: true, mime: 'application/octet-stream', tags: [], path: `owned/${index}.bin`,
+          sourceTs: '2020-01-01T00:00:00Z' };
+      }
+    },
+  };
+}
+
+test('R31-9: handed-over splitter chunks are zeroed on release: a tombstoned item, an over-limit item and a read failure', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'foundry-r31-9-owned-'));
+  t.after(() => removeTree(root));
+  const zipPath = join(root, 'takeout.zip');
+  const vaultDir = join(root, 'vault');
+  await writeZipArchive(zipPath, [{ path: OWNED_ENTRY, data: Buffer.from('TEST ONLY entry'), compression: 'deflate' }]);
+  const ctx = { zipPath, vaultDir, ...createVault(vaultDir) };
+  const tombKey = randomBytes(32);
+  const redacted = ['TEST ONLY redacted part one, ', 'TEST ONLY redacted part two'];
+  const digest = tombstoneDigest(tombKey, Buffer.from(redacted.join('')));
+  const tombstones = { key: tombKey, set: { size: 1, has: value => value === digest } };
+  const kept = [];
+  const result = await runImport(ctx, {
+    importers: [handedOverImporter(kept, [
+      { parts: redacted },
+      { parts: ['TEST ONLY over the limit '.repeat(8), 'TEST ONLY more '.repeat(8)] },
+      { parts: ['TEST ONLY stored item'] },
+    ])],
+    tombstones, maxItemBytes: 150,
+  });
+  assert.equal(result.totalItemsRefusedRedacted, 1);
+  assert.equal(result.totalItemsImported, 1);
+  assert.equal(kept.length, 5);
+  for (const chunk of kept) assert.ok(chunk.every(byte => byte === 0), 'every handed-over chunk is zeroed');
+  assert.deepEqual(storedBlobs(ctx), [Buffer.from('TEST ONLY stored item')], 'the stored item kept its bytes (the pipeline copy)');
+
+  const failing = [];
+  await assert.rejects(() => runImport(ctx, {
+    importers: [handedOverImporter(failing, [{ parts: ['TEST ONLY first chunk', 'TEST ONLY unread'], fail: true }])],
+  }), /TEST ONLY read failure/u);
+  assert.ok(failing[0].every(byte => byte === 0), 'the chunk read before the failure is zeroed');
 });

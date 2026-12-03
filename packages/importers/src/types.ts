@@ -66,7 +66,17 @@ export interface Archive {
 
 /** Lossless original item produced by an Importer's split stage (Architecture 7). */
 export interface RawItem {
+  /**
+   * The original bytes. R31-9 (A-49): by default the chunks are BORROWED: the pipeline copies them into its own item
+   * buffer and never writes to them (a splitter may share one backing Buffer between items, V-7a).
+   */
   bytes: Readable;
+  /**
+   * R31-9: true when every chunk of `bytes` is HANDED OVER to the pipeline: the splitter keeps no reference it reads
+   * again and shares no chunk with another item. The pipeline then zeroes each chunk as soon as it has copied it, or
+   * when the item is refused or over the limit, or reading fails. The built-in importers set it.
+   */
+  bytesHandedOver?: boolean;
   path: string;
   mime: string;
   sourceTs?: string;
