@@ -16,10 +16,44 @@ import {
 import { CliError, debugText, errorLine, mapError } from '../dist/errors.js';
 import { acquireLock, isProcessAlive } from '../dist/lock.js';
 import { LineEditor, readTwoSecrets, stripOneLineEnding } from '../dist/secrets.js';
-import { cleanEnv, scratch, stdinFile } from './helpers.mjs';
+import { BIN, cleanEnv, scratch, stdinFile } from './helpers.mjs';
 import { closeSync, readdirSync } from 'node:fs';
+import { MUSL_LINE, needsGlibc } from '../bin/foundry.mjs';
 
 const parse = (argv, env = {}) => parseCommandLine(argv, env);
+
+test('ruling 5b: needsGlibc refuses Linux without glibc only', () => {
+  assert.equal(needsGlibc('linux', { glibcVersionRuntime: '2.35' }), false);
+  assert.equal(needsGlibc('linux', {}), true);
+  assert.equal(needsGlibc('linux', undefined), true);
+  assert.equal(needsGlibc('win32', {}), false);
+  assert.equal(needsGlibc('win32', { glibcVersionRuntime: undefined }), false);
+  assert.equal(MUSL_LINE, 'foundry: this build needs Linux with glibc (musl is not supported) [UNSUPPORTED_PLATFORM]\n');
+});
+
+test('ruling 5b: the launcher checks the platform before the program loads (faked report header)', () => {
+  // TEST ONLY preloads: fake the platform and the report header; count getReport calls in a marker on stdout.
+  const fake = (platform, header) => 'data:text/javascript,' + encodeURIComponent(
+    `Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });`
+    + 'let calls = 0; process.report.getReport = () => { calls++; '
+    + (header === null ? "throw new Error('getReport must not run'); };" : `return { header: ${JSON.stringify(header)} }; };`)
+    + "process.on('exit', () => process.stdout.write(`\\ngetReport calls: ${calls}\\n`));");
+  const launch = (platform, header) => spawnSync(process.execPath, ['--import', fake(platform, header), BIN, '--version'],
+    { encoding: 'utf8', env: cleanEnv(), timeout: 60000 });
+  // Linux without glibc (musl): the fixed line, exit 2, and the program never loads (no version printed).
+  const musl = launch('linux', {});
+  assert.equal(musl.status, 2, musl.stderr);
+  assert.equal(musl.stderr, MUSL_LINE);
+  assert.equal(musl.stdout, '\ngetReport calls: 1\n');
+  // Linux with glibc: the program runs.
+  const glibc = launch('linux', { glibcVersionRuntime: '2.35' });
+  assert.equal(glibc.status, 0, glibc.stderr);
+  assert.match(glibc.stdout, /\d+\.\d+\.\d+[\s\S]*getReport calls: 1\n$/u);
+  // Windows: the report is never built.
+  const win = launch('win32', null);
+  assert.equal(win.status, 0, win.stderr);
+  assert.match(win.stdout, /getReport calls: 0\n$/u);
+});
 
 test('location rule: --vault, then FOUNDRY_HOME, then <home>/Foundry', () => {
   assert.equal(resolveHome('somewhere', { FOUNDRY_HOME: 'other' }), resolve('somewhere'));
