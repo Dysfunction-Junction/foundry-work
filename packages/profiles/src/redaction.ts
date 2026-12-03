@@ -218,9 +218,10 @@ function refusalOf(state: VaultProfileState, found: FoundEvent | 'skipped' | und
   if (found === 'skipped') return new RedactNotAllowedError('key-destroyed');
   if (WITHDRAWAL_KINDS.has(found.kind)) return new RedactNotAllowedError('withdrawal-event');
   if (found.kind === 'item.imported') {
-    // An item of an erased profile or collection (its `key.destroyed` event exists, its key may still be active) is
-    // already withdrawn; erasing a whole collection records no per-item tombstone (Architecture 5.7).
-    if (eventWithdrawn(state, found.profile, found.collection)) return new RedactNotAllowedError('key-destroyed');
+    // R31-5: eligibility follows the authenticated KEY STATE only. A destroyed key replays the event as `skipped` (above:
+    // `key-destroyed`). An item whose collection has a `key.destroyed` event while its key is still active (an erasure
+    // stopped between A-48 steps 1 and 2) can still be hashed, so it may be redacted: that records its vault-wide
+    // tombstone before the key is destroyed, and the same bytes stay refused in every other collection afterwards.
     return blobOf(found) === undefined ? new RedactNotAllowedError('not-redactable') : undefined;
   }
   if (!underOwnerSystem(found)) return new RedactNotAllowedError('not-redactable');

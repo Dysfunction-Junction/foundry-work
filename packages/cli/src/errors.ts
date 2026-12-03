@@ -141,8 +141,7 @@ export const REDACT_REFUSALS: Readonly<Record<string, string>> = {
   'unknown-seq': 'nothing to redact: the vault holds no event with that sequence number; nothing was changed',
   'withdrawal-event': 'an erasure, consent withdrawal or redaction record cannot be redacted (that could undo it); '
     + 'nothing was changed',
-  'key-destroyed': 'that item is already erased (its key is destroyed, or its profile or collection was erased); '
-    + 'nothing was changed',
+  'key-destroyed': 'that item is already erased (its key is destroyed); nothing was changed',
   'subject-not-erased': 'a consent record or a custom collection name can be redacted only after its profile or '
     + 'collection is erased; nothing was changed',
   'not-redactable': 'only an imported item, or the consent record or custom collection name of an erased profile or '

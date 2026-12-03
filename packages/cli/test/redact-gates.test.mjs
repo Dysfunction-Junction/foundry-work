@@ -595,3 +595,30 @@ test('R31-1: a normal append after indexing keeps the incremental path (no rebui
   assert.equal((await h.hits('quindarvel')).length, 1);
   assert.equal(readIndexGeneration(indexDir, vaultIdOf(vaultDir)).active, active, 'still the same generation after the seal');
 });
+
+test('R31-5: between erase steps 1 and 2 the item key is still active, so the item can be redacted; its tombstone then blocks the bytes elsewhere', async t => {
+  const h = await redactionHome(t);
+  const COLLECTION = 'partner/google-takeout/mail/2023';
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+  const partnerArchive = await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]);
+  await h.ok(['import', partnerArchive, '--profile', 'partner']);
+  const partnerSeq = await h.seqOf(WORDS.partner);
+  // The erasure stops after step 1: the key.destroyed event is durable, the collection key is still active.
+  const hooks = { eraseCheckpoint: at => { if (at === 'after-event') throw new Error('TEST ONLY crash after step 1'); } };
+  const stopped = await h.run(['collection', 'erase', COLLECTION, '--confirm', COLLECTION], { ...STDIN, hooks });
+  assert.notEqual(stopped.code, 0);
+  const status = JSON.parse((await h.ok(['erase', 'status', COLLECTION, '--json'])).stdout);
+  assert.equal(status.hidden, true);
+  assert.equal(status.keyDestroyed.onCopies, 0, 'step 2 has not run: the key is still active');
+  // The redaction is accepted (the item's key is active), so its vault-wide tombstone is recorded.
+  const redacted = JSON.parse((await h.ok([...redactArgv([partnerSeq]), '--json'])).stdout);
+  assert.deepEqual([redacted.redactions[0].hidden, redacted.redactions[0].removedFromIndex], [true, true]);
+  const redaction = vaultRecords(join(h.home, 'vault')).events.find(e => e.kind === 'redaction.applied');
+  assert.deepEqual(Object.keys(redaction.body).sort(), ['target_ref', 'tombstone']);
+  // The erasure completes; afterwards the same bytes are refused in another collection of another profile.
+  await h.ok(['collection', 'erase', COLLECTION, '--confirm', COLLECTION]);
+  const elsewhere = await h.importJson(['import', partnerArchive, '--collection', 'me/test-only-elsewhere']);
+  assert.deepEqual([elsewhere.itemsAdded, elsewhere.itemsRefusedRedacted], [0, 1], 'the tombstone blocks the bytes elsewhere');
+  assert.equal((await h.hits(WORDS.partner)).length, 0);
+});
