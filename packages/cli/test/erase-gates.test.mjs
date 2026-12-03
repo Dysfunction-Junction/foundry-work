@@ -87,8 +87,8 @@ test('P-2a gate 2: profile erase hides every collection; display name and scoped
   assert.ok(!JSON.stringify([...state.profiles.values()]).includes('TEST ONLY Partner Label'));
 });
 
-/** Every file under `dir`, recursively. */
-function filesUnder(dir) {
+/** Every file under `dir`, recursively. Also used by the P-2b gate 5 (`redact-gates.test.mjs`). */
+export function filesUnder(dir) {
   const out = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name);

@@ -1,0 +1,411 @@
+// TEST ONLY: P-2b (A-49) gate tests 1 to 9 for `foundry redact`. Imported from `profiles-cli.test.mjs` (the package
+// test script lists its files explicitly). Every gate needs the P-2b command or library functions, so each one fails on
+// main (no `redact` command, no `redactEvents`, no tombstone check in the importer). Synthetic data only.
+import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
+import { cpSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { test } from 'node:test';
+import { blobTombstone, readIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex } from 'foundry-index';
+import { loadVaultProfileState, redactEvents } from 'foundry-profiles';
+import { syntheticEmail, tombstoneDigest, writeZipArchive } from 'importers';
+import { decodeKeyring, decodeVaultMetadata, openVaultReplay, tombstoneKey } from 'vault';
+import { loadProjection } from '../dist/derive.js';
+import { REDACT_LIMITS, REDACT_REFUSALS } from '../dist/errors.js';
+import { keyStates } from './erase-cli.test.mjs';
+import { filesUnder } from './erase-gates.test.mjs';
+import { initVault, PASSPHRASE, runInline, scratch } from './helpers.mjs';
+
+const credential = { passphrase: PASSPHRASE };
+const STDIN = { stdin: `${PASSPHRASE}\n` };
+const vaultIdOf = vaultDir => decodeVaultMetadata(readFileSync(join(vaultDir, 'VAULT.json'))).vault_id;
+/** Synthetic marker words: `gone` is redacted, `kept` shares its collection and stays. */
+const WORDS = { gone: 'plovastrine', kept: 'mirquellon', partner: 'tazzelwick' };
+const Y2023 = { mbox: 'Tue Apr 11 14:30:00 +0000 2023', rfc: 'Tue, 11 Apr 2023 14:30:00 +0000' };
+
+function message(id, subject, body) {
+  return [
+    `From ${id}@xxx ${Y2023.mbox}`,
+    `From: <${syntheticEmail('sender-p2b')}>`,
+    `To: <${syntheticEmail('recipient-p2b')}>`,
+    `Date: ${Y2023.rfc}`,
+    `Subject: ${subject}`,
+    'Content-Type: text/plain; charset="utf-8"',
+    '',
+    body,
+    '',
+  ].join('\r\n');
+}
+
+async function mailArchive(dir, name, messages, mboxPath = 'Takeout/Mail/All mail Including Spam and Trash.mbox') {
+  const path = join(dir, name);
+  await writeZipArchive(path, [{ path: mboxPath, data: Buffer.from(messages.join(''), 'utf8'), compression: 'deflate' }]);
+  return path;
+}
+
+/** A vault with `me` and two owner mails in the same 2023 collection, imported and indexed. */
+async function redactionHome(t, { goneBody } = {}) {
+  const dir = scratch(t, 'foundry-redact-');
+  const { home, recoveryKey } = await initVault(dir);
+  const run = (argv, options = STDIN) => runInline(dir, [...argv, '--vault', home, '--passphrase-stdin'], options);
+  const ok = async argv => {
+    const result = await run(argv);
+    assert.equal(result.code, 0, `${argv.join(' ')}: ${result.stderr}`);
+    return result;
+  };
+  await ok(['profile', 'add', 'me', '--display-name', 'TEST ONLY Owner']);
+  const goneMessage = message(3001, 'Owner gone', goneBody ?? `Gone text ${WORDS.gone}.`);
+  const keptMessage = message(3002, 'Owner kept', `Kept text ${WORDS.kept}.`);
+  const archive = await mailArchive(dir, 'owner.zip', [goneMessage, keptMessage]);
+  await ok(['import', archive]);
+  const hits = async word => JSON.parse((await ok(['search', word, '--json'])).stdout).results;
+  const seqOf = async word => {
+    const found = await hits(word);
+    assert.equal(found.length, 1, `${word} is found once`);
+    return found[0].eventSeq;
+  };
+  const importJson = async (argv) => JSON.parse((await ok([...argv, '--json'])).stdout);
+  return { dir, home, recoveryKey, run, ok, hits, seqOf, importJson, archive, goneMessage, keptMessage };
+}
+
+const redactArgv = seqs => ['redact', ...seqs.map(String), '--confirm', seqs.join(',')];
+
+/** Every event of the vault (seq, kind, body), and the blob records (keyId, blobId), from one read-only replay. */
+function vaultRecords(vaultDir) {
+  const source = openVaultReplay(vaultDir, credential);
+  const events = [];
+  const blobs = [];
+  try {
+    for (const entry of source.replay()) {
+      if (entry.type === 'event') events.push({ seq: entry.seq, kind: entry.event.kind, body: entry.event.body, keyId: entry.keyId });
+      else if (entry.type === 'blob') blobs.push({ keyId: entry.keyId, blobId: entry.blobId });
+    }
+  } finally {
+    source.close();
+  }
+  return { events, blobs };
+}
+
+/** SHA-256 of every file of the vault folder, by relative path: a refused redaction must change none of them. */
+function vaultSnapshot(vaultDir) {
+  const out = {};
+  for (const file of filesUnder(vaultDir)) out[relative(vaultDir, file)] = createHash('sha256').update(readFileSync(file)).digest('hex');
+  return out;
+}
+
+function lastEvent(vaultDir) {
+  const { events } = vaultRecords(vaultDir);
+  return events.at(-1).seq;
+}
+
+test('P-2b gate 1: redacting one item hides it, the other item of the collection stays, verify passes, rebuild = incremental', async t => {
+  const h = await redactionHome(t);
+  const seq = await h.seqOf(WORDS.gone);
+  const done = await h.ok([...redactArgv([seq]), '--json']);
+  const out = JSON.parse(done.stdout);
+  assert.deepEqual(out.redactions, [{ seq, hidden: true, removedFromIndex: true, keyDestroyed: 'not-yet', itemsHidden: 1 }]);
+  assert.equal(out.itemsHiddenTotal, 1);
+  assert.deepEqual(out.limits, REDACT_LIMITS.slice(1));
+  assert.equal((await h.hits(WORDS.gone)).length, 0, 'the redacted item is no longer found');
+  assert.equal((await h.hits(WORDS.kept)).length, 1, 'the other item of the same collection is still found');
+  const verified = await runInline(h.dir, ['vault', 'verify', '--vault', h.home]);
+  assert.equal(verified.code, 0, verified.stderr);
+  const incremental = { gone: (await h.hits(WORDS.gone)).length, kept: (await h.hits(WORDS.kept)).map(hit => hit.itemId) };
+  await h.ok(['index', 'rebuild']);
+  const rebuilt = { gone: (await h.hits(WORDS.gone)).length, kept: (await h.hits(WORDS.kept)).map(hit => hit.itemId) };
+  assert.deepEqual(rebuilt, incremental, 'a full rebuild shows the same result as the incremental path');
+  // The text output: three state lines per seq (never one word), the total, and the fixed limits.
+  const again = await h.ok(redactArgv([seq]));
+  assert.match(again.stdout, new RegExp(`^Event ${seq}:\\n  Hidden: yes\\n  Removed from the index: yes\\n  Key destroyed: not yet `, 'u'));
+  assert.match(again.stdout, /^Items hidden in total: 1$/mu);
+  assert.ok(again.stdout.includes(REDACT_LIMITS.join('\n')));
+  assert.doesNotMatch(again.stdout, /\bdeleted\b/iu);
+});
+
+test('P-2b gate 2: re-import of redacted bytes is refused for (a) the same archive, (b) a renamed path, (c) a different collection', async t => {
+  const h = await redactionHome(t);
+  const vaultDir = join(h.home, 'vault');
+  const seq = await h.seqOf(WORDS.gone);
+  await h.ok(redactArgv([seq]));
+  const blobsBefore = vaultRecords(vaultDir).blobs.length;
+  const keysBefore = keyStates(h.home);
+
+  // (a) The same archive. The tombstone check runs FIRST, so the redacted item counts as itemsRefusedRedacted and NOT
+  // as itemsAlreadyPresent (the kept item is the only one already present).
+  const same = await h.importJson(['import', h.archive]);
+  assert.deepEqual([same.itemsAdded, same.itemsAlreadyPresent, same.itemsRefusedRedacted, same.itemsSkipped], [0, 1, 1, 0]);
+  const text = await h.ok(['import', h.archive]);
+  assert.match(text.stdout, /^Refused because an identical item was redacted earlier: 1\.$/mu);
+
+  // (b) The same bytes under another archive name and mbox path: counted as itemsRefusedRedacted; no new blob.
+  const renamed = await mailArchive(h.dir, 'renamed-export.zip', [h.goneMessage], 'Takeout/Mail/Renamed folder.mbox');
+  const second = await h.importJson(['import', renamed]);
+  assert.deepEqual([second.itemsAdded, second.itemsAlreadyPresent, second.itemsRefusedRedacted], [0, 0, 1]);
+  assert.equal(vaultRecords(vaultDir).blobs.length, blobsBefore, 'no new blob was written');
+
+  // (c) The same bytes into a different collection: counted as itemsRefusedRedacted; no new blob and no new key.
+  const elsewhere = await h.importJson(['import', renamed, '--collection', 'me/test-only-elsewhere']);
+  assert.deepEqual([elsewhere.itemsAdded, elsewhere.itemsRefusedRedacted, elsewhere.collectionsCreated], [0, 1, 0]);
+  assert.equal(vaultRecords(vaultDir).blobs.length, blobsBefore, 'no new blob was written');
+  assert.deepEqual(keyStates(h.home), keysBefore, 'no new key was created');
+  assert.equal((await h.hits(WORDS.gone)).length, 0);
+});
+
+test('P-2b gate 3: the importer HMAC equals the index (projectBlob) HMAC and the event tombstone on a multi-frame item', async t => {
+  // About 1.5 MiB of body: the stored item spans two 1 MiB frames. Hex lines from a fixed seed, so the archive does not
+  // compress like a zip bomb (the importer's expansion limit) and the test stays deterministic.
+  const filler = Array.from({ length: 20_000 }, (_, i) => createHash('sha256').update(`test-only-${i}`).digest('hex')
+    + createHash('sha256').update(`test-only-b-${i}`).digest('hex').slice(0, 12)).join('\r\n');
+  const h = await redactionHome(t, { goneBody: `Gone text ${WORDS.gone}.\r\n${filler}` });
+  const vaultDir = join(h.home, 'vault');
+  const id = vaultIdOf(vaultDir);
+  const seq = await h.seqOf(WORDS.gone);
+  await h.ok(redactArgv([seq]));
+  const { events } = vaultRecords(vaultDir);
+  const target = events.find(event => event.seq === seq);
+  const redaction = events.find(event => event.kind === 'redaction.applied');
+  assert.deepEqual(Object.keys(redaction.body).sort(), ['target_ref', 'tombstone'], 'the pinned case (i) body');
+  assert.equal(redaction.body.target_ref, seq);
+  const unlocked = decodeKeyring(readFileSync(join(vaultDir, 'keyring', 'keyring.json')), credential, id);
+  const tomb = tombstoneKey(unlocked.masterKey, id);
+  const source = openVaultReplay(vaultDir, credential);
+  try {
+    let location;
+    for (const entry of source.replay()) {
+      if (entry.type === 'blob' && entry.keyId === target.keyId && entry.blobId === target.body.blob) location = entry.location;
+    }
+    assert.ok(location, 'the original is still in the vault (until P-2c)');
+    const frames = [...source.streamBlob(location)].map(frame => Buffer.from(frame));
+    assert.ok(frames.length > 1, `the item spans more than one frame (${frames.length})`);
+    const plaintext = Buffer.concat(frames);
+    assert.ok(plaintext.length > 1024 * 1024);
+    const importerDigest = tombstoneDigest(tomb, plaintext);
+    assert.equal(importerDigest, blobTombstone(source, location, tomb), 'importer HMAC = projectBlob HMAC');
+    assert.equal(importerDigest, redaction.body.tombstone, 'importer HMAC = the redaction event tombstone');
+  } finally {
+    source.close();
+    tomb.fill(0);
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+  }
+  // And end to end: the real importer refuses the large item.
+  const again = await h.importJson(['import', h.archive]);
+  assert.equal(again.itemsRefusedRedacted, 1);
+  assert.equal((await h.hits(WORDS.gone)).length, 0);
+});
+
+test('P-2b gate 4: identical bytes in two collections are both hidden by one redaction, and the count says so', async t => {
+  const h = await redactionHome(t);
+  await h.ok(['import', h.archive, '--collection', 'me/test-only-copy']);
+  const before = await h.hits(WORDS.gone);
+  assert.equal(before.length, 2, 'the same bytes are stored in two collections');
+  const out = JSON.parse((await h.ok([...redactArgv([before[0].eventSeq]), '--json'])).stdout);
+  assert.equal(out.redactions[0].itemsHidden, 2);
+  assert.equal(out.itemsHiddenTotal, 2);
+  assert.equal((await h.hits(WORDS.gone)).length, 0, 'both copies are hidden');
+  assert.equal((await h.hits(WORDS.kept)).length, 2, 'the other item stays in both collections');
+  const text = await h.ok(['redact', 'status', String(before[0].eventSeq)]);
+  assert.match(text.stdout, /^  Items hidden: 2$/mu, 'the status of the redaction reports both copies');
+});
+
+test('P-2b gate 5: after a redaction the word is absent from every index file (database, WAL, journal); old index key retired', async t => {
+  const h = await redactionHome(t);
+  const vaultDir = join(h.home, 'vault');
+  const id = vaultIdOf(vaultDir);
+  const seq = await h.seqOf(WORDS.gone);
+  // An unencrypted index (test-only policy), so the bytes on disk can be searched.
+  const plain = join(h.dir, 'plain-index');
+  mkdirSync(plain);
+  const options = {
+    directory: plain, vaultDirectory: vaultDir, credential,
+    policy: { adapter: 'plain', allowPlain: true, checkDiskEncryption: () => true },
+    projection: await loadProjection(),
+  };
+  rebuildIndex(options);
+  const marker = Buffer.from(WORDS.gone, 'utf8');
+  const holding = () => filesUnder(plain).filter(file => readFileSync(file).includes(marker));
+  assert.ok(holding().length > 0, 'the word is on disk before the redaction (the check can see it)');
+  const old = readIndexGeneration(plain, id).active;
+  assert.ok(old);
+  const result = redactEvents(vaultDir, credential, [seq], {
+    index: { generation: () => readIndexGeneration(plain, id), ensure: isCurrent => rebuildIndexUnlessCurrent(options, isCurrent) },
+  });
+  // A second index folder beside the CLI's own means two active index keys, so the derived `removedFromIndex` stays
+  // false by design (it requires no other active index key). This gate checks this folder directly.
+  assert.equal(result.rebuiltIndex, true);
+  assert.equal(result.appendedEvents, 1);
+  assert.deepEqual(holding(), [], 'no index file (database, WAL, journal) holds the word');
+  const now = readIndexGeneration(plain, id);
+  assert.notEqual(now.active, old, 'a new generation');
+  assert.deepEqual([now.staged, now.retiring], [null, null]);
+  assert.ok(now.lastSeq >= result.redactions[0].eventSeq, 'the generation covers the redaction event');
+  assert.equal(filesUnder(plain).some(file => file.includes(old)), false, 'the old generation files are removed');
+  const unlocked = decodeKeyring(readFileSync(join(vaultDir, 'keyring', 'keyring.json')), credential, id);
+  try {
+    assert.equal(unlocked.keyring.keys.find(entry => entry.key_id === old)?.state, 'destroyed', 'the old index key is retired');
+  } finally {
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+  }
+  assert.equal(searchIndex(options, WORDS.kept, {}).length, 1, 'the other item stays searchable');
+});
+
+test('P-2b gate 6: a restore from a copy sealed before the redaction keeps the item hidden and still refuses its import', async t => {
+  const h = await redactionHome(t);
+  const vaultDir = join(h.home, 'vault');
+  const seq = await h.seqOf(WORDS.gone);
+  const drive = join(h.dir, 'drive');
+  mkdirSync(drive);
+  const hooks = { secondCopyProbe: () => ({ type: 'ntfs', method: 'injected' }) };
+  for (const argv of [['vault', 'copy', 'init', drive, '--label', 'test-copy'], ['vault', 'seal', drive]]) {
+    const done = await h.run(argv, { ...STDIN, hooks });
+    assert.equal(done.code, 0, done.stderr);
+  }
+  await h.ok(redactArgv([seq]));
+  // Restore: a full home whose vault holds the copy's sealed files and keyring, plus the working open segment (the
+  // redaction event is there). The index is gone and is rebuilt from the restored vault.
+  const restoreHome = join(h.dir, 'restore-home');
+  cpSync(h.home, restoreHome, { recursive: true });
+  const restoredVault = join(restoreHome, 'vault');
+  for (const name of ['VAULT.json', 'HEAD.json', 'segments', 'keyring']) {
+    rmSync(join(restoredVault, name), { recursive: true, force: true });
+    cpSync(join(drive, name), join(restoredVault, name), { recursive: true });
+  }
+  rmSync(join(restoreHome, 'index'), { recursive: true, force: true });
+  const restored = { directory: join(h.dir, 'restore-index'), vaultDirectory: restoredVault, credential, projection: await loadProjection() };
+  rebuildIndex(restored);
+  assert.equal(searchIndex(restored, WORDS.gone, {}).length, 0, 'the item stays hidden after the restore');
+  assert.equal(searchIndex(restored, WORDS.kept, {}).length, 1, 'the other item is restored');
+  const runRestored = argv => runInline(h.dir, [...argv, '--vault', restoreHome, '--passphrase-stdin', '--json'], STDIN);
+  const imported = await runRestored(['import', h.archive]);
+  assert.equal(imported.code, 0, imported.stderr);
+  assert.equal(JSON.parse(imported.stdout).itemsRefusedRedacted, 1, 'an import from the restored state is still refused');
+  const found = await runRestored(['search', WORDS.gone]);
+  assert.equal(JSON.parse(found.stdout).results.length, 0);
+});
+
+test('P-2b gate 7: after erasing partner, its consent record and custom binding can be redacted; a live profile\'s cannot', async t => {
+  const h = await redactionHome(t);
+  const vaultDir = join(h.home, 'vault');
+  const NOTE = 'TEST ONLY consent note qorvanthel';
+  const CUSTOM = 'partner/test-only-custom-zephyrine';
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['profile', 'add', 'other']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them', '--note', NOTE]);
+  await h.ok(['consent', 'record', 'other', '--basis', 'exported-by-them']);
+  const partnerArchive = await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]);
+  await h.ok(['import', partnerArchive, '--profile', 'partner', '--collection', CUSTOM]);
+  const consents = JSON.parse((await h.ok(['consent', 'list', '--json'])).stdout).consents;
+  const consentSeq = consents.find(c => c.profile === 'partner').eventSeq;
+  const otherSeq = consents.find(c => c.profile === 'other').eventSeq;
+  const bindingSeq = vaultRecords(vaultDir).events.find(e => e.kind === 'collection.created' && e.body?.collection === CUSTOM)?.seq;
+  assert.ok(bindingSeq, 'the custom binding event exists');
+
+  // Before the erasure: refused, nothing written.
+  for (const target of [consentSeq, bindingSeq]) {
+    const refused = await h.run(redactArgv([target]));
+    assert.equal(refused.code, 2);
+    assert.equal(refused.stderr, `foundry: ${REDACT_REFUSALS['subject-not-erased']} [REDACT_NOT_ALLOWED]\n`);
+  }
+  await h.ok(['profile', 'erase', 'partner', '--confirm', 'partner']);
+  const stateBefore = loadVaultProfileState(vaultDir, credential);
+  const traces = state => JSON.stringify({
+    history: state.consentHistory, consents: [...state.consents.values()], collections: [...state.collections.keys()],
+  });
+  assert.ok(traces(stateBefore).includes(CUSTOM) || traces(stateBefore).includes(NOTE),
+    'the erasure alone leaves a trace of the consent record or the custom name in the replay (the reason for case ii)');
+
+  const out = JSON.parse((await h.ok([...redactArgv([consentSeq, bindingSeq]), '--json'])).stdout);
+  assert.deepEqual(out.redactions.map(r => [r.seq, r.hidden, r.removedFromIndex, r.keyDestroyed, r.itemsHidden]),
+    [[consentSeq, true, true, 'not-yet', 0], [bindingSeq, true, true, 'not-yet', 0]]);
+  const redactions = vaultRecords(vaultDir).events.filter(e => e.kind === 'redaction.applied');
+  assert.deepEqual(redactions.map(e => e.body), [{ target_ref: consentSeq }, { target_ref: bindingSeq }], 'the pinned case (ii) body');
+  const stateAfter = loadVaultProfileState(vaultDir, credential);
+  assert.equal(stateAfter.consentHistory.some(c => c.eventSeq === consentSeq), false, 'the consent record is gone from the replay');
+  assert.equal(stateAfter.collections.has(CUSTOM), false, 'the custom binding is gone from the replay');
+  assert.ok(!traces(stateAfter).includes(CUSTOM) && !traces(stateAfter).includes(NOTE), 'no trace of either is left');
+  const listed = await h.ok(['consent', 'list', '--reveal', '--json']);
+  assert.ok(!listed.stdout.includes(NOTE));
+  const collections = await h.ok(['collection', 'list', '--reveal', '--json']);
+  assert.ok(!collections.stdout.includes(CUSTOM));
+
+  // A live profile's consent record: refused.
+  const live = await h.run(redactArgv([otherSeq]));
+  assert.equal(live.code, 2);
+  assert.match(live.stderr, /\[REDACT_NOT_ALLOWED\]\n$/u);
+  assert.ok(live.stderr.includes(REDACT_REFUSALS['subject-not-erased']));
+});
+
+test('P-2b gate 8: a crash after step 1 (and inside the rebuild) resumes on the next run; a further run is a no-op', async t => {
+  for (const point of ['after-event', 'index-before-publish']) {
+    const h = await redactionHome(t);
+    const vaultDir = join(h.home, 'vault');
+    const seq = await h.seqOf(WORDS.gone);
+    const hooks = { redactCheckpoint: at => { if (at === point) throw new Error(`TEST ONLY crash at ${at}`); } };
+    const crashed = await h.run(redactArgv([seq]), { ...STDIN, hooks });
+    assert.notEqual(crashed.code, 0, `${point}: the command stops`);
+    const afterCrash = lastEvent(vaultDir);
+    const status = JSON.parse((await h.ok(['redact', 'status', String(seq), '--json'])).stdout);
+    assert.deepEqual([status.hidden, status.removedFromIndex, status.keyDestroyed], [true, false, 'not-yet'],
+      `${point}: step 1 is durable, the index is not yet rebuilt`);
+    const resumed = JSON.parse((await h.ok([...redactArgv([seq]), '--json'])).stdout);
+    assert.deepEqual([resumed.redactions[0].hidden, resumed.redactions[0].removedFromIndex], [true, true]);
+    assert.equal(lastEvent(vaultDir), afterCrash, `${point}: the resume appends no second redaction event`);
+    assert.equal(vaultRecords(vaultDir).events.filter(e => e.kind === 'redaction.applied').length, 1);
+    assert.equal((await h.hits(WORDS.gone)).length, 0);
+    const snapshot = vaultSnapshot(vaultDir);
+    const generation = readIndexGeneration(join(h.home, 'index'), vaultIdOf(vaultDir)).active;
+    await h.ok(redactArgv([seq]));
+    assert.deepEqual(vaultSnapshot(vaultDir), snapshot, `${point}: a further run writes nothing to the vault`);
+    assert.equal(readIndexGeneration(join(h.home, 'index'), vaultIdOf(vaultDir)).active, generation, 'and does not rebuild');
+  }
+});
+
+test('P-2b gate 9: every refusal reason; a batch with one bad seq writes nothing', async t => {
+  const h = await redactionHome(t);
+  const vaultDir = join(h.home, 'vault');
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+  const partnerArchive = await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]);
+  await h.ok(['import', partnerArchive, '--profile', 'partner']);
+  const partnerSeq = await h.seqOf(WORDS.partner);
+  const goneSeq = await h.seqOf(WORDS.gone);
+  const keptSeq = await h.seqOf(WORDS.kept);
+  const consentSeq = JSON.parse((await h.ok(['consent', 'list', '--json'])).stdout).consents[0].eventSeq;
+  await h.ok(redactArgv([goneSeq]));
+  await h.ok(['collection', 'erase', 'partner/google-takeout/mail/2023', '--confirm', 'partner/google-takeout/mail/2023']);
+  const events = vaultRecords(vaultDir).events;
+  const redactionSeq = events.find(e => e.kind === 'redaction.applied').seq;
+  const destroyedSeq = events.find(e => e.kind === 'key.destroyed').seq;
+  const profileSeq = events.find(e => e.kind === 'profile.created').seq;
+  const cases = [
+    ['unknown-seq', 999_999],
+    ['withdrawal-event', redactionSeq],
+    ['withdrawal-event', destroyedSeq],
+    ['key-destroyed', partnerSeq],
+    ['subject-not-erased', consentSeq],
+    ['not-redactable', profileSeq],
+  ];
+  const snapshot = vaultSnapshot(vaultDir);
+  for (const [reason, seq] of cases) {
+    const refused = await h.run(redactArgv([seq]));
+    assert.equal(refused.code, 2, `${reason}: ${refused.stderr}`);
+    assert.equal(refused.stderr, `foundry: ${REDACT_REFUSALS[reason]} [REDACT_NOT_ALLOWED]\n`, reason);
+    assert.ok(!refused.stderr.includes(String(seq)), `${reason}: the seq is not echoed`);
+  }
+  // A batch with one good and one bad seq: the whole batch is refused before anything is written.
+  const batch = await h.run(redactArgv([keptSeq, 999_999]));
+  assert.equal(batch.code, 2);
+  assert.match(batch.stderr, /\[REDACT_NOT_ALLOWED\]\n$/u);
+  assert.deepEqual(vaultSnapshot(vaultDir), snapshot, 'no refused redaction changed any vault file');
+  assert.equal((await h.hits(WORDS.kept)).length, 1, 'the good seq of the refused batch is still found');
+  // Usage errors (no key read): a missing or different --confirm.
+  for (const argv of [['redact', String(keptSeq)], ['redact', String(keptSeq), '--confirm', String(goneSeq)]]) {
+    const bad = await h.run(argv);
+    assert.equal(bad.code, 1);
+    assert.equal(bad.kdf, 0, 'a usage error runs no KDF');
+    assert.match(bad.stderr, /\[USAGE\]\n$/u);
+  }
+  assert.deepEqual(vaultSnapshot(vaultDir), snapshot);
+});

@@ -619,3 +619,5 @@ await import('./erase-cli.test.mjs');
 await import('./erase-gates.test.mjs');
 await import('./erase-r1-cli.test.mjs');
 await import('./erase-r2-cli.test.mjs');
+// P-2b (A-49): the redaction gate tests (gates 1 to 9), in their own module for the same reason.
+await import('./redact-gates.test.mjs');
