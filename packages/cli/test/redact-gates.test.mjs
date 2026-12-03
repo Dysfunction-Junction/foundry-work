@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { blobTombstone, readIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex } from 'foundry-index';
@@ -284,6 +284,13 @@ test('P-2b gate 6: a restore from a copy sealed before the redaction keeps the i
     rmSync(join(restoredVault, name), { recursive: true, force: true });
     cpSync(join(drive, name), join(restoredVault, name), { recursive: true });
   }
+  // A sealed copy's folders are read-only on POSIX and cpSync keeps that mode. A restore makes the working vault
+  // writable again before the next write (the import below appends); P-4's restore drill owns doing this for users.
+  const writable = dir => {
+    chmodSync(dir, 0o700);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) if (entry.isDirectory()) writable(join(dir, entry.name));
+  };
+  writable(restoredVault);
   rmSync(join(restoreHome, 'index'), { recursive: true, force: true });
   const restored = { directory: join(h.dir, 'restore-index'), vaultDirectory: restoredVault, credential, projection: await loadProjection() };
   rebuildIndex(restored);
