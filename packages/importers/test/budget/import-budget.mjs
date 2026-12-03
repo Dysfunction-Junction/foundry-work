@@ -11,7 +11,7 @@ import {
   signingPublicKey,
   verifyVault,
 } from '../../../vault/codec/dist/index.js';
-import { writeSyntheticLargeMboxZip } from '../../dist/index.js';
+import { writeSyntheticLargeMboxZip } from '../../dist/fixtures/generators.js';
 import { measurePeakRss } from './peak-rss.mjs';
 
 assert.equal(process.versions.node, '24.22.3', `Expected pinned Node 24.22.3, got ${process.versions.node}`);

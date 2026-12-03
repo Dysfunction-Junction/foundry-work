@@ -6,7 +6,7 @@ import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { syntheticEmail, writeZipArchive } from 'importers';
+import { syntheticEmail, writeZipArchive } from 'importers/fixtures';
 import { decodeKeyring, decodeRecoveryKey, decodeVaultMetadata } from 'vault';
 import { parseCommandLine } from '../dist/args.js';
 import { ERASE_CONSENT_NOTE, ERASE_LIMITS } from '../dist/errors.js';

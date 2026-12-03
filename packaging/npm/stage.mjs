@@ -43,13 +43,19 @@ for (const file of allowed) {
       const { version, type, main, exports, imports, license, dependencies: declared, optionalDependencies } =
         JSON.parse(readFileSync(source));
       const runtime = { ...declared };
+      let runtimeExports = exports;
+      if (name === 'importers') {
+        // The synthetic fixture generators stay in the checkout: the tester package exports the runtime entry only.
+        assert.deepEqual(Object.keys(exports), ['.', './fixtures'], 'Review the exports of importers');
+        runtimeExports = { '.': exports['.'] };
+      }
       // node-addon-api supplies C++ headers only. Both compiled addons are already staged.
       if (name === addon) delete runtime['node-addon-api'];
       assert.equal(Object.keys(optionalDependencies ?? {}).length, 0, 'Review optional dependencies of ' + name);
       for (const [dependency, required] of Object.entries(runtime)) {
         assert.equal(dependencies[dependency], required, 'Review bundled dependency of ' + name + ': ' + dependency);
       }
-      writeFileSync(destination, JSON.stringify({ name, version, type, main, exports, imports, license, dependencies: runtime }, null, 2) + '\n');
+      writeFileSync(destination, JSON.stringify({ name, version, type, main, exports: runtimeExports, imports, license, dependencies: runtime }, null, 2) + '\n');
       continue;
     }
     if (name === addon && relative.startsWith('prebuilds/')) {

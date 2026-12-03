@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { syntheticEmail } from 'importers';
+import { syntheticEmail } from 'importers/fixtures';
 import { openSqlDriver, readIndexGeneration } from 'foundry-index';
 import { decodeKeyring, decodeVaultMetadata, ensureCollectionKeys, openVaultReplay, VaultWriter } from 'vault';
 import { ERASE_CONSENT_NOTE } from '../dist/errors.js';

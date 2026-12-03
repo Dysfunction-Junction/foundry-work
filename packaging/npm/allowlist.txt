@@ -64,7 +64,6 @@ node_modules/importers/dist/archive/errors.js
 node_modules/importers/dist/archive/multipart.js
 node_modules/importers/dist/archive/zip-reader.js
 node_modules/importers/dist/defaults.js
-node_modules/importers/dist/fixtures/generators.js
 node_modules/importers/dist/importers/calendar.js
 node_modules/importers/dist/importers/contacts.js
 node_modules/importers/dist/importers/content-line.js

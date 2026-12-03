@@ -4,7 +4,7 @@ import { cpSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
-import { writeMultiPartTakeoutFolder } from 'importers';
+import { writeMultiPartTakeoutFolder } from 'importers/fixtures';
 import { cleanupDir, measureCliPeakRss } from './peak-rss.mjs';
 
 assert.equal(process.versions.node, '24.22.3', `Expected pinned Node 24.22.3, got ${process.versions.node}`);

@@ -277,7 +277,8 @@ test('search text deriver: mail, contact, calendar and plain text give chunks; o
   assert.equal(projection.version, DERIVER_VERSION);
   assert.notEqual(DERIVER_VERSION, 1);
   const parsers = await import('importers');
-  const mail = Buffer.from(`From: TEST ONLY <${parsers.syntheticEmail('sender')}>\r\nSubject: Synthetic quarterly\r\n\r\nTEST ONLY body words\r\n`);
+  const { syntheticEmail } = await import('importers/fixtures');
+  const mail = Buffer.from(`From: TEST ONLY <${syntheticEmail('sender')}>\r\nSubject: Synthetic quarterly\r\n\r\nTEST ONLY body words\r\n`);
   assert.match(itemText(parsers, 'message/rfc822', mail), /Subject: Synthetic quarterly[\s\S]*TEST ONLY body words/u);
   const card = Buffer.from('BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Given9 Family9\r\nEND:VCARD\r\n');
   assert.match(itemText(parsers, 'text/vcard', card), /Given9 Family9/u);
@@ -295,15 +296,16 @@ test('search text deriver: mail, contact, calendar and plain text give chunks; o
 
 test('calendar search text: the calendar name once per item, at most 1 MiB of text per item', async () => {
   const parsers = await import('importers');
+  const { generateSyntheticIcalendar } = await import('importers/fixtures');
   const name = `TEST ONLY Zebracalname ${'n'.repeat(4096)}`;
-  const ics = parsers.generateSyntheticIcalendar(1000, 303, name);
+  const ics = generateSyntheticIcalendar(1000, 303, name);
   const text = itemText(parsers, 'text/calendar', ics);
   assert.equal(text.split('Zebracalname').length - 1, 1, 'the calendar name is rendered once');
   assert.ok(Buffer.byteLength(text) <= MAX_TEXT_BYTES, `rendered ${Buffer.byteLength(text)} bytes`);
   assert.match(text, /Event: Synthetic [a-z]+ session #1\n/u);
   assert.match(text, /Event: Synthetic [a-z]+ session #1000\n/u, 'every event fits: the name is not repeated');
   // Far more events than fit: the text stops at the cap (whole UTF-8 characters only).
-  const many = parsers.generateSyntheticIcalendar(6000, 304, 'TEST ONLY \u{1F600} calendar');
+  const many = generateSyntheticIcalendar(6000, 304, 'TEST ONLY \u{1F600} calendar');
   const capped = itemText(parsers, 'text/calendar', many);
   assert.ok(Buffer.byteLength(capped) <= MAX_TEXT_BYTES);
   assert.ok(Buffer.byteLength(capped) > MAX_TEXT_BYTES - 4096, 'text is added up to the cap');
@@ -367,8 +369,9 @@ test('M1: mail search text is byte-identical to the old line-by-line rendering (
     });
     return pieces.join('');
   };
-  const headLines = `From: TEST ONLY <${parsers.syntheticEmail('m1-sender')}>\r\nTo: <${parsers.syntheticEmail('m1-to')}>\r\n`
-    + 'Cc: TEST ONLY Copy <' + parsers.syntheticEmail('m1-cc') + '>\r\nDate: Thu, 01 Jan 2026 00:00:00 +0000\r\n'
+  const { syntheticEmail } = await import('importers/fixtures');
+  const headLines = `From: TEST ONLY <${syntheticEmail('m1-sender')}>\r\nTo: <${syntheticEmail('m1-to')}>\r\n`
+    + 'Cc: TEST ONLY Copy <' + syntheticEmail('m1-cc') + '>\r\nDate: Thu, 01 Jan 2026 00:00:00 +0000\r\n'
     + 'Subject: TEST ONLY M1 éè mail\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n';
   // (a) a normal mail.
   const normal = Buffer.from(`${headLines}\r\nTEST ONLY body line one\r\nline two \u{1F600}\r\n`);

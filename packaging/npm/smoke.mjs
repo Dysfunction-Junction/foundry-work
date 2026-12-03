@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { writeMultiPartTakeoutFolder } from 'importers';
+// The generator comes from the checkout (the workspace link), never from the installed tester package.
+import { writeMultiPartTakeoutFolder } from 'importers/fixtures';
 
 const [stagePath, binaryDir, packJson] = process.argv.slice(2);
 const stage = resolve(stagePath);
@@ -42,6 +43,8 @@ assert(JSON.parse(cli(['search', 'Synthetic', '--vault', 'home', '--passphrase-s
 cli(['vault', 'verify', '--vault', 'home']);
 const installed = join(consumer, 'node_modules/foundry-v8-testers');
 const requireInstalled = createRequire(join(installed, 'package.json'));
+assert(!existsSync(join(installed, 'node_modules/importers/dist/fixtures')), 'The tester package must not ship fixture generators');
+assert.deepEqual(JSON.parse(readFileSync(join(installed, 'node_modules/importers/package.json'), 'utf8')).exports, { '.': './dist/index.js' });
 const binaryName = process.platform + '-x64.node';
 const binary = join(installed, 'node_modules/better-sqlite3-multiple-ciphers/prebuilds', binaryName);
 const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex');
