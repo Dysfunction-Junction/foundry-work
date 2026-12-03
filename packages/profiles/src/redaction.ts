@@ -145,8 +145,11 @@ interface Analysis {
   readonly targets: readonly Target[];
   /** Target seq -> HMAC(tombstone key, original bytes), for every target with a readable blob. */
   readonly tombstones: ReadonlyMap<number, string>;
-  /** Target seq -> the imported items with the same bytes (event sequences), for every target with a readable blob. */
-  readonly sameBytes: ReadonlyMap<number, ReadonlySet<number>>;
+  /**
+   * R31-7: tombstone -> the imported items (event sequences, not withdrawn) whose bytes it matches. Grouped by
+   * tombstone, so a batch of targets with identical bytes shares ONE set and each matching event is counted once.
+   */
+  readonly sameBytes: ReadonlyMap<string, ReadonlySet<number>>;
   /**
    * F1 (status only): target seq -> the earlier redaction whose tombstone equals the target's own (the target was never
    * redacted itself): the event that redaction names, and the redaction's own sequence.
@@ -286,24 +289,25 @@ function digestBlobs(
   return out;
 }
 
-/** One events-only pass: the imported items (not withdrawn) whose `(key, blob)` is one of `candidates`. */
+/**
+ * One events-only pass: the imported items (not withdrawn) whose `(key, blob)` is one of `candidates` (`key/blob` ->
+ * tombstone), grouped by tombstone (R31-7: each event joins exactly one set, whatever the number of targets).
+ */
 function countSameBytes(
-  source: Replay, state: VaultProfileState, candidates: ReadonlyMap<string, readonly number[]>,
-): Map<number, Set<number>> {
-  const out = new Map<number, Set<number>>();
+  source: Replay, state: VaultProfileState, candidates: ReadonlyMap<string, string>,
+): Map<string, Set<number>> {
+  const out = new Map<string, Set<number>>();
   if (candidates.size === 0) return out;
   for (const entry of source.replay()) {
     if (entry.type === 'blob' || (entry.type === 'skipped' && entry.recordType === 'blob')) break;
     if (entry.type !== 'event' || entry.event.kind !== 'item.imported') continue;
     const blob = plainObject(entry.event.body)?.blob;
     if (typeof blob !== 'string') continue;
-    const targets = candidates.get(`${entry.keyId}/${blob}`);
-    if (targets === undefined || eventWithdrawn(state, entry.event.profile, entry.event.collection)) continue;
-    for (const seq of targets) {
-      let set = out.get(seq);
-      if (!set) out.set(seq, set = new Set());
-      set.add(entry.seq);
-    }
+    const tombstone = candidates.get(`${entry.keyId}/${blob}`);
+    if (tombstone === undefined || eventWithdrawn(state, entry.event.profile, entry.event.collection)) continue;
+    let set = out.get(tombstone);
+    if (!set) out.set(tombstone, set = new Set());
+    set.add(entry.seq);
   }
   return out;
 }
@@ -343,17 +347,12 @@ function analyse(
     for (const target of targets) if (target.blob) wanted.set(`${target.blob.keyId}/${target.blob.blobId}`, target.blob);
     const digests = withKeyring(keyringPath, vaultId, credential, unlocked => digestBlobs(source, unlocked, vaultId, wanted));
     const tombstones = new Map<number, string>();
-    const candidates = new Map<string, number[]>();
     for (const target of targets) {
-      if (!target.blob) continue;
-      const digest = digests.get(`${target.blob.keyId}/${target.blob.blobId}`)!;
-      tombstones.set(target.seq, digest.tombstone);
-      for (const id of digest.idsByKey) {
-        const list = candidates.get(id);
-        if (list) list.push(target.seq);
-        else candidates.set(id, [target.seq]);
-      }
+      if (target.blob) tombstones.set(target.seq, digests.get(`${target.blob.keyId}/${target.blob.blobId}`)!.tombstone);
     }
+    // R31-7: one entry per `(key, blob)` naming its tombstone; identical bytes give identical entries.
+    const candidates = new Map<string, string>();
+    for (const digest of digests.values()) for (const id of digest.idsByKey) candidates.set(id, digest.tombstone);
     const shared = new Map<number, { target: number; redaction: number }>();
     if (!refuse) {
       const known = redactionTombstones(source);
@@ -380,8 +379,9 @@ function eventBody(target: Target, analysis: Analysis): Record<string, unknown> 
 function itemsHiddenOf(target: Target, analysis: Analysis, hidden: boolean): number | null {
   if (!hidden) return 0;
   if (!target.countable) return null;
-  if (target.blob === undefined) return 0;
-  return analysis.sameBytes.get(target.seq)?.size ?? 0;
+  const tombstone = analysis.tombstones.get(target.seq);
+  if (target.blob === undefined || tombstone === undefined) return 0;
+  return analysis.sameBytes.get(tombstone)?.size ?? 0;
 }
 
 function stateOf(
@@ -398,11 +398,17 @@ function stateOf(
   };
 }
 
+/** R31-7: the sum over the DISTINCT tombstones of the hidden targets (each event belongs to one tombstone's set). */
 function totalOf(states: readonly RedactionState[], analysis: Analysis): number | null {
   if (states.some(state => state.itemsHidden === null)) return null;
-  const all = new Set<number>();
-  for (const state of states) if (state.hidden === true) for (const seq of analysis.sameBytes.get(state.seq) ?? []) all.add(seq);
-  return all.size;
+  const tombstones = new Set<string>();
+  for (const state of states) {
+    const tombstone = analysis.tombstones.get(state.seq);
+    if (state.hidden === true && tombstone !== undefined) tombstones.add(tombstone);
+  }
+  let total = 0;
+  for (const tombstone of tombstones) total += analysis.sameBytes.get(tombstone)?.size ?? 0;
+  return total;
 }
 
 /**

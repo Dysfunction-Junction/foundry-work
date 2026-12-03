@@ -4,7 +4,8 @@ import { cpSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
-import { writeMultiPartTakeoutFolder } from 'importers/fixtures';
+import { Buffer } from 'node:buffer';
+import { syntheticEmail, writeMultiPartTakeoutFolder, writeZipArchive } from 'importers/fixtures';
 import { cleanupDir, measureCliPeakRss } from './peak-rss.mjs';
 
 assert.equal(process.versions.node, '24.22.3', `Expected pinned Node 24.22.3, got ${process.versions.node}`);
@@ -38,6 +39,8 @@ const CEILINGS_MIB = {
   'profile-erase:recovery': 256,
   // P-2b (A-49): a redaction ends with a full index rebuild, so it has the rebuild's ceiling too.
   'redact:recovery': 256,
+  // R31-7: a 256-target batch whose targets all have identical bytes (one tombstone, counted once).
+  'redact-shared-256:recovery': 256,
 };
 
 function checkMeasurement(command, credential, measured) {
@@ -169,6 +172,42 @@ try {
   assert.equal(redactRes.status, 0, `redact failed: ${redactRes.stderr}`);
   assert.equal(JSON.parse(redactRes.stdout).redactions[0].removedFromIndex, true);
   results.push(checkMeasurement('redact', 'recovery', redactRes));
+
+  // 4d. redact (recovery key), R31-7: the largest batch (256 targets) of items that all have identical bytes.
+  const sharedMessage = [
+    'From 7001@xxx Tue Apr 11 14:30:00 +0000 2023',
+    `From: <${syntheticEmail('sender-memory-shared')}>`,
+    `To: <${syntheticEmail('recipient-memory-shared')}>`,
+    'Date: Tue, 11 Apr 2023 14:30:00 +0000',
+    'Subject: TEST ONLY shared',
+    'Content-Type: text/plain; charset="utf-8"',
+    '',
+    'TEST ONLY shared text quellivarn.',
+    '',
+  ].join('\r\n');
+  const sharedArchive = join(root, 'shared.zip');
+  await writeZipArchive(sharedArchive, [{
+    path: 'Takeout/Mail/Shared.mbox', data: Buffer.from(sharedMessage.repeat(256), 'utf8'), compression: 'deflate',
+  }]);
+  const sharedImport = measureCliPeakRss(
+    ['import', sharedArchive, '--collection', 'me/test-only-shared', '--vault', homeRec, '--recovery-key-stdin', '--json'],
+    { stdin: recoveryKey + '\n' },
+  );
+  assert.equal(sharedImport.status, 0, `shared import failed: ${sharedImport.stderr}`);
+  const sharedHits = measureCliPeakRss(
+    ['search', 'quellivarn', '--limit', '500', '--vault', homeRec, '--recovery-key-stdin', '--json'],
+    { stdin: recoveryKey + '\n' },
+  );
+  assert.equal(sharedHits.status, 0, `shared search failed: ${sharedHits.stderr}`);
+  const sharedSeqs = JSON.parse(sharedHits.stdout).results.map(hit => hit.eventSeq).sort((a, b) => a - b);
+  assert.equal(sharedSeqs.length, 256);
+  const sharedRes = measureCliPeakRss(
+    ['redact', ...sharedSeqs.map(String), '--confirm', sharedSeqs.join(','), '--vault', homeRec, '--recovery-key-stdin', '--json'],
+    { stdin: recoveryKey + '\n' },
+  );
+  assert.equal(sharedRes.status, 0, `shared redact failed: ${sharedRes.stderr}`);
+  assert.equal(JSON.parse(sharedRes.stdout).itemsHiddenTotal, 256);
+  results.push(checkMeasurement('redact-shared-256', 'recovery', sharedRes));
 
   // 5. vault verify (no key)
   const verifyRes = measureCliPeakRss(['vault', 'verify', '--vault', homePass, '--json']);

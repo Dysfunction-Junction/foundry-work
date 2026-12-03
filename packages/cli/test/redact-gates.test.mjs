@@ -678,3 +678,18 @@ test('R31-4: a vault that only the writer can recover is refused before anything
 `);
   assert.deepEqual(vaultSnapshot(vaultDir), snapshot);
 });
+
+test('R31-7: a 256-target batch of identical bytes counts each hidden item once', async t => {
+  const h = await redactionHome(t);
+  const shared = message(5001, 'Shared', 'Shared text trevalquine.');
+  const archive = await mailArchive(h.dir, 'shared.zip', Array.from({ length: 256 }, () => shared), 'Takeout/Mail/Shared.mbox');
+  await h.ok(['import', archive, '--collection', 'me/test-only-shared']);
+  const found = JSON.parse((await h.ok(['search', 'trevalquine', '--limit', '500', '--json'])).stdout).results;
+  assert.equal(found.length, 256, '256 items with identical bytes');
+  const seqs = found.map(hit => hit.eventSeq).sort((a, b) => a - b);
+  const out = JSON.parse((await h.ok([...redactArgv(seqs), '--json'])).stdout);
+  assert.equal(out.redactions.length, 256);
+  assert.ok(out.redactions.every(r => r.hidden === true && r.removedFromIndex === true && r.itemsHidden === 256));
+  assert.equal(out.itemsHiddenTotal, 256, 'each matching event counted once for the whole batch');
+  assert.equal(JSON.parse((await h.ok(['search', 'trevalquine', '--json'])).stdout).results.length, 0);
+});
