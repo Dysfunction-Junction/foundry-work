@@ -130,7 +130,15 @@ function saveProgress(stmts: Statements, phase: string, version: number, positio
   stmts.saveProgress.run(phase, version, position);
 }
 
-function recordHidden(stmts: Statements, entry: VaultReplayItem): void {
+/**
+ * R31-3 (A-49): `destroyed` holds the non-index key IDs already destroyed when this capture started. A `key.destroyed`
+ * event whose body names such a key (`key_id`, R26-5) records its collection by key ID only: every record under that
+ * key now replays as `skipped` (hidden by scope `key`), and the importer refuses the name from the vault's own
+ * `key.destroyed` event, never from these rows. So the literal (possibly custom) collection name is written only
+ * while its key is still active (the A-48 step-1 window); the new generation that every erasure builds after
+ * destroying the key (step 3) holds no name.
+ */
+function recordHidden(stmts: Statements, entry: VaultReplayItem, destroyed?: ReadonlySet<string>): void {
   const insert = stmts.insertHidden;
   if (entry.type === 'skipped') {
     insert.run('key', entry.keyId);
@@ -139,6 +147,7 @@ function recordHidden(stmts: Statements, entry: VaultReplayItem): void {
   if (entry.type !== 'event') return;
   const { kind, profile, collection } = entry.event;
   const body = object(entry.event.body, 'withdrawal body');
+  const keyGone = kind === 'key.destroyed' && typeof body.key_id === 'string' && destroyed?.has(body.key_id) === true;
   let targets = 0;
   for (const [scope, field] of [['item', 'item_id'], ['collection', 'collection'], ['profile', 'profile'],
     ['key', 'key_id'], ['tombstone', 'tombstone']] as const) {
@@ -146,6 +155,10 @@ function recordHidden(stmts: Statements, entry: VaultReplayItem): void {
     const target = string(body[field], field);
     if (scope === 'tombstone' && !/^[0-9a-f]{64}$/u.test(target)) {
       throw new IndexError('PROJECTION', 'Expected a lowercase hexadecimal tombstone HMAC.');
+    }
+    if (scope === 'collection' && keyGone) {
+      targets++;
+      continue;
     }
     insert.run(scope, target);
     // R26-3: an erasure (A-48 step 1) also blocks the importer item keys of its target.
@@ -323,7 +336,7 @@ function requireForward(last: number, replay: Replay): number {
 /** Apply new events atomically while removing records made invisible since the last update. */
 export function applyIncremental(
   db: SqlDriver, replay: Replay, options: ProjectionOptions = {}, tombstoneKey?: Uint8Array,
-  beforeApply?: (hiddenChanged: boolean) => void, beforeCommit?: () => void,
+  beforeApply?: (hiddenChanged: boolean) => void, beforeCommit?: () => void, destroyedKeys?: ReadonlySet<string>,
 ): ProjectionResult {
   const version = validateVersion(options);
   const stmts = prepareStatements(db);
@@ -331,7 +344,7 @@ export function applyIncremental(
     const last = progress(db, 'complete', version);
     const lastEventSeq = requireForward(last, replay);
     const hiddenBefore = db.prepare('SELECT count(*) AS n FROM hidden').get()?.n;
-    for (const entry of replay.replay({ withdrawalsOnly: true })) recordHidden(stmts, entry);
+    for (const entry of replay.replay({ withdrawalsOnly: true })) recordHidden(stmts, entry, destroyedKeys);
     const hiddenChanged = hiddenBefore !== db.prepare('SELECT count(*) AS n FROM hidden').get()?.n;
     beforeApply?.(hiddenChanged);
     purge(db);
@@ -377,6 +390,7 @@ function replayBatches(
 /** Resume only with the same authenticated replay boundary and deriver version. */
 export function applyRebuild(
   db: SqlDriver, replay: Replay, options: ProjectionOptions = {}, tombstoneKey?: Uint8Array,
+  destroyedKeys?: ReadonlySet<string>,
 ): ProjectionResult {
   const version = validateVersion(options);
   const lastEventSeq = requireForward(progress(db, 'complete', version), replay);
@@ -391,7 +405,7 @@ export function applyRebuild(
         if (entry.seq <= cursor) return;
         cursor = entry.seq;
       }
-      recordHidden(stmts, entry);
+      recordHidden(stmts, entry, destroyedKeys);
     };
     replayBatches(db, replay.replay({ withdrawalsOnly: true }), write,
       () => saveProgress(stmts, 'hidden', version, cursor), () => options.checkpoint?.('hidden', cursor));

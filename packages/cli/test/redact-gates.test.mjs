@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
-import { blobTombstone, readIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex } from 'foundry-index';
+import { blobTombstone, openSqlDriver, readIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex, updateIndex } from 'foundry-index';
 import { loadVaultProfileState, redactEvents } from 'foundry-profiles';
 import { tombstoneDigest } from 'importers';
 import { syntheticEmail, writeZipArchive } from 'importers/fixtures';
@@ -93,6 +93,30 @@ function vaultSnapshot(vaultDir) {
   const out = {};
   for (const file of filesUnder(vaultDir)) out[relative(vaultDir, file)] = createHash('sha256').update(readFileSync(file)).digest('hex');
   return out;
+}
+
+/**
+ * R31-3: the DECRYPTED `hidden` and `erased` rows of the published generation of an index folder (a byte scan of an
+ * SQLCipher file proves nothing). `plain`: the folder uses the test-only unencrypted adapter.
+ */
+function withdrawalRows(indexDir, vaultDir, { plain = false } = {}) {
+  const id = vaultIdOf(vaultDir);
+  const active = readIndexGeneration(indexDir, id).active;
+  const ring = decodeKeyring(readFileSync(join(vaultDir, 'keyring', 'keyring.json')), credential, id);
+  try {
+    const db = openSqlDriver(join(indexDir, `generation-${active}.sqlite`),
+      plain ? { adapter: 'plain', allowPlain: true, checkDiskEncryption: () => true } : { key: ring.keys.get(active) });
+    try {
+      const rows = table => db.prepare(`SELECT scope, target FROM ${table} ORDER BY scope, target`).all()
+        .map(row => ({ scope: row.scope, target: row.target }));
+      return { hidden: rows('hidden'), erased: rows('erased') };
+    } finally {
+      db.close();
+    }
+  } finally {
+    ring.masterKey.fill(0);
+    for (const key of ring.keys.values()) key.fill(0);
+  }
 }
 
 function lastEvent(vaultDir) {
@@ -262,6 +286,27 @@ test('P-2b gate 5: after a redaction the word is absent from every index file (d
     for (const key of unlocked.keys.values()) key.fill(0);
   }
   assert.equal(searchIndex(options, WORDS.kept, {}).length, 1, 'the other item stays searchable');
+
+  // R31-3: a custom collection name erased (key destroyed) and its binding redacted is in no file of this unencrypted
+  // index and in neither decrypted withdrawal table.
+  const CUSTOM = 'partner/test-only-custom-brassolune';
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+  const partnerArchive = await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]);
+  await h.ok(['import', partnerArchive, '--profile', 'partner', '--collection', CUSTOM]);
+  updateIndex(options);
+  const name = Buffer.from(CUSTOM, 'utf8');
+  assert.ok(JSON.stringify(withdrawalRows(plain, vaultDir, { plain: true })).includes(CUSTOM) === false);
+  await h.ok(['collection', 'erase', CUSTOM, '--confirm', CUSTOM]);
+  const bindingSeq = JSON.parse((await h.ok(['redact', 'candidates', 'partner', '--reveal', '--json'])).stdout).candidates
+    .find(c => c.collection === CUSTOM).seq;
+  redactEvents(vaultDir, credential, [bindingSeq], {
+    index: { generation: () => readIndexGeneration(plain, id), ensure: isCurrent => rebuildIndexUnlessCurrent(options, isCurrent) },
+  });
+  const rows = withdrawalRows(plain, vaultDir, { plain: true });
+  assert.equal(JSON.stringify(rows).includes(CUSTOM), false, 'the custom name is in neither withdrawal table');
+  assert.deepEqual(filesUnder(plain).filter(file => readFileSync(file).includes(name)), [],
+    'no index file (database, WAL, journal) holds the custom name');
 });
 
 test('P-2b gate 6: a restore from a copy sealed before the redaction keeps the item hidden and still refuses its import', async t => {
@@ -373,6 +418,13 @@ test('P-2b gate 7: after erasing partner, its consent record and custom binding 
   assert.ok(!listed.stdout.includes(NOTE));
   const collections = await h.ok(['collection', 'list', '--reveal', '--json']);
   assert.ok(!collections.stdout.includes(CUSTOM));
+  // R31-3: after the erasure (key destroyed) and the binding redaction, the new generation hides the erased collection
+  // by key ID only: its custom name is in neither decrypted table.
+  const rows = withdrawalRows(join(h.home, 'index'), vaultDir);
+  assert.equal(JSON.stringify(rows).includes(CUSTOM), false, 'the custom name is in neither the hidden nor the erased table');
+  assert.equal(JSON.stringify(rows).includes('test-only-custom-zephyrine'), false);
+  assert.ok(rows.hidden.some(row => row.scope === 'key') && rows.erased.some(row => row.scope === 'key'),
+    'the erased collection is hidden and blocked by its key ID');
   assert.deepEqual((await candidates('partner')).candidates, [], 'nothing is left to redact');
   assert.equal((await h.ok(['redact', 'candidates', 'partner'])).stdout, 'Nothing left to redact for partner.\n');
 

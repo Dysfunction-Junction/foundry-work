@@ -415,7 +415,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
         db = open(true);
         initializeSchema(db);
       }
-      result = applyRebuild(db, input.replay, ctx.options.projection, input.tombstone);
+      result = applyRebuild(db, input.replay, ctx.options.projection, input.tombstone, new Set(input.destroyedKeys));
       const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
       if (checkpoint?.busy !== 0) throw new IndexError('PROJECTION', 'Could not checkpoint the rebuilt index.');
     } finally {
@@ -467,7 +467,7 @@ function updateLocked(ctx: Context, input: Capture): ProjectionResult {
       const result = applyIncremental(db, input.replay, ctx.options.projection, input.tombstone, changed => {
         hiddenChanged = changed;
         if (changed) throw requiresRebuild;
-      }, input.checkKeys);
+      }, input.checkKeys, new Set(input.destroyedKeys));
       transaction(ctx.catalog, () => {
         ctx.catalog.prepare('UPDATE catalog SET snapshot=?, last_seq=?, keyring_floor=? WHERE singleton=1')
           .run(input.stamp, result.lastEventSeq, input.ring.keyring.version);
