@@ -24,3 +24,24 @@ export class ProfileError extends Error {
     this.code = code;
   }
 }
+
+/**
+ * A-49 (P-2b): why a redaction target is refused. `unknown-seq`: no such event (or not a sequence number);
+ * `withdrawal-event`: a `key.destroyed`, `consent.withdrawn` or `redaction.applied` event (redacting it could undo a
+ * withdrawal); `key-destroyed`: an item under a destroyed or erased key (already unreadable or withdrawn);
+ * `subject-not-erased`: a consent record or collection binding whose profile or collection is not erased;
+ * `not-redactable`: every other event.
+ */
+export type RedactRefusal = 'unknown-seq' | 'withdrawal-event' | 'key-destroyed' | 'subject-not-erased' | 'not-redactable';
+
+/** REDACT_NOT_ALLOWED with a fixed reason (never input text). A refused batch writes nothing. */
+export class RedactNotAllowedError extends Error {
+  readonly code = 'REDACT_NOT_ALLOWED' as const;
+  readonly reason: RedactRefusal;
+
+  constructor(reason: RedactRefusal) {
+    super(`REDACT_NOT_ALLOWED: ${reason}`);
+    this.name = 'RedactNotAllowedError';
+    this.reason = reason;
+  }
+}

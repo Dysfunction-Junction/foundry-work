@@ -38,6 +38,12 @@ export type VaultReplayItem = ReplayRecord & (
 export interface ReplayOptions {
   /** Yields only restore-rule events and explicit destroyed-key skips. */
   withdrawalsOnly?: boolean;
+  /**
+   * A-49 (P-2b): asked once per blob record under a live key, when the replay reaches it (every event has been yielded
+   * by then). False: the record is framed and hashed like a withdrawals-only pack record, never decrypted, and not
+   * yielded. Absent: every blob is yielded as before.
+   */
+  blobFilter?: (keyId: string) => boolean;
 }
 
 interface CapturedStream extends ManifestFile {
@@ -214,7 +220,7 @@ export function openVaultReplay(directory: string, credential: Unlock, { anchor 
       return iterator;
     }
 
-    function* replay({ withdrawalsOnly = false }: ReplayOptions = {}): Generator<VaultReplayItem, { skipped: number }, undefined> {
+    function* replay({ withdrawalsOnly = false, blobFilter }: ReplayOptions = {}): Generator<VaultReplayItem, { skipped: number }, undefined> {
       check(!closed, 'KEY');
       const scanner = new StreamScanner();
       const header = Buffer.alloc(HEADER_BYTES);
@@ -260,7 +266,7 @@ export function openVaultReplay(directory: string, credential: Unlock, { anchor 
                 if (!withdrawalsOnly || withdrawalKinds.has(event.kind)) {
                   yield { type: 'event', seq: Number(record.context), event, keyId, location };
                 }
-              } else if (withdrawalsOnly) {
+              } else if (withdrawalsOnly || (blobFilter !== undefined && !blobFilter(keyId))) {
                 scanner.frames(fd, record, hash);
               } else {
                 const key = unlocked.collectionEncryptionKey(keyId);
@@ -279,7 +285,9 @@ export function openVaultReplay(directory: string, credential: Unlock, { anchor 
             }
             if (hash.digest('hex') !== stream.sha256) {
               // Preserve V-3's KEY/AUTH distinction even in a framing-only filtered pack.
-              if (withdrawalsOnly && stream.type === 2) scanner.scan(fd, stream.bytes, stream.type, () => {}, unlocked);
+              if ((withdrawalsOnly || blobFilter !== undefined) && stream.type === 2) {
+                scanner.scan(fd, stream.bytes, stream.type, () => {}, unlocked);
+              }
               check(false, 'FILE_HASH');
             }
           } finally {

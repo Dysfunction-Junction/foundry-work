@@ -1,5 +1,10 @@
-export { ProfileError } from './errors.ts';
-export type { ProfileErrorCode } from './errors.ts';
+export { ProfileError, RedactNotAllowedError } from './errors.ts';
+export type { ProfileErrorCode, RedactRefusal } from './errors.ts';
+
+export { KEY_DESTROYED_NOT_YET, MAX_REDACTION_TARGETS, redactEvents, redactionStatus } from './redaction.ts';
+export type {
+  KeyDestroyedNotYet, RedactionCheckpoint, RedactionState, RedactionStatusOptions, RedactOptions, RedactResult,
+} from './redaction.ts';
 
 export {
   CONSENT_BASES,

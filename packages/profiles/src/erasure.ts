@@ -181,7 +181,7 @@ export function assertErasureTarget(input: unknown): ErasureTarget {
  * A-42 pattern: one `UnlockSession` per call (one KDF run with a passphrase, none with a recovery key), disposed in
  * `finally`. A caller's `{ session }` is used unchanged and never disposed.
  */
-function withSession<T>(keyringPath: string, vaultId: string, credential: Unlock, work: (credential: Unlock) => T): T {
+export function withSession<T>(keyringPath: string, vaultId: string, credential: Unlock, work: (credential: Unlock) => T): T {
   if (credential !== null && typeof credential === 'object' && (credential as { session?: unknown }).session !== undefined) {
     return work(credential);
   }
@@ -193,7 +193,7 @@ function withSession<T>(keyringPath: string, vaultId: string, credential: Unlock
   }
 }
 
-function paths(vaultDir: string) {
+export function paths(vaultDir: string) {
   const root = resolve(vaultDir);
   const vaultId = decodeVaultMetadata(readFileSync(join(root, 'VAULT.json'))).vault_id;
   return { root, vaultId, keyringPath: join(root, 'keyring', 'keyring.json') };
@@ -243,13 +243,13 @@ function findErasureEvent(vaultDir: string, credential: Unlock, target: ErasureT
   }
 }
 
-type Unlocked = ReturnType<typeof decodeKeyring>;
+export type Unlocked = ReturnType<typeof decodeKeyring>;
 
 /**
  * Decode the working keyring once. `work` also gets the exact bytes that were decoded (R27-1: the copy count compares
  * their digest, so it never reads the file a second time).
  */
-function withKeyring<T>(
+export function withKeyring<T>(
   keyringPath: string, vaultId: string, credential: Unlock, work: (unlocked: Unlocked, bytes: Buffer) => T,
 ): T {
   const bytes = readFileSync(keyringPath);
@@ -279,6 +279,20 @@ function keysDestroyed(unlocked: Unlocked, target: ErasureTarget, recordedKeyId:
 }
 
 /**
+ * The generation half of "step 3 done", shared by the erasure (A-48) and the redaction (A-49): one published
+ * generation (nothing staged or retiring) whose replay covers event `seq`, and no other index key active (the old
+ * generation's key is retired, that is destroyed).
+ */
+export function generationCovers(
+  unlocked: Unlocked, generation: ErasureIndexGeneration | undefined, seq: number,
+): generation is ErasureIndexGeneration {
+  if (!generation || generation.active === null || generation.staged !== null || generation.retiring !== null) return false;
+  if (generation.lastSeq < seq) return false;
+  return unlocked.keyring.keys.every(entry => entry.kind !== 'index' || entry.state !== 'active'
+    || entry.key_id === generation.active);
+}
+
+/**
  * Step 3 done: one published generation, built after the event and after every key of the target was destroyed. A
  * generation built while a target key was still live may hold that target's importer item keys (R26-3), so the
  * generation's own record of destroyed keys must contain every target key ID. No record, or no known target key, is
@@ -287,13 +301,10 @@ function keysDestroyed(unlocked: Unlocked, target: ErasureTarget, recordedKeyId:
 function indexCurrent(
   unlocked: Unlocked, generation: ErasureIndexGeneration | undefined, event: ErasureEvent, target: ErasureTarget,
 ): boolean {
-  if (!generation || generation.active === null || generation.staged !== null || generation.retiring !== null) return false;
-  if (generation.lastSeq < event.seq) return false;
+  if (!generationCovers(unlocked, generation, event.seq)) return false;
   const targetKeys = listedKeys(unlocked, target, event.keyId);
   const recorded = new Set(generation.destroyedKeys ?? []);
-  if (targetKeys.length === 0 || !targetKeys.every(id => recorded.has(id))) return false;
-  return unlocked.keyring.keys.every(entry => entry.kind !== 'index' || entry.state !== 'active'
-    || entry.key_id === generation.active);
+  return targetKeys.length > 0 && targetKeys.every(id => recorded.has(id));
 }
 
 function copiesOf(option: ErasureCopies | undefined): readonly ErasureCopy[] | undefined {
@@ -336,7 +347,7 @@ function stateOf(
 }
 
 /** Open the vault writer once and release it: it finishes or rolls back an interrupted earlier append or seal. */
-function recoverVault(
+export function recoverVault(
   root: string, vaultId: string, keyringPath: string, credential: Unlock, writerOptions: VaultWriterOptions | undefined,
 ): void {
   withKeyring(keyringPath, vaultId, credential, unlocked => VaultWriter.open(root, unlocked, writerOptions).release());
