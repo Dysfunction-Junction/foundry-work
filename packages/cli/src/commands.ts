@@ -1280,6 +1280,40 @@ async function redactCommand(ctx: Context): Promise<void> {
   });
 }
 
+/**
+ * F2: the redactable consent records and custom bindings of an erased subject. A custom collection name is user text,
+ * printed only with --reveal (R14); a consent note is never printed. The vault writer recovers first, as `consent list`.
+ */
+async function redactCandidatesCommand(ctx: Context): Promise<void> {
+  const profiles = await import('foundry-profiles');
+  await keyed(ctx, async (session, id) => {
+    await recoverVaultWriter(ctx, session, id);
+    stall(ctx.hooks);
+    const result = profiles.redactionCandidates(ctx.paths.vault, { session }, ctx.request.targetProfile);
+    const reveal = ctx.request.reveal === true;
+    const shown = result.candidates.map(c => ({
+      seq: c.seq, kind: c.kind,
+      ...(c.collection === null ? {} : reveal ? { collection: c.collection } : { collectionNameHidden: true }),
+    }));
+    if (ctx.request.json) {
+      ctx.out({ profile: result.profile, erased: result.erased, candidates: shown });
+      return;
+    }
+    if (!result.erased) {
+      ctx.out(`Nothing to redact: ${result.profile} is not erased and has no erased collection.\n`);
+      return;
+    }
+    if (result.candidates.length === 0) {
+      ctx.out(`Nothing left to redact for ${result.profile}.\n`);
+      return;
+    }
+    const what = (c: { collection: string | null }) => c.collection === null ? 'consent record'
+      : reveal ? `collection name ${c.collection}` : 'custom collection name (add --reveal to show it)';
+    ctx.out(result.candidates.map(c => `event ${c.seq}  ${c.kind}  ${what(c)}\n`).join('')
+      + `Redact them with: foundry redact <event> [<event> ...] --confirm <the same numbers, comma-separated>\n`);
+  });
+}
+
 /** Read-only: no writer is opened; a state that needs the vault writer's recovery prints "recovery needed". */
 async function redactStatusCommand(ctx: Context): Promise<void> {
   const seq = ctx.request.redactSeqs?.[0];
@@ -1956,6 +1990,7 @@ const BODIES: Readonly<Record<CommandName, (ctx: Context) => Promise<void>>> = {
   'erase status': eraseStatusCommand,
   'redact': redactCommand,
   'redact status': redactStatusCommand,
+  'redact candidates': redactCandidatesCommand,
 };
 
 /** The P-3 path operands as typed and as resolved, for removal from `--debug` text (finding 16). */

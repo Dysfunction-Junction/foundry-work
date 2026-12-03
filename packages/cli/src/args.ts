@@ -29,6 +29,7 @@ export type CommandName =
   // P-2b: erase one item (or an erased subject's consent record or binding) by redaction (Architecture 5.7, A-49).
   | 'redact'
   | 'redact status'
+  | 'redact candidates'
   // P-3: Mode B second copy, write-once export and reminders (Architecture 8.1, A-44).
   | 'vault copy init'
   | 'vault seal'
@@ -65,6 +66,8 @@ export const DEFAULT_TIMEOUTS: Readonly<Record<CommandName, number>> = {
   // A redaction ends with a full index rebuild (step 3); its status reads the events and the original once.
   'redact': 21600,
   'redact status': 3600,
+  // Reads the events only (no stored item).
+  'redact candidates': 120,
   'vault verify': 3600,
   'import': 21600,
   'index rebuild': 21600,
@@ -121,6 +124,8 @@ const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   // Keyed: the events are encrypted, and a redaction reads the original to compute its tombstone (A-49).
   'redact': { words: 1, positional: 'seqs', options: [...COMMON, ...CREDENTIAL, 'json', 'confirm'], keyed: true },
   'redact status': { words: 2, positional: 'seq', options: [...COMMON, ...CREDENTIAL, 'json'], keyed: true },
+  // Keyed: the consent records and bindings are encrypted events. `--reveal` shows custom collection names (R14).
+  'redact candidates': { words: 2, positional: 'profile', options: [...COMMON, ...CREDENTIAL, 'json', 'reveal'], keyed: true },
   // Keyed since fix round 1 (R18-2): it appends a `copy.registered` event before it writes the register.
   'vault copy init': { words: 3, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'label', 'adopt'], keyed: true },
   'vault seal': { words: 2, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'copy', 'anchor-svg', 'qr-invert'], keyed: true },
@@ -220,7 +225,7 @@ function commandOf(positionals: readonly string[]): CommandName | undefined {
     return `collection ${second}`;
   }
   if (first === 'erase' && second === 'status') return 'erase status';
-  if (first === 'redact') return second === 'status' ? 'redact status' : 'redact';
+  if (first === 'redact') return second === 'status' ? 'redact status' : second === 'candidates' ? 'redact candidates' : 'redact';
   return undefined;
 }
 
@@ -480,6 +485,8 @@ Commands:
                                             Hide one item (or an erased profile's consent record or
                                             collection name) by redaction, then rebuild the index.
   redact status <seq>                       Show the three states of a redaction.
+  redact candidates <profile>               List the consent records and custom collection names of an
+                                            erased profile (or its erased collections) that can be redacted.
   vault verify                             Check the vault without a key.
   vault reset-passphrase                    Set a new passphrase with the recovery key.
   index rebuild                             Build a new index from the vault.
@@ -553,6 +560,11 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  (not yet: the encrypted original stays in the vault until `foundry vault rekey`). If the command stops, run it again.\n',
   'redact status': 'Usage: foundry redact status <seq> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Shows hidden, removed from the index, and key destroyed, without changing anything.\n',
+  'redact candidates': 'Usage: foundry redact candidates <profile> [--reveal] [--json]\n'
+    + '       [--passphrase-stdin | --recovery-key-stdin]\n'
+    + '  Lists, for a profile that is erased or has erased collections, every consent record and custom collection\n'
+    + '  binding that `foundry redact` would accept now, with its event number. A consent note is never shown; a\n'
+    + '  custom collection name is shown only with --reveal. A profile with nothing erased lists nothing.\n',
   'vault copy init': 'Usage: foundry vault copy init <folder> [--label <name>] [--adopt] [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  The folder must be on an external drive formatted exFAT, NTFS, ext4, APFS or similar (FAT32 is refused).\n'

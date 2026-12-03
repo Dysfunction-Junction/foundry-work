@@ -32,13 +32,15 @@ import { createHmac } from 'node:crypto';
 import { collectionIdKey, openVaultReplay, tombstoneKey, VaultFormatError, vaultNeedsRecovery } from 'vault';
 import type { Unlock, VaultWriterOptions } from 'vault';
 import { isDefaultCollectionName } from './default-collection.ts';
+import { replayedErasures } from './policy-registry.ts';
 import { RedactNotAllowedError } from './errors.ts';
 import { generationCovers, paths, recoverVault, RECOVERY_NEEDED, withKeyring, withSession } from './erasure.ts';
 import type { ErasureIndex, ErasureIndexGeneration, RecoveryNeeded, Unlocked } from './erasure.ts';
 import { loadVaultProfileState, redactedEventSeqs, withSystemEventWriter } from './store.ts';
-import type { VaultProfileState } from './types.ts';
+import type { ProfileId, VaultProfileState } from './types.ts';
 import {
-  formatUtcTimestamp, isConsentSubjectProfile, isProfileId, profileOfCollection, SYSTEM_COLLECTION, validateCollectionName,
+  assertProfileId, formatUtcTimestamp, isConsentSubjectProfile, isProfileId, profileOfCollection, SYSTEM_COLLECTION,
+  validateCollectionName,
 } from './validation.ts';
 import { isTargetWithdrawn } from './withdrawn.ts';
 
@@ -474,5 +476,64 @@ export function redactionStatus(
     // F1: an item never redacted itself is hidden by the redaction whose tombstone matches its bytes, if there is one.
     const eventSeq = found.redactedBy ?? analysis.shared.get(found.seq)?.redaction;
     return withKeyring(keyringPath, vaultId, session, unlocked => stateOf(unlocked, generation, found, eventSeq, analysis));
+  });
+}
+
+/** F2: one record that `redactEvents` would accept for an erased subject (case ii), not redacted yet. */
+export interface RedactionCandidate {
+  readonly seq: number;
+  readonly kind: 'consent.recorded' | 'collection.created';
+  /** The custom collection name of a binding; null for a consent record (its note is never returned). */
+  readonly collection: string | null;
+}
+
+export interface RedactionCandidates {
+  readonly profile: ProfileId;
+  /** True when the profile is erased or at least one of its collections is erased. */
+  readonly erased: boolean;
+  /** In vault order. Empty for a live subject, and when every such record is already redacted. */
+  readonly candidates: readonly RedactionCandidate[];
+}
+
+/**
+ * F2 (fix round 0): the consent records and custom collection bindings of `profile` that a redaction would accept now:
+ * the same eligibility rule as `redactEvents` (`refusalOf`), minus the records already redacted. A profile that is not
+ * erased and has no erased collection lists nothing (`erased: false`). Read-only; it needs the credential, because the
+ * events are encrypted. One profile replay plus one events-only pass (no stored item is decrypted).
+ */
+export function redactionCandidates(vaultDir: string, credential: Unlock, profile: unknown): RedactionCandidates {
+  const subject = assertProfileId(profile);
+  const { root, vaultId, keyringPath } = paths(vaultDir);
+  return withSession(keyringPath, vaultId, credential, session => {
+    const state = loadVaultProfileState(root, session);
+    const erasedCollections = replayedErasures(state)?.erasedCollections ?? new Set<string>();
+    const erased = isTargetWithdrawn(state, { profile: subject })
+      || [...erasedCollections].some(name => profileOfCollection(name) === subject);
+    if (!erased) return { profile: subject, erased, candidates: [] };
+    const source = openVaultReplay(root, session);
+    try {
+      const redacted = redactedEventSeqs(source);
+      const candidates: RedactionCandidate[] = [];
+      for (const entry of source.replay()) {
+        if (entry.type === 'blob' || (entry.type === 'skipped' && entry.recordType === 'blob')) break;
+        if (entry.type !== 'event' || redacted.has(entry.seq)) continue;
+        const kind = entry.event.kind;
+        if (kind !== 'consent.recorded' && kind !== 'collection.created') continue;
+        const found: FoundEvent = {
+          kind, profile: entry.event.profile, collection: entry.event.collection, body: plainObject(entry.event.body),
+          keyId: entry.keyId,
+        };
+        if (refusalOf(state, found) !== undefined) continue;
+        if (kind === 'consent.recorded') {
+          if ((found.body?.profile ?? found.body?.subject_profile) === subject) candidates.push({ seq: entry.seq, kind, collection: null });
+        } else {
+          const name = found.body?.collection;
+          if (typeof name === 'string' && profileOfCollection(name) === subject) candidates.push({ seq: entry.seq, kind, collection: name });
+        }
+      }
+      return { profile: subject, erased, candidates };
+    } finally {
+      source.close();
+    }
   });
 }

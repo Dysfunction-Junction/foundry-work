@@ -297,7 +297,7 @@ test('P-2b gate 6: a restore from a copy sealed before the redaction keeps the i
   assert.equal(JSON.parse(found.stdout).results.length, 0);
 });
 
-test('P-2b gate 7: after erasing partner, its consent record and custom binding can be redacted; a live profile\'s cannot', async t => {
+test('P-2b gate 7: after erasing partner, its consent record and custom binding can be redacted (seqs from redact candidates); a live profile\'s cannot', async t => {
   const h = await redactionHome(t);
   const vaultDir = join(h.home, 'vault');
   const NOTE = 'TEST ONLY consent note qorvanthel';
@@ -308,19 +308,41 @@ test('P-2b gate 7: after erasing partner, its consent record and custom binding 
   await h.ok(['consent', 'record', 'other', '--basis', 'exported-by-them']);
   const partnerArchive = await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]);
   await h.ok(['import', partnerArchive, '--profile', 'partner', '--collection', CUSTOM]);
-  const consents = JSON.parse((await h.ok(['consent', 'list', '--json'])).stdout).consents;
-  const consentSeq = consents.find(c => c.profile === 'partner').eventSeq;
-  const otherSeq = consents.find(c => c.profile === 'other').eventSeq;
-  const bindingSeq = vaultRecords(vaultDir).events.find(e => e.kind === 'collection.created' && e.body?.collection === CUSTOM)?.seq;
-  assert.ok(bindingSeq, 'the custom binding event exists');
+  const candidates = async (profile, extra = ['--reveal']) =>
+    JSON.parse((await h.ok(['redact', 'candidates', profile, ...extra, '--json'])).stdout);
 
-  // Before the erasure: refused, nothing written.
-  for (const target of [consentSeq, bindingSeq]) {
-    const refused = await h.run(redactArgv([target]));
-    assert.equal(refused.code, 2);
-    assert.equal(refused.stderr, `foundry: ${REDACT_REFUSALS['subject-not-erased']} [REDACT_NOT_ALLOWED]\n`);
-  }
+  // F2: a live subject lists nothing, and says so.
+  assert.deepEqual(await candidates('partner'), { profile: 'partner', erased: false, candidates: [] });
+  const liveText = await h.ok(['redact', 'candidates', 'partner']);
+  assert.equal(liveText.stdout, 'Nothing to redact: partner is not erased and has no erased collection.\n');
+
+  // Erase only the custom collection: its binding is listed; the consent record is not (partner is still live), and
+  // redacting the consent record is refused.
+  await h.ok(['collection', 'erase', CUSTOM, '--confirm', CUSTOM]);
+  const afterCollection = await candidates('partner');
+  assert.equal(afterCollection.erased, true);
+  assert.deepEqual(afterCollection.candidates.map(c => [c.kind, c.collection]), [['collection.created', CUSTOM]]);
+  const bindingSeq = afterCollection.candidates[0].seq;
+  const consentSeq = JSON.parse((await h.ok(['consent', 'list', '--json'])).stdout).consents.find(c => c.profile === 'partner').eventSeq;
+  const early = await h.run(redactArgv([consentSeq]));
+  assert.equal(early.code, 2);
+  assert.equal(early.stderr, `foundry: ${REDACT_REFUSALS['subject-not-erased']} [REDACT_NOT_ALLOWED]\n`);
+
+  // Erase partner: now the consent record is listed too (vault order), never with its note.
   await h.ok(['profile', 'erase', 'partner', '--confirm', 'partner']);
+  const listedJson = await candidates('partner');
+  assert.deepEqual(listedJson, {
+    profile: 'partner', erased: true,
+    candidates: [
+      { seq: consentSeq, kind: 'consent.recorded' },
+      { seq: bindingSeq, kind: 'collection.created', collection: CUSTOM },
+    ],
+  });
+  const hiddenNames = await candidates('partner', []);
+  assert.deepEqual(hiddenNames.candidates[1], { seq: bindingSeq, kind: 'collection.created', collectionNameHidden: true });
+  const listedText = await h.ok(['redact', 'candidates', 'partner']);
+  assert.ok(!listedText.stdout.includes(NOTE) && !listedText.stdout.includes(CUSTOM), 'no note; no custom name without --reveal');
+  assert.match(listedText.stdout, new RegExp(`^event ${consentSeq}  consent\.recorded  consent record$`, 'mu'));
   const stateBefore = loadVaultProfileState(vaultDir, credential);
   const traces = state => JSON.stringify({
     history: state.consentHistory, consents: [...state.consents.values()], collections: [...state.collections.keys()],
@@ -328,7 +350,8 @@ test('P-2b gate 7: after erasing partner, its consent record and custom binding 
   assert.ok(traces(stateBefore).includes(CUSTOM) || traces(stateBefore).includes(NOTE),
     'the erasure alone leaves a trace of the consent record or the custom name in the replay (the reason for case ii)');
 
-  const out = JSON.parse((await h.ok([...redactArgv([consentSeq, bindingSeq]), '--json'])).stdout);
+  const seqs = listedJson.candidates.map(c => c.seq);
+  const out = JSON.parse((await h.ok([...redactArgv(seqs), '--json'])).stdout);
   assert.deepEqual(out.redactions.map(r => [r.seq, r.hidden, r.removedFromIndex, r.keyDestroyed, r.itemsHidden]),
     [[consentSeq, true, true, 'not-yet', 0], [bindingSeq, true, true, 'not-yet', 0]]);
   const redactions = vaultRecords(vaultDir).events.filter(e => e.kind === 'redaction.applied');
@@ -341,8 +364,12 @@ test('P-2b gate 7: after erasing partner, its consent record and custom binding 
   assert.ok(!listed.stdout.includes(NOTE));
   const collections = await h.ok(['collection', 'list', '--reveal', '--json']);
   assert.ok(!collections.stdout.includes(CUSTOM));
+  assert.deepEqual((await candidates('partner')).candidates, [], 'nothing is left to redact');
+  assert.equal((await h.ok(['redact', 'candidates', 'partner'])).stdout, 'Nothing left to redact for partner.\n');
 
-  // A live profile's consent record: refused.
+  // A live profile's consent record: refused, and the live profile lists nothing.
+  const otherSeq = JSON.parse((await h.ok(['consent', 'list', '--json'])).stdout).consents.find(c => c.profile === 'other').eventSeq;
+  assert.deepEqual((await candidates('other')).candidates, []);
   const live = await h.run(redactArgv([otherSeq]));
   assert.equal(live.code, 2);
   assert.match(live.stderr, /\[REDACT_NOT_ALLOWED\]\n$/u);
