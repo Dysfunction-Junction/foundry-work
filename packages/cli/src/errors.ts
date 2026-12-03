@@ -182,8 +182,9 @@ export const ERASE_LIMITS: readonly string[] = [
 
 /** P-2a (A-48 limit a): one fixed sentence, shown with the limits. */
 /** R26-7: the fixed disclosure sentence of an erase (plain output, and the `disclosure` field of `--json`). */
-export const ERASE_CONSENT_NOTE = 'Consent records and their notes, and the names of custom collections, are kept under '
-  + 'the owner\'s (me) system key until P-2b; this erasure does not remove them.';
+export const ERASE_CONSENT_NOTE = 'Consent records and their notes, and the names of custom collections, stay under '
+  + 'the owner\'s (me) system key; this erasure does not remove them. After it, `foundry redact <event>` hides them; '
+  + 'their encrypted records stay in the vault until P-2c (`foundry vault rekey`).';
 
 const RECOVERY_FORMAT = new Set([
   'Invalid recovery key format.', 'Recovery key checksum mismatch.', 'Invalid recovery key padding.',
