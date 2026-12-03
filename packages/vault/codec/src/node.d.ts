@@ -28,6 +28,8 @@ declare module 'node:crypto' {
     update(data: Uint8Array): this;
     digest(): Buffer;
     digest(encoding: 'hex'): string;
+    /** Hash objects only (`createHash`), not HMAC: an independent copy of the running state (R31-1 prefix digests). */
+    copy(): Digest;
   }
 
   interface Gcm {

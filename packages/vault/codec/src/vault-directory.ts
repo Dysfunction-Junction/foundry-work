@@ -195,9 +195,19 @@ export function streamNames(directory: string, artifacts: readonly string[]): st
   return names.sort((a, b) => streamType(a) - streamType(b) || streamOrdinal(a) - streamOrdinal(b));
 }
 
+/**
+ * R31-1 (A-49): asks for the SHA-256 of a stream's first `bytes` bytes, computed by the scan that already reads and
+ * authenticates the stream (`StreamScanner.scan`). Called only when a record boundary falls exactly at `bytes`.
+ */
+export interface PrefixProbe {
+  want(segment: number, name: string): number | undefined;
+  found(segment: number, name: string, sha256: string): void;
+}
+
 export function scanStreams(
   directory: string, names: string[], previous: number, scanner: StreamScanner, unlocked?: UnlockedKeyring,
   expected?: ManifestFile[], inspect?: InspectRecord, limits?: ReadonlyMap<string, number>,
+  probe?: { readonly segment: number; readonly prefixes: PrefixProbe },
 ) {
   const keyIds = new Set<string>();
   const files: ManifestFile[] = [];
@@ -214,6 +224,10 @@ export function scanStreams(
       check(size <= physicalSize, 'FILE_SIZE');
       const wanted = byName?.get(name);
       if (wanted) check(size === wanted.bytes, 'FILE_SIZE');
+      const wantedPrefix = probe?.prefixes.want(probe.segment, name);
+      const prefix = probe === undefined || wantedPrefix === undefined ? undefined : {
+        bytes: wantedPrefix, found: (sha256: string) => probe.prefixes.found(probe.segment, name, sha256),
+      };
       const scanned = scanner.scan(fd, size, type, record => {
         inspect?.(name, record);
         keyIds.add(record.keyId);
@@ -221,7 +235,7 @@ export function scanStreams(
           check(record.context === BigInt(++last), 'SEQUENCE');
           first ??= last;
         }
-      }, unlocked);
+      }, unlocked, prefix);
       if (wanted) {
         check(scanned.shortAt === undefined, 'LENGTH');
         check(scanned.sha256 === wanted.sha256, 'FILE_HASH');
@@ -249,6 +263,9 @@ export function scanSealed(
    * copy, checked by the caller).
    */
   exclude?: number,
+  /** R31-1: prefix digests of sealed streams, and each verified segment's manifest hash (its chain position). */
+  prefixes?: PrefixProbe,
+  chain?: (position: ChainPosition) => void,
 ) {
   const root = join(directory, 'segments');
   check(statIfPresent(root)?.isDirectory(), 'INVENTORY');
@@ -279,12 +296,14 @@ export function scanSealed(
     check(names.length === manifest.files.length
       && [...names].sort().every((name, index) => name === manifest.files[index].name), 'INVENTORY');
     const result = scanStreams(path, names, position.lastEventSequence, scanner, unlocked, manifest.files,
-      inspect && ((name, record) => inspect(number, name, record)));
+      inspect && ((name, record) => inspect(number, name, record)), undefined,
+      prefixes && { segment: number, prefixes });
     erased += result.erased;
     checkManifestRecords(manifest, result.keyIds, result.first, result.last);
     previous = position;
     position = { segment: number, hash: sha256(bytes), lastEventSequence: result.last };
     if (anchor?.segment === number) check(anchor.manifestHash === position.hash, 'ANCHOR');
+    chain?.(position);
     verified?.(number, manifest.files);
   }
   return { position, previous, erased };
@@ -293,12 +312,13 @@ export function scanSealed(
 export function scanOpen(
   directory: string, last: number, scanner: StreamScanner, unlocked?: UnlockedKeyring, recovering = false,
   inspect?: InspectRecord, limits?: ReadonlyMap<string, number>,
+  probe?: { readonly segment: number; readonly prefixes: PrefixProbe },
 ) {
   if (limits?.size === 0 || !limits && !statIfPresent(directory)) {
     return { last, files: [], totalBytes: 0, incomplete: [], erased: 0 };
   }
   const names = limits ? [...limits.keys()] : streamNames(directory, recovering ? OPEN_ARTIFACTS : []);
-  const result = scanStreams(directory, names, last, scanner, unlocked, undefined, inspect, limits);
+  const result = scanStreams(directory, names, last, scanner, unlocked, undefined, inspect, limits, probe);
   if (!recovering) {
     check(result.incomplete.length === 0, 'LENGTH');
   } else {

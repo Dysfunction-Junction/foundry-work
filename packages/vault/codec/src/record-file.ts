@@ -123,9 +123,14 @@ export class StreamScanner {
     return {};
   }
 
+  /**
+   * `prefix` (R31-1, A-49): when a record boundary falls exactly at `prefix.bytes`, `prefix.found` gets the SHA-256 of
+   * bytes [0, prefix.bytes) from the same running hash (a copy), so no byte is read twice.
+   */
   scan(
     fd: number, size: number, type: RecordFields['type'],
     inspect: (record: DiskRecord) => void, unlocked?: UnlockedKeyring,
+    prefix?: { readonly bytes: number; found(sha256: string): void },
   ) {
     const hash = createHash('sha256');
     const destroyedCollections = new Set(unlocked?.keyring.keys
@@ -134,6 +139,7 @@ export class StreamScanner {
     let erased = 0;
     const { shortAt } = this.walk(fd, size, record => {
       check(record.type === type, 'SCHEMA');
+      if (prefix !== undefined && record.offset === prefix.bytes) prefix.found(hash.copy().digest('hex'));
       inspect(record);
       if (unlocked && !destroyedCollections.has(record.keyId)) {
         this.authenticate(fd, record, unlocked, hash);
@@ -142,7 +148,9 @@ export class StreamScanner {
         if (unlocked) erased++;
       }
     });
-    return { bytes: shortAt ?? size, sha256: hash.digest('hex'), shortAt, erased };
+    const digest = hash.digest('hex');
+    if (prefix !== undefined && (shortAt ?? size) === prefix.bytes) prefix.found(digest);
+    return { bytes: shortAt ?? size, sha256: digest, shortAt, erased };
   }
 
   authenticate(

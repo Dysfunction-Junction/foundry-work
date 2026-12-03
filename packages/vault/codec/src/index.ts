@@ -20,7 +20,7 @@ export { vaultNeedsRecovery } from './vault-directory.ts';
 export type { VaultAnchor, VerifyOptions } from './vault-directory.ts';
 export type { UnlockedKeyring } from './record-file.ts';
 export { openVaultReplay } from './vault-replay.ts';
-export type { ReplayLocation, ReplayOptions, VaultReplayItem } from './vault-replay.ts';
+export type { CaptureOptions, ReplayLocation, ReplayOptions, VaultReplayItem } from './vault-replay.ts';
 export { retireIndexKey, stageIndexKey } from './index-keys.ts';
 export {
   assertErasable, collectionKeyId, destroyErasureKeys, ensureCollectionKeys, EraseNotAllowedError, erasureEventKeyId, erasureKeyIds,

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { blobTombstone, readIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex } from 'foundry-index';
@@ -16,7 +16,7 @@ import { loadProjection } from '../dist/derive.js';
 import { REDACT_LIMITS, REDACT_REFUSALS } from '../dist/errors.js';
 import { keyStates } from './erase-cli.test.mjs';
 import { filesUnder } from './erase-gates.test.mjs';
-import { initVault, PASSPHRASE, runInline, scratch } from './helpers.mjs';
+import { initVault, makeWritableTree, PASSPHRASE, runInline, scratch } from './helpers.mjs';
 
 const credential = { passphrase: PASSPHRASE };
 const STDIN = { stdin: `${PASSPHRASE}\n` };
@@ -456,4 +456,90 @@ test('P-2b gate 9: every refusal reason; a batch with one bad seq writes nothing
     assert.match(bad.stderr, /\[USAGE\]\n$/u);
   }
   assert.deepEqual(vaultSnapshot(vaultDir), snapshot);
+});
+
+/** R31-1: replace the vault history of `home` (sealed segments, HEAD, open segment) with `from`'s; keep its keyring and index. */
+function restoreHistoryUnder(home, from) {
+  const vaultDir = join(home, 'vault');
+  makeWritableTree(vaultDir);
+  for (const name of ['HEAD.json', 'segments', 'open']) {
+    rmSync(join(vaultDir, name), { recursive: true, force: true });
+    cpSync(join(from, 'vault', name), join(vaultDir, name), { recursive: true });
+  }
+}
+
+test('R31-1: an index of one history is never reused for another history with the same sequence and sizes', async t => {
+  const h = await redactionHome(t);
+  const goneSeq = await h.seqOf(WORDS.gone);
+  const keptSeq = await h.seqOf(WORDS.kept);
+  assert.equal(String(goneSeq).length, String(keptSeq).length, 'same digit count: the two redaction events have the same size');
+  // Fork two homes from one state; each redacts a DIFFERENT item.
+  const homeA = h.home;
+  const homeB = join(h.dir, 'home-b');
+  cpSync(homeA, homeB, { recursive: true });
+  await h.ok(redactArgv([goneSeq]));
+  const runB = argv => runInline(h.dir, [...argv, '--vault', homeB, '--passphrase-stdin', '--json'], STDIN);
+  const redactedB = await runB(redactArgv([keptSeq]));
+  assert.equal(redactedB.code, 0, redactedB.stderr);
+  const sizes = home => readdirSync(join(home, 'vault', 'open')).map(name => [name, readFileSync(join(home, 'vault', 'open', name)).length]);
+  assert.deepEqual(sizes(homeB), sizes(homeA), 'both histories end at the same sequence with the same stream sizes');
+  const snapshotA = join(h.dir, 'snapshot-a');
+  cpSync(homeA, snapshotA, { recursive: true });
+  // Each check starts from home A's state (its keyring and index) with home B's vault history restored under it.
+  const restoredCase = name => {
+    const home = join(h.dir, name);
+    cpSync(snapshotA, home, { recursive: true });
+    restoreHistoryUnder(home, homeB);
+    const run = argv => runInline(h.dir, [...argv, '--vault', home, '--passphrase-stdin', '--json'], STDIN);
+    return { home, run, vaultDir: join(home, 'vault'), activeOf: () => readIndexGeneration(join(home, 'index'), vaultIdOf(join(home, 'vault'))).active };
+  };
+
+  const searchCase = restoredCase('restored-search');
+  const found = await searchCase.run(['search', WORDS.kept]);
+  assert.equal(found.code, 0, found.stderr);
+  assert.equal(JSON.parse(found.stdout).results.length, 0, 'search does not return B\'s redacted item');
+  const visible = await searchCase.run(['search', WORDS.gone]);
+  assert.equal(JSON.parse(visible.stdout).results.length, 1, 'B never redacted A\'s item: it is visible in B\'s history');
+
+  const importCase = restoredCase('restored-import');
+  const imported = await importCase.run(['import', h.archive]);
+  assert.equal(imported.code, 0, imported.stderr);
+  const summary = JSON.parse(imported.stdout);
+  assert.deepEqual([summary.itemsAdded, summary.itemsRefusedRedacted], [0, 1], 'import refuses B\'s redacted bytes');
+
+  const retryCase = restoredCase('restored-retry');
+  const before = retryCase.activeOf();
+  const retried = await retryCase.run(redactArgv([keptSeq]));
+  assert.equal(retried.code, 0, retried.stderr);
+  assert.equal(JSON.parse(retried.stdout).redactions[0].removedFromIndex, true);
+  assert.notEqual(retryCase.activeOf(), before, 'step 3 is reported done only after a rebuild happened');
+  const after = await retryCase.run(['search', WORDS.kept]);
+  assert.equal(JSON.parse(after.stdout).results.length, 0);
+});
+
+test('R31-1: a normal append after indexing keeps the incremental path (no rebuild)', async t => {
+  const h = await redactionHome(t);
+  const indexDir = join(h.home, 'index');
+  const vaultDir = join(h.home, 'vault');
+  const active = readIndexGeneration(indexDir, vaultIdOf(vaultDir)).active;
+  assert.ok(active);
+  const extra = await mailArchive(h.dir, 'extra.zip', [message(3003, 'Owner extra', 'Extra text quindarvel.')], 'Takeout/Mail/Extra.mbox');
+  await h.ok(['import', extra]);
+  assert.equal((await h.hits('quindarvel')).length, 1, 'the appended item is found');
+  assert.equal(readIndexGeneration(indexDir, vaultIdOf(vaultDir)).active, active, 'the same generation: incremental, not rebuilt');
+  // The indexed open streams are sealed into segments/<n>/ (a second-copy seal): the manifest chain covers the recorded
+  // prefix, so the next update is still incremental.
+  const drive = join(h.dir, 'drive');
+  mkdirSync(drive);
+  const hooks = { secondCopyProbe: () => ({ type: 'ntfs', method: 'injected' }) };
+  for (const argv of [['vault', 'copy', 'init', drive, '--label', 'test-copy'], ['vault', 'seal', drive]]) {
+    const done = await h.run(argv, { ...STDIN, hooks });
+    assert.equal(done.code, 0, done.stderr);
+  }
+  assert.ok(readdirSync(join(vaultDir, 'segments')).length > 0, 'the open segment was sealed');
+  const later = await mailArchive(h.dir, 'later.zip', [message(3004, 'Owner later', 'Later text vemborquil.')], 'Takeout/Mail/Later.mbox');
+  await h.ok(['import', later]);
+  assert.equal((await h.hits('vemborquil')).length, 1);
+  assert.equal((await h.hits('quindarvel')).length, 1);
+  assert.equal(readIndexGeneration(indexDir, vaultIdOf(vaultDir)).active, active, 'still the same generation after the seal');
 });
