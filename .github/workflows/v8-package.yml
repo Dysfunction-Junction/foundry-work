@@ -1,0 +1,105 @@
+name: V-8 tester package
+on:
+  push:
+    branches: [pkg/v-8, main]
+    paths: ['packaging/npm/**', '.github/workflows/v8-package.yml', 'packages/**', 'package.json', 'package-lock.json']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: win32-x64
+          - os: ubuntu-22.04
+            target: linux-x64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - if: runner.os == 'Linux'
+        run: npx --yes node-gyp@13.1.0 rebuild --release --force_build=1
+        working-directory: node_modules/better-sqlite3-multiple-ciphers
+      - if: runner.os == 'Windows'
+        run: npx --yes node-gyp@13.1.0 rebuild --release --force_build=1
+        working-directory: node_modules/better-sqlite3-multiple-ciphers
+        env:
+          # link.exe reads LINK from the environment. The CodeView record then names only the PDB file, not its build path.
+          LINK: /PDBALTPATH:%_PDB%
+      - shell: bash
+        run: |
+          mkdir native
+          cp node_modules/better-sqlite3-multiple-ciphers/build/Release/better_sqlite3.node native/${{ matrix.target }}.node
+      - name: Fail on absolute build paths in the addon
+        run: node packaging/npm/scan-paths.mjs native/${{ matrix.target }}.node
+      - shell: bash
+        run: sha256sum native/*.node
+      - uses: actions/attest@v4
+        with:
+          subject-path: native/*.node
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}
+          path: native/*.node
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    needs: native
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: native
+      - name: Verify both native subjects against the source commit and workflow
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for binary in native/{win32,linux}-x64.node; do
+            gh attestation verify "$binary" -R "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/v8-package.yml"
+          done
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build --workspace foundry-cli
+      - name: Verify the candidate inventory and offline installation
+        shell: bash
+        run: |
+          node packaging/npm/stage.mjs "$RUNNER_TEMP/candidate" native
+          (cd "$RUNNER_TEMP/candidate" && npm pack --dry-run --ignore-scripts --json) > pack.json
+          # The real archive stays in RUNNER_TEMP on this runner; it is never uploaded.
+          (cd "$RUNNER_TEMP/candidate" && npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP") > "$RUNNER_TEMP/packed.json"
+          tgz="$RUNNER_TEMP/$(node -p "require(process.argv[1])[0].filename" "$RUNNER_TEMP/packed.json")"
+          node packaging/npm/smoke.mjs "$tgz" native pack.json
+      - name: Save dry-run inventory for owner review
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-inventory-${{ runner.os }}
+          path: pack.json
+          if-no-files-found: error

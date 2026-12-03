@@ -6,7 +6,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { addSensitivityRule, loadVaultProfileState } from 'foundry-profiles';
-import { DEFAULT_IMPORTERS, importArchive, openArchive, syntheticEmail, writeZipArchive } from 'importers';
+import { DEFAULT_IMPORTERS, importArchive, openArchive } from 'importers';
+import { syntheticEmail, writeZipArchive } from 'importers/fixtures';
 import {
   collectionKeyId,
   decodeKeyring,

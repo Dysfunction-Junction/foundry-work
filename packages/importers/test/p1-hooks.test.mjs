@@ -14,7 +14,8 @@ import {
   unlockByPassphrase,
   VaultWriter,
 } from '../../vault/codec/dist/index.js';
-import { DEFAULT_IMPORTERS, importArchive, openArchive, writeMultiPartTakeoutFolder } from '../dist/index.js';
+import { DEFAULT_IMPORTERS, importArchive, openArchive } from '../dist/index.js';
+import { writeMultiPartTakeoutFolder } from '../dist/fixtures/generators.js';
 
 const PASSPHRASE = 'TEST ONLY p1 hooks passphrase';
 

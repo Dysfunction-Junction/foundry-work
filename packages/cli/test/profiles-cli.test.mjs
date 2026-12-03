@@ -5,7 +5,7 @@ import { Buffer } from 'node:buffer';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { filterItemsForModelPrompt, isPromptEligible, loadVaultProfileState } from 'foundry-profiles';
-import { syntheticEmail, writeZipArchive } from 'importers';
+import { syntheticEmail, writeZipArchive } from 'importers/fixtures';
 import { decodeRecoveryKey, openVaultReplay } from 'vault';
 import { initVault, PASSPHRASE, runInline, scratch } from './helpers.mjs';
 

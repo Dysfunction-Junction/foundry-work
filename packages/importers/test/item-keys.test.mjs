@@ -17,9 +17,9 @@ import {
   VaultWriter,
 } from '../../vault/codec/dist/index.js';
 import {
-  CONTACTS_SOURCE_ID, contactsImporter, generateSyntheticMbox, generateSyntheticVcards, importArchive, loadExistingItemKeys,
-  mailImporter, openArchive, writeZipArchive,
+  CONTACTS_SOURCE_ID, contactsImporter, importArchive, loadExistingItemKeys, mailImporter, openArchive,
 } from '../dist/index.js';
+import { generateSyntheticMbox, generateSyntheticVcards, writeZipArchive } from '../dist/fixtures/generators.js';
 
 /** Number of item events durably in the vault, sealed or open segment (read-only vault scan). */
 function storedCount({ vaultDir, unlock }) {

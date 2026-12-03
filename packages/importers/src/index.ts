@@ -80,24 +80,6 @@ export type { ReadVaultRecordFn } from './vault-state.js';
 export { importArchive, ImportError } from './pipeline.js';
 export type { ImportArchiveOptions, ImportErrorCode } from './pipeline.js';
 
-export {
-  createSeededRng,
-  generateSyntheticIcalendar,
-  generateSyntheticMbox,
-  generateSyntheticVcards,
-  syntheticEmail,
-  writeMultiPartTakeoutFolder,
-  writeStreamedZip64Archive,
-  writeSyntheticLargeMboxZip,
-  writeZipArchive,
-} from './fixtures/generators.js';
-export type {
-  SeededRng,
-  StreamedZip64Entry,
-  SyntheticMboxOptions,
-  ZipBuildEntry,
-} from './fixtures/generators.js';
-
 import { calendarDeriver, calendarImporter } from './importers/calendar.js';
 import { contactsDeriver, contactsImporter } from './importers/contacts.js';
 import { mailDeriver, mailImporter } from './importers/mail.js';

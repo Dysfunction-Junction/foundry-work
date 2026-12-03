@@ -337,7 +337,7 @@ test('the first part of one export opens only the parts of that export, not ever
 test('calendar search text: a long calendar name with many events and an early summary in a truncated event are searchable', async t => {
   const dir = scratch(t);
   const { home } = await initVault(dir);
-  const { generateSyntheticIcalendar, writeZipArchive } = await import('importers');
+  const { generateSyntheticIcalendar, writeZipArchive } = await import('importers/fixtures');
   const name = `TEST ONLY Zebracalname ${'n'.repeat(4096)}`;
   const long = generateSyntheticIcalendar(1000, 303, name);
   // A first event whose DESCRIPTION runs past the 8 MiB parse limit: its earlier SUMMARY must stay searchable.

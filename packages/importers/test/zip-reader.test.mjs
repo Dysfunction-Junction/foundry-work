@@ -12,10 +12,8 @@ import {
   openZipFile,
   openZipReader,
   validateArchivePath,
-  writeMultiPartTakeoutFolder,
-  writeStreamedZip64Archive,
-  writeZipArchive,
 } from '../dist/index.js';
+import { writeMultiPartTakeoutFolder, writeStreamedZip64Archive, writeZipArchive } from '../dist/fixtures/generators.js';
 
 async function streamToBuffer(stream) {
   const chunks = [];

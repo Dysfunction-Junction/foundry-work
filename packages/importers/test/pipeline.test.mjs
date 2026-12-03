@@ -22,18 +22,20 @@ import {
   ArchiveError,
   DEFAULT_DERIVERS,
   DEFAULT_IMPORTERS,
-  generateSyntheticIcalendar,
-  generateSyntheticMbox,
-  generateSyntheticVcards,
   importArchive,
   ImportError,
   mailImporter,
   openArchive,
+} from '../dist/index.js';
+import {
+  generateSyntheticIcalendar,
+  generateSyntheticMbox,
+  generateSyntheticVcards,
   syntheticEmail,
   writeMultiPartTakeoutFolder,
   writeStreamedZip64Archive,
   writeZipArchive,
-} from '../dist/index.js';
+} from '../dist/fixtures/generators.js';
 import { crc32 } from 'node:zlib';
 import { measurePeakRss } from './budget/peak-rss.mjs';
 
