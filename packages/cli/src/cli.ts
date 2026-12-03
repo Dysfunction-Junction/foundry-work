@@ -367,6 +367,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
       verifyChain: run.verifyChain,
       adopt: run.adopt,
       anchor: run.anchor,
+      eraseSubject: run.eraseSubject,
       credential: undefined,
       secrets,
     };

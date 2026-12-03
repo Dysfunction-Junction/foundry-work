@@ -7,7 +7,7 @@
 import { parseArgs } from 'node:util';
 import type { ParseArgsOptionConfig } from 'node:util';
 import { guardSecretInput } from 'vault';
-import { usage } from './errors.ts';
+import { CliError, ERASE_REFUSALS, usage } from './errors.ts';
 
 export type CommandName =
   | 'init'
@@ -22,6 +22,10 @@ export type CommandName =
   | 'consent list'
   | 'collection prompt-policy'
   | 'collection list'
+  // P-2a: erase a profile or one collection by key destruction (Architecture 5.7, A-48).
+  | 'profile erase'
+  | 'collection erase'
+  | 'erase status'
   // P-3: Mode B second copy, write-once export and reminders (Architecture 8.1, A-44).
   | 'vault copy init'
   | 'vault seal'
@@ -51,6 +55,10 @@ export const DEFAULT_TIMEOUTS: Readonly<Record<CommandName, number>> = {
   'consent list': 120,
   'collection prompt-policy': 120,
   'collection list': 120,
+  // An erasure ends with a full index rebuild (step 3), so it gets the rebuild's limit.
+  'profile erase': 21600,
+  'collection erase': 21600,
+  'erase status': 120,
   'vault verify': 3600,
   'import': 21600,
   'index rebuild': 21600,
@@ -70,7 +78,8 @@ export const MAX_TIMEOUT_SECONDS = 604800;
 
 interface CommandSpec {
   words: number;
-  positional?: 'path' | 'query' | 'profile' | 'collection' | 'target' | 'output';
+  /** `subject`: `erase status` takes a profile or a `<profile>/<name>` collection. */
+  positional?: 'path' | 'query' | 'profile' | 'collection' | 'target' | 'output' | 'subject';
   options: readonly string[];
   keyed: boolean;
 }
@@ -81,6 +90,7 @@ const FILTERS = ['from', 'until', 'source', 'profile', 'collection', 'tier', 'li
 const P1_STRING_OPTIONS = ['display-name', 'basis', 'note', 'child-prompts'] as const;
 const P3_STRING_OPTIONS = ['label', 'copy', 'anchor-svg', 'cadence', 'anchor'] as const;
 const P3_BOOLEAN_OPTIONS = ['qr-invert', 'include-keyring-irreversible', 'verify', 'adopt'] as const;
+const P2A_STRING_OPTIONS = ['confirm'] as const;
 
 const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   'init': { words: 1, options: [...COMMON, 'passphrase-stdin'], keyed: false },
@@ -95,6 +105,10 @@ const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   'consent list': { words: 2, options: [...COMMON, ...CREDENTIAL, 'json', 'reveal'], keyed: true },
   'collection prompt-policy': { words: 2, positional: 'collection', options: [...COMMON, ...CREDENTIAL, 'json', 'child-prompts'], keyed: true },
   'collection list': { words: 2, options: [...COMMON, ...CREDENTIAL, 'json', 'reveal'], keyed: true },
+  'profile erase': { words: 2, positional: 'profile', options: [...COMMON, ...CREDENTIAL, 'json', 'confirm'], keyed: true },
+  'collection erase': { words: 2, positional: 'collection', options: [...COMMON, ...CREDENTIAL, 'json', 'confirm'], keyed: true },
+  // Keyed: the erasure event and the profile labels are encrypted (A-48).
+  'erase status': { words: 2, positional: 'subject', options: [...COMMON, ...CREDENTIAL, 'json'], keyed: true },
   // Keyed since fix round 1 (R18-2): it appends a `copy.registered` event before it writes the register.
   'vault copy init': { words: 3, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'label', 'adopt'], keyed: true },
   'vault seal': { words: 2, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'copy', 'anchor-svg', 'qr-invert'], keyed: true },
@@ -109,12 +123,13 @@ const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   'vault schedule remove': { words: 3, options: [...COMMON, 'json'], keyed: false },
 };
 
-const STRING_OPTIONS = new Set(['vault', 'timeout', ...FILTERS, ...P1_STRING_OPTIONS, ...P3_STRING_OPTIONS]);
+const STRING_OPTIONS = new Set(['vault', 'timeout', ...FILTERS, ...P1_STRING_OPTIONS, ...P3_STRING_OPTIONS,
+  ...P2A_STRING_OPTIONS]);
 // `reveal` is a boolean (it takes no value), so the loose parse and `guardSecretInput` never count the token after
 // it as its value: that token stays a positional and is counted against the declared positionals.
 const ALL_OPTIONS: Record<string, ParseArgsOptionConfig> = Object.fromEntries(
   [...new Set([...COMMON, ...CREDENTIAL, ...FILTERS, ...P1_STRING_OPTIONS, ...P3_STRING_OPTIONS, ...P3_BOOLEAN_OPTIONS,
-    'json', 'reveal', 'version'])]
+    ...P2A_STRING_OPTIONS, 'json', 'reveal', 'version'])]
     .map(name => [name, { type: STRING_OPTIONS.has(name) ? 'string' : 'boolean' } as ParseArgsOptionConfig]),
 );
 ALL_OPTIONS.help = { type: 'boolean', short: 'h' };
@@ -167,6 +182,8 @@ export type ParsedCommand =
     adopt?: boolean;
     /** `vault verify-copy --anchor`: the compact anchor text. */
     anchor?: string;
+    /** P-2a `erase status`: a profile or a `<profile>/<name>` collection. */
+    eraseSubject?: string;
   };
 
 function commandOf(positionals: readonly string[]): CommandName | undefined {
@@ -183,9 +200,12 @@ function commandOf(positionals: readonly string[]): CommandName | undefined {
   if (first === 'init' || first === 'import' || first === 'search') return first;
   if (first === 'vault' && (second === 'verify' || second === 'reset-passphrase')) return `vault ${second}`;
   if (first === 'index' && second === 'rebuild') return 'index rebuild';
-  if (first === 'profile' && (second === 'add' || second === 'list')) return `profile ${second}`;
+  if (first === 'profile' && (second === 'add' || second === 'list' || second === 'erase')) return `profile ${second}`;
   if (first === 'consent' && (second === 'record' || second === 'list')) return `consent ${second}`;
-  if (first === 'collection' && (second === 'prompt-policy' || second === 'list')) return `collection ${second}`;
+  if (first === 'collection' && (second === 'prompt-policy' || second === 'list' || second === 'erase')) {
+    return `collection ${second}`;
+  }
+  if (first === 'erase' && second === 'status') return 'erase status';
   return undefined;
 }
 
@@ -240,6 +260,27 @@ function missingPositionalMessage(kind: NonNullable<CommandSpec['positional']>):
       return 'name the second-copy folder on the external drive';
     case 'output':
       return 'name the image file to write, for example vault.iso';
+    case 'subject':
+      return 'give a profile (partner, child or other) or a collection (<profile>/<name>)';
+  }
+}
+
+/**
+ * P-2a (A-48): the checks of an erase command that need no key, so a refused erasure reads no secret and runs no KDF.
+ * `--confirm` must repeat the target exactly (usage error otherwise; the text never quotes either value). Profile `me`
+ * is refused with ERASE_NOT_ALLOWED (fixed text). R26-6: a `<profile>/system` data collection may be erased.
+ */
+function checkErase(command: CommandName, operand: string | undefined, confirm: string | boolean | undefined): void {
+  if (command === 'profile erase' || command === 'collection erase') {
+    if (typeof confirm !== 'string' || confirm.length === 0) {
+      throw usage(`--confirm is required: repeat the ${command === 'profile erase' ? 'profile' : 'collection'} to erase`);
+    }
+    if (confirm !== operand) throw usage('the --confirm value does not match what you asked to erase; nothing was changed');
+  }
+  if (operand === undefined) return;
+  const isCollection = command === 'collection erase' || (command === 'erase status' && operand.includes('/'));
+  if (!isCollection && operand === 'me') {
+    throw new CliError('ERASE_NOT_ALLOWED', ERASE_REFUSALS['owner-profile']!);
   }
 }
 
@@ -305,6 +346,9 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
     if (values[name] !== undefined && !textOption(values[name])) throw usage(`--${name} needs a value`);
   }
   if (spec.positional === 'target' || spec.positional === 'output') checkPathOperands([operand, textOption(values['anchor-svg'])]);
+  if (command === 'profile erase' || command === 'collection erase' || command === 'erase status') {
+    checkErase(command, operand, values.confirm);
+  }
 
   return {
     kind: 'run',
@@ -337,6 +381,7 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
     },
     ...(spec.positional === 'target' ? { target: operand } : {}),
     ...(spec.positional === 'output' ? { output: operand } : {}),
+    ...(spec.positional === 'subject' ? { eraseSubject: operand } : {}),
     ...(SECOND_COPY_COMMANDS.includes(command) ? {
       label: textOption(values.label),
       copyLabel: textOption(values.copy),
@@ -368,7 +413,12 @@ Commands:
   consent list                              List active and historical consent records.
   collection prompt-policy <collection>     Switch child-tier model prompt inclusion on or off.
   collection list                           List collections and their prompt policies.
-  vault verify                              Check the vault without a key.
+  profile erase <profile> --confirm <profile>
+                                            Erase a profile and all its collections by destroying their keys.
+  collection erase <profile>/<name> --confirm <profile>/<name>
+                                            Erase one collection by destroying its key.
+  erase status <profile>[/<name>]           Show the three states of an erasure.
+  vault verify                             Check the vault without a key.
   vault reset-passphrase                    Set a new passphrase with the recovery key.
   index rebuild                             Build a new index from the vault.
   vault copy init <folder>                  Prepare a second-copy folder on an external drive.
@@ -418,6 +468,19 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  The output names a default collection (<profile>/<source>/<year>); a custom name is shown as "(custom)".\n',
   'collection list': 'Usage: foundry collection list [--reveal] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Custom collection names are shown as "custom collection N" unless you give --reveal.\n',
+  'profile erase': 'Usage: foundry profile erase <partner|child|other> --confirm <the same profile> [--json]\n'
+    + '       [--passphrase-stdin | --recovery-key-stdin]\n'
+    + '  Hides the profile at once, destroys its key and every collection key under it in the working keyring, then\n'
+    + '  rebuilds the index. Profile "me" cannot be erased. An erased profile cannot be added again.\n'
+    + '  The output shows three states: hidden, removed from the index, and key destroyed on N of M copies.\n'
+    + '  A second copy keeps the old keyring until its next `foundry vault seal`. If the command stops, run it again.\n',
+  'collection erase': 'Usage: foundry collection erase <profile>/<name> --confirm <the same collection> [--json]\n'
+    + '       [--passphrase-stdin | --recovery-key-stdin]\n'
+    + '  Hides the collection at once, destroys its key in the working keyring, then rebuilds the index.\n'
+    + '  A profile\'s own <profile>/system collection goes only with the whole profile (`foundry profile erase`).\n'
+    + '  The output shows the same three states as `foundry profile erase`. If the command stops, run it again.\n',
+  'erase status': 'Usage: foundry erase status <profile>[/<name>] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
+    + '  Shows hidden, removed from the index, and key destroyed on N of M copies, without changing anything.\n',
   'vault copy init': 'Usage: foundry vault copy init <folder> [--label <name>] [--adopt] [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  The folder must be on an external drive formatted exFAT, NTFS, ext4, APFS or similar (FAT32 is refused).\n'

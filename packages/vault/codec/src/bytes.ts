@@ -3,7 +3,7 @@ import { createCipheriv, createDecipheriv, createHash, hkdfSync } from 'node:cry
 
 export type ErrorCode = 'VERSION' | 'SCHEMA' | 'CANONICAL' | 'LENGTH' | 'AUTH' | 'SIGNATURE'
   | 'CHAIN' | 'FILE' | 'SEQUENCE' | 'KEY' | 'ERASED' | 'KDF' | 'MAC'
-  | 'INVENTORY' | 'FILE_SIZE' | 'FILE_HASH' | 'HEAD' | 'ANCHOR';
+  | 'INVENTORY' | 'FILE_SIZE' | 'FILE_HASH' | 'HEAD' | 'ANCHOR' | 'ERASE_NOT_ALLOWED';
 
 export class VaultFormatError extends Error {
   readonly code: ErrorCode;

@@ -869,3 +869,8 @@ test('erased profile keys (ERASED): destroying a profile key and its system coll
     for (const k of unlockedAfter.keys.values()) k.fill(0);
   }
 });
+
+// P-2a (A-48): the erasure tests live in their own module; importing it here runs them under this file.
+await import('./erasure.test.mjs');
+// P-2a fix round 1 (R26): the review r1 tests, also in their own module.
+await import('./erasure-r1.test.mjs');

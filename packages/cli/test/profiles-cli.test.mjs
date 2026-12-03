@@ -613,3 +613,9 @@ test('C3 (round 2): a mail whose archive label is sensitivity:public is personal
   const raised = classifyImportItem(classifySensitivity, indexText, input, { ...item, tags: ['sensitivity:private'] });
   assert.deepEqual(raised, { sensitivity: 'private', rule: 'archive-tag:private' });
 });
+
+// P-2a (A-48): the erase command tests live in their own module; importing it here runs them under this file.
+await import('./erase-cli.test.mjs');
+await import('./erase-gates.test.mjs');
+await import('./erase-r1-cli.test.mjs');
+await import('./erase-r2-cli.test.mjs');

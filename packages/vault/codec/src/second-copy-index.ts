@@ -6,12 +6,13 @@
  */
 export * from './index.ts';
 export {
-  addCopyRecord, assertCadence, assertCopyLabel, CADENCE_DAYS, CADENCES, canonicalPath, checkFileSystem,
-  checkSecondCopySession, clearInitIntent, copyTargetKey, readInitIntent, verifySecondCopy, writeInitIntent, COPY_REGISTERED,
-  COPY_SEALED, copyInitRefusal, copyRegisteredBody, copyRegisterStatus, copySealedBody, defaultRunner, diskRelation, emptyRegister,
-  fatFileSystems, initSecondCopy, inspectCopyTarget, loadCopyRegister, MAX_REGISTER_BYTES, newCopyId,
-  openSecondCopySession, OVERDUE_DAYS, pathInside, probeFileSystem, readCopyIdentity, readCopyRegister, recordSeal,
-  registerFromEvents, replayCopyRegister, SecondCopyError, selectCopy, writeCopyRegister,
+  addCopyRecord, assertCadence, assertCopyLabel, assertSealFitsRegister, beginCopySeal, CADENCE_DAYS, CADENCES,
+  canonicalPath, checkFileSystem, checkSecondCopySession, clearInitIntent, copyTargetKey, readInitIntent,
+  verifySecondCopy, writeInitIntent, COPY_REGISTERED, COPY_SEALED, COPY_UNCONFIRMED, copyInitRefusal,
+  copyRegisteredBody, copyRegisterStatus, copySealedBody, copyUnconfirmedBody, defaultRunner, diskRelation, emptyRegister,
+  fatFileSystems, initSecondCopy, inspectCopyTarget, loadCopyRegister, MAX_REGISTER_BYTES, newCopyId, newSealId,
+  openSecondCopySession, OVERDUE_DAYS, pathInside, probeFileSystem, prospectiveSealBounds, readCopyIdentity,
+  readCopyRegister, recordSeal, registerFromEvents, replayCopyRegister, SecondCopyError, selectCopy, writeCopyRegister,
 } from './second-copy.ts';
 export type {
   Cadence, CommandResult, CommandRunner, CopyCheck, CopyCheckpoint, CopyInitIntent, CopySync, CopyEvent, CopyHead, CopyInitResult, CopyRecord, CopyRegister,

@@ -459,3 +459,7 @@ test('A-42: a wrong passphrase fails with AUTH and a keyring changed during the 
   } }), { name: 'IndexError', code: 'PROJECTION', message: /changed during indexing/ });
   assert.ok(changed);
 });
+
+// P-2a fix round 1 (R26): the review r1 index tests live in their own module; importing it here runs them.
+await import('./r1.test.mjs');
+await import('./r2.test.mjs');

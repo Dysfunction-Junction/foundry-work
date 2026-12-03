@@ -16,12 +16,18 @@ export { createVault, initializeVault, VaultWriter } from './vault-writer.ts';
 export type { VaultAppend, VaultAppendResult, VaultCrashPoint, VaultWriterOptions } from './vault-writer.ts';
 export { readVaultRecord, verifyVault, verifyVaultDeep } from './vault-reader.ts';
 export type { VaultRecordLocation } from './vault-reader.ts';
+export { vaultNeedsRecovery } from './vault-directory.ts';
 export type { VaultAnchor, VerifyOptions } from './vault-directory.ts';
 export type { UnlockedKeyring } from './record-file.ts';
 export { openVaultReplay } from './vault-replay.ts';
 export type { ReplayLocation, ReplayOptions, VaultReplayItem } from './vault-replay.ts';
 export { retireIndexKey, stageIndexKey } from './index-keys.ts';
-export { collectionKeyId, ensureCollectionKeys } from './collection-keys.ts';
-export type { EnsureCollectionKeysResult } from './collection-keys.ts';
+export {
+  assertErasable, collectionKeyId, destroyErasureKeys, ensureCollectionKeys, EraseNotAllowedError, erasureEventKeyId, erasureKeyIds,
+  OWNER_PROFILE_LABEL, SYSTEM_COLLECTION_NAME,
+} from './collection-keys.ts';
+export type {
+  DestroyErasureKeysResult, EnsureCollectionKeysResult, EraseRefusal, ErasedTargets, ErasureTarget,
+} from './collection-keys.ts';
 // P-3 (second copy, anchor, ISO export, reminders) is the separate entry `vault/second-copy` (second-copy-index.ts),
 // so commands without a second copy load none of it (R18-8 D2).
