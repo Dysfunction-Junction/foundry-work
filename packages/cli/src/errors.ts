@@ -127,6 +127,9 @@ const SECOND_COPY_REASON_MESSAGES: Readonly<Record<string, string>> = {
     + 'first), or check the copy with --anchor <compact anchor>',
 };
 
+/** A-49 (P-2b): the fixed label of the import line that counts items refused because they were redacted earlier. */
+export const IMPORT_REFUSED_REDACTED_TEXT = 'Refused because an identical item was redacted earlier';
+
 /** P-2a (A-48): ERASE_NOT_ALLOWED, one fixed text per fixed reason (the target is never echoed). */
 export const ERASE_REFUSALS: Readonly<Record<string, string>> = {
   'owner-profile': 'profile "me" is the vault owner and cannot be erased; every erasure record is kept under it',

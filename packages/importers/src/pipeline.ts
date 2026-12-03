@@ -22,6 +22,7 @@ import type {
   ResolveSensitivityItem,
   SensitivityTier,
   SourceImportCounts,
+  TombstoneLookup,
   UnlockedKeyringLike,
   VaultAppend,
   VaultWriterLike,
@@ -35,7 +36,7 @@ import {
   formatUtcTimestamp,
   uniqueSorted,
 } from './defaults.js';
-import { computeBlobId, deriveCollectionIdKey, loadExistingItemKeys } from './vault-state.js';
+import { computeBlobId, deriveCollectionIdKey, loadExistingItemKeys, tombstoneDigest } from './vault-state.js';
 import type { ReadVaultRecordFn } from './vault-state.js';
 import { MAIL_SOURCE_ID } from './importers/mail.js';
 
@@ -92,6 +93,14 @@ export interface ImportArchiveOptions {
    * into an in-memory set: for tests and small vaults only, because it grows with the vault.
    */
   itemKeys?: ItemKeyLookup;
+  /**
+   * A-49 (P-2b): the redaction tombstones of the vault and the vault-wide tombstone key (the caller derives it with the
+   * vault codec's `tombstoneKey`, owns it and zeroes it after the call). Every item whose
+   * HMAC-SHA256(key, plaintext) is in `set` is refused FIRST: before its collection key is resolved, before its blob ID
+   * and before anything is written or classified, so a renamed copy in another collection creates no new collection
+   * key and stores nothing. It is counted in `totalItemsRefusedRedacted`. Absent or an empty set: nothing is checked.
+   */
+  tombstones?: { readonly key: Uint8Array; readonly set: TombstoneLookup };
   /**
    * Profile name stamped on imported events (defaults to `me`, per A-36). Must be one of `me`, `partner`,
    * `child`, `other` (else `ImportError('INVALID_PROFILE')` before anything is read or written). The
@@ -283,6 +292,8 @@ async function runImportArchive(options: ImportArchiveOptions): Promise<ImportRe
   let totalItemsSkipped = 0;
   let totalItemsErrored = 0;
   let totalItemsDeferred = 0;
+  let totalItemsRefusedRedacted = 0;
+  const tombstones = options.tombstones !== undefined && options.tombstones.set.size > 0 ? options.tombstones : undefined;
   const missingCollections = new Set<string>();
   let totalBlobsWritten = 0;
   let totalBlobsDeduplicated = 0;
@@ -295,6 +306,7 @@ async function runImportArchive(options: ImportArchiveOptions): Promise<ImportRe
       entry = {
         itemsImported: 0,
         itemsSkipped: 0,
+        itemsRefusedRedacted: 0,
         itemsErrored: 0,
         blobsWritten: 0,
         blobsDeduplicated: 0,
@@ -484,6 +496,14 @@ async function runImportArchive(options: ImportArchiveOptions): Promise<ImportRe
         }
 
         const plaintext = read.buffer;
+        // A-49: the tombstone check comes FIRST (the tombstone key is vault-wide, so it matches the bytes in any
+        // collection): a redacted original is never stored again, under any path or collection, and creates no key.
+        if (tombstones !== undefined && tombstones.set.has(tombstoneDigest(tombstones.key, plaintext))) {
+          plaintext.fill(0);
+          counts.itemsRefusedRedacted++;
+          totalItemsRefusedRedacted++;
+          continue;
+        }
         const collection = options.resolveCollection
           ? options.resolveCollection({
               profile,
@@ -598,6 +618,7 @@ async function runImportArchive(options: ImportArchiveOptions): Promise<ImportRe
     totalItemsErrored,
     totalItemsDeferred,
     missingCollections: uniqueSorted(missingCollections),
+    totalItemsRefusedRedacted,
     totalBlobsWritten,
     totalBlobsDeduplicated,
     totalEventsWritten,

@@ -174,6 +174,12 @@ export interface UnlockedKeyringLike {
  * Durable lookup of item keys already stored in the vault (for example backed by the working index).
  * `importArchive` calls `add` only after the batch holding that item is durably appended to the vault.
  */
+/** A-49: the redaction tombstones of the vault (for example `loadTombstones` from the index package). */
+export interface TombstoneLookup {
+  readonly size: number;
+  has(tombstone: string): boolean;
+}
+
 export interface ItemKeyLookup {
   has(itemKey: string): boolean;
   add(itemKey: string): void;
@@ -195,6 +201,8 @@ export interface ImportCheckpointInfo {
 export interface SourceImportCounts {
   itemsImported: number;
   itemsSkipped: number;
+  /** A-49: items refused because their bytes match a redaction tombstone (not counted in `itemsSkipped`). */
+  itemsRefusedRedacted: number;
   itemsErrored: number;
   blobsWritten: number;
   blobsDeduplicated: number;
@@ -214,6 +222,11 @@ export interface ImportResult {
   totalItemsDeferred: number;
   /** Collection names the resolver had no key for, unique and sorted (A-41). */
   missingCollections: string[];
+  /**
+   * A-49: items refused because their bytes match a redaction tombstone (Architecture 5.7). Checked before anything
+   * else, so such an item is never stored, deferred or counted as skipped.
+   */
+  totalItemsRefusedRedacted: number;
   totalBlobsWritten: number;
   totalBlobsDeduplicated: number;
   totalEventsWritten: number;

@@ -12,7 +12,7 @@ import { join, resolve as resolvePath } from 'node:path';
 import process from 'node:process';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import type { IndexStoreOptions } from 'foundry-index';
+import type { IndexStoreOptions, TombstoneSet } from 'foundry-index';
 import type { ConsentRecord, ProfileId, UserSensitivityRule } from 'foundry-profiles';
 import type { ImportResult } from 'importers';
 import type { ErasedTargets, UnlockSession } from 'vault';
@@ -21,7 +21,8 @@ import type { CommandRunner, CopyCheckpoint, FileSystemProbe } from 'vault/secon
 import { checkPathOperands, SECOND_COPY_COMMANDS } from './args.ts';
 import type { CommandName, SearchFilters } from './args.ts';
 import {
-  CliError, debugText, ERASE_CONSENT_NOTE, ERASE_LIMITS, errorLine, isRecoveryFormatError, mapError, usage,
+  CliError, debugText, ERASE_CONSENT_NOTE, ERASE_LIMITS, errorLine, IMPORT_REFUSED_REDACTED_TEXT, isRecoveryFormatError,
+  mapError, usage,
 } from './errors.ts';
 import { fixedFileError, homeSystemError, isSystemError, withFixedFileErrors, withHomeSystemErrors } from './files.ts';
 
@@ -426,6 +427,8 @@ export interface ImportSummary {
   itemsAdded: number;
   itemsAlreadyPresent: number;
   itemsSkipped: number;
+  /** A-49: items whose bytes match a redaction tombstone, refused before anything else (Run A: every archive item once). */
+  itemsRefusedRedacted: number;
   skippedByReason: Record<string, number>;
   partsCount: number;
   parts: string[];
@@ -443,6 +446,8 @@ export function summarise(runA: ImportResult, runB: ImportResult | undefined, co
     itemsAdded: runA.totalItemsImported + (runB?.totalItemsImported ?? 0),
     itemsAlreadyPresent: runA.totalItemsSkipped - runA.totalItemsErrored,
     itemsSkipped: last.totalItemsErrored,
+    // A-49: Run B reads the whole archive again and refuses the same items again, so the count comes from Run A only.
+    itemsRefusedRedacted: runA.totalItemsRefusedRedacted ?? 0,
     skippedByReason,
     partsCount: last.partsCount,
     parts: last.parts,
@@ -616,6 +621,7 @@ async function importRun(
   explicitCollection: string | undefined,
   sensitivityRules: readonly UserSensitivityRule[],
   erased: ErasedTargets,
+  tombstones: TombstoneSet,
 ) {
   const vault = await import('vault');
   const importers = await import('importers');
@@ -629,8 +635,12 @@ async function importRun(
   let writer: ReturnType<typeof vault.VaultWriter.open> | undefined;
   let lookup: ReturnType<typeof openItemKeyLookup> | undefined;
   let archive: Awaited<ReturnType<typeof openParts>> | undefined;
+  let tombstoneKey: Buffer | undefined;
   let batches = 0;
   try {
+    // A-49: the vault-wide tombstone key, derived with the codec's `tombstoneKey` (= `vaultKey(MK, vaultId,
+    // 'tombstone')`) like every other derived key, and zeroed in `finally`.
+    tombstoneKey = vault.tombstoneKey(unlocked.masterKey, id);
     archive = await openParts(parts);
     const opened = writer = vault.VaultWriter.open(ctx.paths.vault, unlocked);
     // Counts the events this command durably stored: a batch counts once `appendBatch` has returned.
@@ -676,6 +686,7 @@ async function importRun(
       vaultDir: ctx.paths.vault,
       unlocked,
       itemKeys: lookup,
+      tombstones: { key: tombstoneKey, set: tombstones },
       batchMaxBytes: IMPORT_BATCH_MAX_BYTES,
       batchMaxItems: IMPORT_BATCH_MAX_ITEMS,
       // Not called while `itemKeys` is given; bound to this run's unlocked keyring for type safety.
@@ -692,6 +703,7 @@ async function importRun(
         try {
           await archive?.close();
         } finally {
+          tombstoneKey?.fill(0);
           unlocked.masterKey.fill(0);
           for (const key of unlocked.keys.values()) key.fill(0);
         }
@@ -734,9 +746,12 @@ async function importCommand(ctx: Context): Promise<void> {
     profiles.assertImportConsent(profileState, profile);
 
     const options = await indexOptions(ctx, session);
-    const { updateIndex } = await import('foundry-index');
+    const { loadTombstones, updateIndex } = await import('foundry-index');
     const { ensureCollectionKeys } = await import('vault');
     updateIndex(options); // catch-up after an earlier crash: the item-key lookup needs a current index
+    // A-49: the redaction tombstones, read ONCE from the index just brought up to date (same freshness rule as the
+    // item-key lookup; no vault scan). Both runs use this set.
+    const tombstones = loadTombstones(options);
     const path = ctx.request.path!;
     const parts = await resolveArchiveParts(path);
     const stamps = await stampParts(parts);
@@ -751,6 +766,7 @@ async function importCommand(ctx: Context): Promise<void> {
       explicitCollection,
       profileState.sensitivityRules,
       erased,
+      tombstones,
     );
     let runB: ImportResult | undefined;
     let collectionsCreated = 0;
@@ -784,6 +800,7 @@ async function importCommand(ctx: Context): Promise<void> {
         explicitCollection,
         profileState.sensitivityRules,
         erased,
+        tombstones,
       );
       if (runB.missingCollections.length > 0) {
         throw new CliError('INTERNAL', 'internal error: the second import run still found collections without a key');
@@ -804,6 +821,7 @@ async function importCommand(ctx: Context): Promise<void> {
     const reasons = Object.entries(summary.skippedByReason).map(([code, count]) => `${code} ${count}`).join(', ');
     ctx.out(`Imported ${summary.itemsAdded} new item(s); ${summary.itemsAlreadyPresent} item(s) were already stored.\n`
       + `Skipped: ${summary.itemsSkipped}${reasons ? ` (${reasons})` : ''}.\n`
+      + `${IMPORT_REFUSED_REDACTED_TEXT}: ${summary.itemsRefusedRedacted}.\n`
       + `Parts seen: ${summary.partsCount}. Unrecognised entries: ${summary.unrecognisedEntries}.\n`
       + (summary.collectionsCreated > 0 ? `New collection keys: ${summary.collectionsCreated}.\n` : ''));
   });

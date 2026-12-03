@@ -239,15 +239,23 @@ function* clearingFrames(replay: Replay, location: Blob['location'], status: { c
   }
 }
 
+/**
+ * A-49 (P-2b): HMAC-SHA256(tombstone key, the blob's plaintext), fed frame by frame (each frame zeroed after use). This
+ * is the one digest the index matches against `redaction.applied` tombstones; the importer feeds the same bytes.
+ */
+export function blobTombstone(replay: Replay, location: Blob['location'], tombstoneKey: Uint8Array): string {
+  const digest = createHmac('sha256', tombstoneKey);
+  for (const frame of clearingFrames(replay, location, { complete: false })) digest.update(frame);
+  return digest.digest('hex');
+}
+
 function projectBlob(
   stmts: Statements, replay: Replay, entry: Blob, tombstoneKey: Uint8Array | undefined,
   derive: ProjectionOptions['derive'],
 ): void {
   const { keyId, blobId, location } = entry;
   if (tombstoneKey && stmts.hasItemForBlob.get(keyId, blobId)) {
-    const digest = createHmac('sha256', tombstoneKey);
-    for (const frame of clearingFrames(replay, location, { complete: false })) digest.update(frame);
-    if (stmts.hasTombstone.get(digest.digest('hex'))) {
+    if (stmts.hasTombstone.get(blobTombstone(replay, location, tombstoneKey))) {
       stmts.deleteTombstonedOrigin.run(keyId, blobId);
       return;
     }

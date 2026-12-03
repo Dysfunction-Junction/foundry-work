@@ -15,6 +15,7 @@ export type {
   SourceImportCounts,
   SplitOptions,
   StoredItem,
+  TombstoneLookup,
   UnlockedKeyringLike,
   VaultAppend,
   VaultAppendResult,
@@ -73,7 +74,7 @@ export {
 } from './importers/mail.js';
 export type { ParsedEmail, ParsedEmailAddress } from './importers/mail.js';
 
-export { computeBlobId, deriveCollectionIdKey, loadExistingItemKeys } from './vault-state.js';
+export { computeBlobId, deriveCollectionIdKey, loadExistingItemKeys, tombstoneDigest } from './vault-state.js';
 export type { ReadVaultRecordFn } from './vault-state.js';
 
 export { importArchive, ImportError } from './pipeline.js';

@@ -554,6 +554,101 @@ export function openItemKeyLookup(options: IndexStoreOptions): IndexItemKeyLooku
   return withUnlock(store, options, credential => openLookup(store, options, credential));
 }
 
+/**
+ * The importer's freshness rule (V-7, A-36 (d); A-49 reuses it for the tombstone set): the published generation, open,
+ * only when it is current (nothing staged or retiring, the replay stamp and the projection progress match the vault,
+ * the keys unchanged). Otherwise PROJECTION: run `updateIndex` first. The caller holds the writer lock and closes it.
+ */
+function openCurrentGeneration(ctx: Context, options: IndexStoreOptions): SqlDriver {
+  const { active, snapshot, last_seq: last, staged, retiring } = readCatalog(ctx.catalog);
+  const stale = () => new IndexError('PROJECTION', 'Working index is stale. Update it before importing.');
+  if (!active || staged || retiring) throw stale();
+  const input = capture(ctx);
+  try {
+    if (snapshot !== input.stamp) throw stale();
+    const opened = openPublished(ctx, input, active);
+    try {
+      const current = opened.prepare("SELECT deriver_version, last_event_seq FROM projection_state WHERE projection='complete'").get();
+      if (current?.deriver_version !== validateVersion(options.projection ?? {}) || current.last_event_seq !== last) {
+        throw stale();
+      }
+      input.checkKeys();
+      return opened;
+    } catch (error) {
+      opened.close();
+      throw error;
+    }
+  } finally {
+    input.close();
+  }
+}
+
+/** A-49 (P-2b): the redaction tombstones of the current index generation, 32 bytes each in memory. */
+export interface TombstoneSet {
+  readonly size: number;
+  /** True when `tombstone` (64 lowercase hex) is a recorded redaction tombstone. */
+  has(tombstone: string): boolean;
+}
+
+const TOMBSTONE_HEX = /^[0-9a-f]{64}$/u;
+
+/** 32 raw bytes of a 64-character lowercase hex tombstone, written at `offset`. */
+function writeTombstone(hex: string, target: Uint8Array, offset: number): void {
+  for (let i = 0; i < 32; i++) target[offset + i] = Number.parseInt(hex.slice(2 * i, 2 * i + 2), 16);
+}
+
+function tombstoneSet(sorted: readonly string[]): TombstoneSet {
+  const size = sorted.length;
+  const bytes = new Uint8Array(size * 32);
+  sorted.forEach((hex, position) => {
+    if (!TOMBSTONE_HEX.test(hex)) throw new IndexError('FORMAT', 'The index holds an invalid tombstone.');
+    writeTombstone(hex, bytes, position * 32);
+  });
+  const probe = new Uint8Array(32);
+  const compare = (position: number): number => {
+    for (let i = 0; i < 32; i++) {
+      const difference = bytes[position * 32 + i]! - probe[i]!;
+      if (difference !== 0) return difference;
+    }
+    return 0;
+  };
+  return {
+    size,
+    has(tombstone) {
+      if (typeof tombstone !== 'string' || !TOMBSTONE_HEX.test(tombstone)) return false;
+      writeTombstone(tombstone, probe, 0);
+      let low = 0;
+      let high = size - 1;
+      while (low <= high) {
+        const middle = (low + high) >>> 1;
+        const order = compare(middle);
+        if (order === 0) return true;
+        if (order < 0) low = middle + 1;
+        else high = middle - 1;
+      }
+      return false;
+    },
+  };
+}
+
+/**
+ * A-49 (P-2b): load every redaction tombstone (`hidden` rows of scope `tombstone`) of the current working index
+ * generation ONCE, for one import. Same freshness rule as `openItemKeyLookup` (run `updateIndex` first; a stale or
+ * missing index is PROJECTION), so the set holds every `redaction.applied` event in the vault. No vault scan. The set
+ * costs 32 bytes per tombstone; lowercase hex sorts in byte order, so a lookup is a binary search.
+ */
+export function loadTombstones(options: IndexStoreOptions): TombstoneSet {
+  return withCatalog(options, ctx => {
+    const db = openCurrentGeneration(ctx, options);
+    try {
+      const rows = db.prepare("SELECT target FROM hidden WHERE scope='tombstone' ORDER BY target").all();
+      return tombstoneSet(rows.map(row => String(row.target)));
+    } finally {
+      db.close();
+    }
+  });
+}
+
 function openLookup(store: Store, options: IndexStoreOptions, credential: Unlock): IndexItemKeyLookup {
   const lock = openWriterLock(store);
   let db: SqlDriver | undefined;
@@ -562,27 +657,13 @@ function openLookup(store: Store, options: IndexStoreOptions, credential: Unlock
     lock.exec('BEGIN IMMEDIATE');
     locked = true;
     db = openCatalog(store, options, credential, ctx => {
-      const { active, snapshot, last_seq: last, staged, retiring } = readCatalog(ctx.catalog);
-      const stale = () => new IndexError('PROJECTION', 'Working index is stale. Update it before importing.');
-      if (!active || staged || retiring) throw stale();
-      const input = capture(ctx);
+      const opened = openCurrentGeneration(ctx, options);
       try {
-        if (snapshot !== input.stamp) throw stale();
-        const opened = openPublished(ctx, input, active);
-        try {
-          const current = opened.prepare("SELECT deriver_version, last_event_seq FROM projection_state WHERE projection='complete'").get();
-          if (current?.deriver_version !== validateVersion(options.projection ?? {}) || current.last_event_seq !== last) {
-            throw stale();
-          }
-          input.checkKeys();
-          opened.exec('PRAGMA synchronous = NORMAL');
-          return opened;
-        } catch (error) {
-          opened.close();
-          throw error;
-        }
-      } finally {
-        input.close();
+        opened.exec('PRAGMA synchronous = NORMAL');
+        return opened;
+      } catch (error) {
+        opened.close();
+        throw error;
       }
     });
   } catch (error) {

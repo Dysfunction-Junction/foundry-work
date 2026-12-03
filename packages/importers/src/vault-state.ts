@@ -27,6 +27,16 @@ export function computeBlobId(collectionIdKey: Buffer, plaintext: Buffer): strin
   return createHmac('sha256', collectionIdKey).update(plaintext).digest('hex');
 }
 
+/**
+ * A-49 (P-2b): the redaction tombstone of an item's original bytes, HMAC-SHA256(tombstone key, plaintext) as 64
+ * lowercase hex. The caller passes the vault-wide tombstone key (`tombstoneKey` of the vault codec; this package does
+ * not derive it). These are exactly the bytes the writer stores as the blob, so the digest equals the index's
+ * `blobTombstone` over the stored frames.
+ */
+export function tombstoneDigest(tombstoneKey: Uint8Array, plaintext: Uint8Array): string {
+  return createHmac('sha256', tombstoneKey).update(plaintext).digest('hex');
+}
+
 export type ReadVaultRecordFn = (
   directory: string,
   location: VaultRecordLocation,
