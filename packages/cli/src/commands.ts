@@ -75,6 +75,11 @@ export interface CommandRequest {
   /** Keyed commands: which secret unlocks the vault. */
   credential?: 'passphrase' | 'recovery';
   /**
+   * R34-3: `redact status` / `erase status` only. The temporary folder the supervisor created outside the home and
+   * removes (null: the OS temporary directory lies inside the home, so status reports not done and creates nothing).
+   */
+  statusScratch?: string | null;
+  /**
    * `vault seal` / `vault session` only (R19-7): run the keyless, read-only drive check that comes before the
    * working-home lock and the secrets, instead of the command body.
    */
@@ -1223,7 +1228,7 @@ async function eraseStatusCommand(ctx: Context): Promise<void> {
   await keyed(ctx, async (session, id) => {
     stall(ctx.hooks);
     // R32-2: the status runs the index's prefix proof, read-only (it never rebuilds).
-    const options = await indexOptions(ctx, session);
+    const options = { ...await indexOptions(ctx, session), statusScratch: ctx.request.statusScratch };
     const state = profiles.erasureStatus(ctx.paths.vault, { session }, target, {
       index: { generation: () => index.readProvenIndexGeneration(options) },
       copies: () => erasureCopiesOf(secondCopy, ctx, session, id),
@@ -1363,7 +1368,7 @@ async function redactStatusCommand(ctx: Context): Promise<void> {
   await keyed(ctx, async (session, id) => {
     stall(ctx.hooks);
     // R32-2: the status runs the index's prefix proof, read-only (it never rebuilds).
-    const options = await indexOptions(ctx, session);
+    const options = { ...await indexOptions(ctx, session), statusScratch: ctx.request.statusScratch };
     const state = profiles.redactionStatus(ctx.paths.vault, { session }, seq, {
       index: { generation: () => index.readProvenIndexGeneration(options) },
     });

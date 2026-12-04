@@ -4,9 +4,9 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { test } from 'node:test';
 import {
   blobTombstone, openSqlDriver, readIndexGeneration, readProvenIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex,
@@ -1181,4 +1181,56 @@ test('R34-2: status paused after its first read while the erase of another colle
   assert.equal(erased, true, 'the erase ran while status was paused');
   assert.equal(raced.proven, false, 'a writer between the first and last read makes status not done');
   assert.equal(readProvenIndexGeneration(options).proven, false, 'after step 2 the index is not proven until step 3');
+});
+
+test('R34-3 (b): a failed wipe of the status copy still removes every remaining file and the folder, and status is not done', async t => {
+  const { h } = await redactedHome(t);
+  const options = { directory: join(h.home, 'index'), vaultDirectory: join(h.home, 'vault'), credential };
+  assert.equal(readProvenIndexGeneration(options).proven, true, 'control: proven without a failing wipe');
+  for (const supplied of [false, true]) {
+    const folder = supplied ? mkdtempSync(join(tmpdir(), 'foundry-r34-3-')) : undefined;
+    const seen = [];
+    const result = readProvenIndexGeneration({
+      ...options, ...(supplied ? { statusScratch: folder } : {}),
+      beforeStatusWipe: path => { seen.push(path); if (seen.length === 1) throw new Error('TEST ONLY wipe fails'); },
+    });
+    assert.equal(result.proven, false, 'a failed cleanup is not done');
+    assert.ok(seen.length >= 1, 'the wipe ran');
+    for (const path of seen) assert.equal(existsSync(path), false, `${path} is removed although its wipe failed`);
+    if (supplied) {
+      assert.deepEqual(readdirSync(folder), [], 'the folder of the caller is left empty (the caller removes it)');
+      rmSync(folder, { recursive: true, force: true });
+    } else {
+      assert.equal(existsSync(dirname(seen[0])), false, 'the folder status created is removed');
+    }
+  }
+});
+
+test('R34-3 (c): with TEMP, TMP and TMPDIR set to the home, status creates nothing anywhere in the home and is not done', async t => {
+  const { h, goneSeq } = await redactedHome(t);
+  const COLLECTION = 'partner/google-takeout/mail/2023';
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+  await h.ok(['import', await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]), '--profile', 'partner']);
+  await h.ok(['collection', 'erase', COLLECTION, '--confirm', COLLECTION]);
+  assert.equal(JSON.parse((await h.ok(['erase', 'status', COLLECTION, '--json'])).stdout).removedFromIndex, true, 'control');
+  const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
+  const changes = await entryChangesDuring(h.home, async () => {
+    for (const name of Object.keys(saved)) process.env[name] = h.home;
+    try {
+      const redacted = await h.run(['redact', 'status', String(goneSeq), '--json']);
+      assert.equal(redacted.code, 0, redacted.stderr);
+      assert.notEqual(JSON.parse(redacted.stdout).removedFromIndex, true, 'redact status is not done');
+      const erased = await h.run(['erase', 'status', COLLECTION, '--json']);
+      assert.equal(erased.code, 0, erased.stderr);
+      assert.notEqual(JSON.parse(erased.stdout).removedFromIndex, true, 'erase status is not done');
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+  assert.deepEqual(changes, [], 'no entry in the home was created, changed or removed');
+  assert.equal(readdirSync(h.home).some(name => name.startsWith('foundry-status-')), false);
 });

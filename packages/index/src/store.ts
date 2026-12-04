@@ -1,8 +1,8 @@
 import type { Buffer } from 'node:buffer';
 import { createHash, hkdfSync, randomBytes } from 'node:crypto';
 import {
-  closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync,
-  unlinkSync, writeSync,
+  closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync,
+  rmSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -32,6 +32,15 @@ export interface IndexStoreOptions {
   afterPublish?: () => void;
   /** TEST ONLY (R34-2): called by status after its first read (fingerprint and keyring), before the checkpoint read. */
   afterStatusFirstRead?: () => void;
+  /**
+   * R34-3: status only. A folder the caller (the CLI supervisor) created outside the home and owns: status writes its
+   * temporary copy there, wipes its files, and leaves the folder for the caller to remove. Null: the caller refused a
+   * temporary directory inside the home, so status reports not done and creates nothing. Undefined: status creates
+   * and removes its own folder under the OS temporary directory, refusing one inside the index or vault directory.
+   */
+  statusScratch?: string | null;
+  /** TEST ONLY (R34-3): called before status wipes each temporary file; throwing from it simulates a failed wipe. */
+  beforeStatusWipe?: (path: string) => void;
   /**
    * TEST ONLY (R26-2, finding 9): called while a stale staged generation is discarded, after its files are deleted
    * and synced (`files-removed`) and after its catalog entry is cleared (`pointer-cleared`).
@@ -673,7 +682,7 @@ function provenNow(
     destroyedKeys = ring.keyring.keys.filter(entry => entry.kind !== 'index' && entry.state === 'destroyed')
       .map(entry => entry.key_id);
     // R34-1: a keyring older than the one the index last saw is never reconciled; status reports not done.
-    recorded = ring.keyring.version < floor ? undefined : readGenerationSnapshot(directory, policy, ring, active);
+    recorded = ring.keyring.version < floor ? undefined : readGenerationSnapshot(directory, vault, policy, options, ring, active);
   } finally {
     ring.masterKey.fill(0);
     for (const key of ring.keys.values()) key.fill(0);
@@ -731,21 +740,53 @@ function sameKeys(a: readonly string[], b: readonly string[]): boolean {
  * (fail closed) when the generation's key is not active, the file is missing, it holds committed WAL frames not yet in
  * the main file, it changed while it was copied, or its record is unreadable or malformed.
  */
-function readGenerationSnapshot(directory: string, policy: IndexPolicy, ring: Ring, id: string): IndexedPrefix | undefined {
+function readGenerationSnapshot(
+  directory: string, vault: string, policy: IndexPolicy, options: IndexStoreOptions, ring: Ring, id: string,
+): IndexedPrefix | undefined {
   const entry = ring.keyring.keys.find(key => key.key_id === id);
   if (entry?.kind !== 'index' || entry.state !== 'active') return undefined;
   const path = join(directory, `generation-${id}.sqlite`);
   const walOf = () => lstatSync(`${path}-wal`, { throwIfNoEntry: false });
   const before = lstatSync(path, { throwIfNoEntry: false });
   const walBefore = walOf();
-  if (!before?.isFile() || (walBefore !== undefined && (!walBefore.isFile() || walBefore.size > 0))) return undefined;
-  const folder = mkdtempSync(join(tmpdir(), 'foundry-status-'));
+  if (before === undefined || !before.isFile()
+    || (walBefore !== undefined && (!walBefore.isFile() || walBefore.size > 0))) return undefined;
+  const { size, mtimeMs } = before;
+  // R34-3 (c): the caller's folder, or a new one under the OS temporary directory only when that directory (resolved)
+  // lies outside the index and vault directories; otherwise not done, nothing created.
+  const owned = options.statusScratch === undefined;
+  if (options.statusScratch === null) return undefined;
+  if (owned && (inside(directory, tmpdir()) || inside(vault, tmpdir()))) return undefined;
+  const folder = options.statusScratch ?? mkdtempSync(join(tmpdir(), 'foundry-status-'));
   const copy = join(folder, 'generation.sqlite');
+  let recorded: IndexedPrefix | undefined;
   try {
+    recorded = readCopy();
+  } catch {
+    recorded = undefined;
+  }
+  // R34-3 (b): every file is attempted even when one wipe fails, and then the folder when status created it; a failed
+  // cleanup makes the answer not done.
+  let cleaned = true;
+  try {
+    attemptAll(['', '-wal', '-shm', '-journal'].map(suffix => () => wipeFile(copy + suffix, options.beforeStatusWipe)));
+  } catch {
+    cleaned = false;
+  }
+  if (owned) {
+    try {
+      rmSync(folder, { recursive: true, force: true });
+    } catch {
+      cleaned = false;
+    }
+  }
+  return cleaned ? recorded : undefined;
+
+  function readCopy(): IndexedPrefix | undefined {
     copyFileSync(path, copy);
     const after = lstatSync(path, { throwIfNoEntry: false });
     const walAfter = walOf();
-    if (!after?.isFile() || after.size !== before.size || after.mtimeMs !== before.mtimeMs
+    if (!after?.isFile() || after.size !== size || after.mtimeMs !== mtimeMs
       || (walAfter !== undefined && (!walAfter.isFile() || walAfter.size > 0))) return undefined;
     const key = policy.adapter === 'plain' ? undefined : ring.keys.get(id);
     let db: SqlDriver | undefined;
@@ -758,31 +799,70 @@ function readGenerationSnapshot(directory: string, policy: IndexPolicy, ring: Ri
     } finally {
       db?.close();
     }
-  } catch {
-    return undefined;
-  } finally {
-    for (const suffix of ['', '-wal', '-shm', '-journal']) wipeFile(copy + suffix);
-    rmSync(folder, { recursive: true, force: true });
   }
 }
 
-/** Overwrite a temporary file with zeros (1 MiB at a time), then remove it. Missing: nothing to do. */
-function wipeFile(path: string): void {
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (stat === undefined) return;
-  if (stat.isFile() && stat.size > 0) {
-    const zeros = new Uint8Array(Math.min(stat.size, 1 << 20));
-    const fd = openSync(path, 'r+');
+/** R34-3 (c): whether `path` (resolved through links) is `root` or lies inside it (resolved through links too). */
+function inside(root: string, path: string): boolean {
+  const real = (value: string) => { try { return realpathSync(value); } catch { return resolve(value); } };
+  const rel = relative(real(root), real(path));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/** Run every step; a failing step does not stop the later ones. The first failure is thrown at the end. */
+function attemptAll(steps: readonly (() => void)[]): void {
+  let first: unknown;
+  let failed = false;
+  for (const step of steps) {
     try {
-      for (let offset = 0; offset < stat.size; offset += zeros.length) {
-        writeSync(fd, zeros, 0, Math.min(zeros.length, stat.size - offset), offset);
-      }
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
+      step();
+    } catch (error) {
+      if (!failed) first = error;
+      failed = true;
     }
   }
-  rmSync(path, { force: true });
+  if (failed) throw first;
+}
+
+/**
+ * R34-3 (a): the supervisor's cleanup of a status scratch folder: every file in it is overwritten with zeros and
+ * removed (each attempted even when another fails), then the folder is removed. Missing: nothing to do.
+ */
+export function removeStatusScratch(folder: string): void {
+  if (lstatSync(folder, { throwIfNoEntry: false }) === undefined) return;
+  attemptAll([
+    ...readdirSync(folder).map(name => () => wipeFile(join(folder, name))),
+    () => rmSync(folder, { recursive: true, force: true }),
+  ]);
+}
+
+/**
+ * Overwrite a temporary file with zeros (1 MiB at a time, short writes continued), then remove it. Missing: nothing
+ * to do. R34-3 (b): the file is removed even when its wipe fails.
+ */
+function wipeFile(path: string, beforeWipe?: (path: string) => void): void {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined) return;
+  try {
+    beforeWipe?.(path);
+    if (stat.isFile() && stat.size > 0) {
+      const zeros = new Uint8Array(Math.min(stat.size, 1 << 20));
+      const fd = openSync(path, 'r+');
+      try {
+        let offset = 0;
+        while (offset < stat.size) {
+          const written = writeSync(fd, zeros, 0, Math.min(zeros.length, stat.size - offset), offset);
+          if (written <= 0) throw new IndexError('FORMAT', 'A temporary file could not be overwritten.');
+          offset += written;
+        }
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    }
+  } finally {
+    rmSync(path, { force: true });
+  }
 }
 
 /**

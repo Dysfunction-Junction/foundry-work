@@ -82,6 +82,7 @@ declare module 'node:fs' {
   };
   export function renameSync(from: string, to: string): void;
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
+  export function mkdtempSync(prefix: string): string;
   export function createReadStream(path: string | null, options: { fd: number; autoClose?: boolean }): import('node:stream').Readable;
 }
 
@@ -92,6 +93,7 @@ declare module 'node:tty' {
 declare module 'node:os' {
   export function homedir(): string;
   export function hostname(): string;
+  export function tmpdir(): string;
 }
 
 declare module 'node:path' {
@@ -99,6 +101,8 @@ declare module 'node:path' {
   export function basename(path: string): string;
   export function join(...parts: string[]): string;
   export function resolve(...parts: string[]): string;
+  export function relative(from: string, to: string): string;
+  export function isAbsolute(path: string): boolean;
   export const sep: string;
 }
 
