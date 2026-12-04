@@ -380,11 +380,9 @@ function capture(ctx: Context) {
     // R26-3: the non-index keys already destroyed when this capture (and a build from it) started.
     const destroyedKeys = ring.keyring.keys.filter(entry => entry.kind !== 'index' && entry.state === 'destroyed')
       .map(entry => entry.key_id).sort();
-    // A-50: the codec's `tombstoneKey` is the only derivation of the tombstone key. The copy is zeroed in `close`;
-    // the derived buffer is zeroed here at once.
-    const derived = tombstoneKey(ring.masterKey, ctx.vaultId);
-    const tombstone = new Uint8Array(derived);
-    derived.fill(0);
+    // A-50: the codec's `tombstoneKey` is the only derivation of the tombstone key. The returned Buffer (a Uint8Array)
+    // is kept as it is, with no copy, and zeroed in `close`.
+    const tombstone = tombstoneKey(ring.masterKey, ctx.vaultId);
     return {
       replay, ring, stamp, tombstone, destroyedKeys, indexed,
       checkKeys() {
