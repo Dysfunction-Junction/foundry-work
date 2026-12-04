@@ -744,7 +744,8 @@ export interface IndexItemKeyLookup {
   close(): void;
   /**
    * A-49, R31-6: every redaction tombstone of the same current generation, read once when the lookup opens (the one
-   * freshness check, `vaultExtendsIndexed` included). 32 bytes per tombstone; no vault scan of its own.
+   * freshness check, `vaultExtendsIndexed` included). 32 bytes per tombstone; no vault scan of its own. R32-7: the
+   * set given in `reuse` is returned as is when it was packed from this same current generation.
    */
   readonly tombstones: TombstoneSet;
 }
@@ -763,10 +764,10 @@ export interface IndexItemKeyLookup {
  *   corrupt the file (projection progress is not moved by `add`).
  * - The writer lock is held until `close`. Close the lookup before the next update, rebuild or search.
  */
-export function openItemKeyLookup(options: IndexStoreOptions): IndexItemKeyLookup {
+export function openItemKeyLookup(options: IndexStoreOptions, reuse?: { tombstones?: TombstoneSet }): IndexItemKeyLookup {
   const store = prepareStore(options);
   // The lookup uses the vault only while it opens, so the call's own session is disposed before it returns.
-  return withUnlock(store, options, credential => openLookup(store, options, credential));
+  return withUnlock(store, options, credential => openLookup(store, options, credential, reuse?.tombstones));
 }
 
 /**
@@ -803,6 +804,12 @@ function openCurrentGeneration(ctx: Context, options: IndexStoreOptions): SqlDri
 /** A-49 (P-2b): the redaction tombstones of the current index generation, 32 bytes each in memory. */
 export interface TombstoneSet {
   readonly size: number;
+  /**
+   * R32-7: the opaque ID of the generation the set was packed from. A later lookup of the same command reuses the set
+   * while that generation is still the current one: an incremental update that changes any hidden row (tombstones are
+   * hidden rows) throws to a rebuild, which publishes a new generation, so the same ID means the same tombstones.
+   */
+  readonly generation: string;
   /** True when `tombstone` (64 lowercase hex) is a recorded redaction tombstone. */
   has(tombstone: string): boolean;
 }
@@ -818,7 +825,7 @@ function writeTombstone(hex: string, target: Uint8Array, offset: number): void {
  * R31-6: the tombstones of an open generation, packed straight from the rows (no intermediate array of hex strings).
  * Lowercase hex sorts in byte order, so `ORDER BY target` gives a binary-searchable array.
  */
-function readTombstones(db: SqlDriver): TombstoneSet {
+function readTombstones(db: SqlDriver, generation: string): TombstoneSet {
   const count = Number(db.prepare("SELECT count(*) AS n FROM hidden WHERE scope='tombstone'").get()?.n ?? 0);
   const bytes = new Uint8Array(count * 32);
   let size = 0;
@@ -840,6 +847,7 @@ function readTombstones(db: SqlDriver): TombstoneSet {
   };
   return {
     size,
+    generation,
     has(tombstone) {
       if (typeof tombstone !== 'string' || !TOMBSTONE_HEX.test(tombstone)) return false;
       writeTombstone(tombstone, probe, 0);
@@ -857,16 +865,21 @@ function readTombstones(db: SqlDriver): TombstoneSet {
   };
 }
 
-function openLookup(store: Store, options: IndexStoreOptions, credential: Unlock): IndexItemKeyLookup {
+function openLookup(
+  store: Store, options: IndexStoreOptions, credential: Unlock, reuse: TombstoneSet | undefined,
+): IndexItemKeyLookup {
   const lock = openWriterLock(store);
   let db: SqlDriver | undefined;
+  let generation = '';
   let locked = false;
   try {
     lock.exec('BEGIN IMMEDIATE');
     locked = true;
     db = openCatalog(store, options, credential, ctx => {
+      // Every lookup runs its own freshness check (a stale index is a PROJECTION error here).
       const opened = openCurrentGeneration(ctx, options);
       try {
+        generation = readCatalog(ctx.catalog).active!;
         opened.exec('PRAGMA synchronous = NORMAL');
         return opened;
       } catch (error) {
@@ -907,7 +920,9 @@ function openLookup(store: Store, options: IndexStoreOptions, credential: Unlock
     hasKey = index.prepare(
       'SELECT 1 AS found FROM item_keys WHERE item_key = ? UNION ALL SELECT 1 FROM item_keys_pending WHERE item_key = ? LIMIT 1');
     addKey = index.prepare('INSERT OR IGNORE INTO item_keys_pending VALUES (?)');
-    tombstones = readTombstones(index);
+    // R32-7: the set packed by an earlier lookup of the same command is reused while its generation is still current
+    // (checked just above); otherwise it is packed again from this generation.
+    tombstones = reuse?.generation === generation ? reuse : readTombstones(index, generation);
   } catch (error) {
     release();
     throw error;

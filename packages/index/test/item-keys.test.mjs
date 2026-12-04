@@ -219,6 +219,48 @@ test('R31-6: the lookup carries the tombstone set of the same current generation
   }
 });
 
+test('R32-7: a later lookup of the same command reuses the packed tombstone set while the generation is the same; it packs again after a rebuild', t => {
+  const { vault, options } = fixture(t);
+  const first = tombstone(vault, Buffer.from('TEST ONLY redacted first'));
+  vault.write(writer => {
+    const seq = note(writer, 'r-first', 'TEST ONLY redacted first');
+    writer.appendBatch([systemEvent('redaction.applied', { target_ref: seq, tombstone: first })]);
+  });
+  updateIndex(options);
+  const passA = openItemKeyLookup(options);
+  const packed = passA.tombstones;
+  passA.close();
+  // Between the passes the command appends events that change no hidden row (an incremental update).
+  const generation = catalog(options).active;
+  vault.write(writer => note(writer, 'between', 'TEST ONLY between the passes'));
+  updateIndex(options);
+  assert.equal(catalog(options).active, generation, 'the same generation (incremental update)');
+  const passB = openItemKeyLookup(options, { tombstones: packed });
+  try {
+    assert.equal(passB.tombstones, packed, 'the same packed set: no second count, iteration or allocation');
+  } finally {
+    passB.close();
+  }
+  // A further redaction changes the hidden rows: the update rebuilds, and the next lookup packs the new set.
+  const second = tombstone(vault, Buffer.from('TEST ONLY redacted second'));
+  vault.write(writer => {
+    const seq = note(writer, 'r-second', 'TEST ONLY redacted second');
+    writer.appendBatch([systemEvent('redaction.applied', { target_ref: seq, tombstone: second })]);
+  });
+  updateIndex(options);
+  assert.notEqual(catalog(options).active, generation);
+  const passC = openItemKeyLookup(options, { tombstones: packed });
+  try {
+    assert.notEqual(passC.tombstones, packed);
+    assert.deepEqual([passC.tombstones.size, passC.tombstones.has(first), passC.tombstones.has(second)], [2, true, true]);
+  } finally {
+    passC.close();
+  }
+  // Each pass keeps its own freshness check: a stale index refuses even with a set to reuse.
+  vault.write(writer => note(writer, 'stale', 'TEST ONLY not indexed yet'));
+  assert.throws(() => openItemKeyLookup(options, { tombstones: packed }), { code: 'PROJECTION' });
+});
+
 test('an index at schema version 1 is replaced by a rebuild that fills item_keys', t => {
   const { vault, options } = fixture(t);
   vault.write(writer => {

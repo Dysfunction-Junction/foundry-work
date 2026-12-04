@@ -12,7 +12,7 @@ import { join, resolve as resolvePath } from 'node:path';
 import process from 'node:process';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import type { IndexStoreOptions } from 'foundry-index';
+import type { IndexStoreOptions, TombstoneSet } from 'foundry-index';
 import type { ConsentRecord, ProfileId, UserSensitivityRule } from 'foundry-profiles';
 import type { ImportResult } from 'importers';
 import type { ErasedTargets, UnlockSession } from 'vault';
@@ -198,6 +198,11 @@ class Context {
    * index update) and `done` (the final index update finished).
    */
   importStage: ImportStage = 'before';
+  /**
+   * R32-7: the tombstone set packed by Run A's lookup, reused by Run B's lookup (same command, command lock held) while
+   * Run B's own freshness check finds the same generation; packed again otherwise.
+   */
+  importTombstones: TombstoneSet | undefined = undefined;
   /** `vault reset-passphrase` failed in a way that may follow the atomic keyring replacement. */
   resetMayBeDone = false;
   /** `init` failed before the rename and left its staging folder (this name, inside H). */
@@ -660,7 +665,8 @@ async function importRun(
       },
       closeSegment: () => opened.closeSegment(),
     };
-    lookup = openItemKeyLookup(options);
+    lookup = openItemKeyLookup(options, { tombstones: ctx.importTombstones });
+    ctx.importTombstones = lookup.tombstones;
     stall(ctx.hooks);
     return await importers.importArchive({
       archive,
@@ -763,6 +769,7 @@ async function importCommand(ctx: Context): Promise<void> {
     const parts = await resolveArchiveParts(path);
     const stamps = await stampParts(parts);
     ctx.importStage = 'runA';
+    ctx.importTombstones = undefined; // R32-7: one set per import command
     const runA = await importRun(
       ctx,
       session,
