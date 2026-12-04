@@ -13,7 +13,6 @@ function asset(name: string): Buffer {
 }
 const suite = JSON.parse(asset('cases.json').toString());
 const metadata = decodeVaultMetadata(asset('VAULT.json'));
-assert.deepStrictEqual(metadata, suite.metadata);
 const vaultId = metadata.vault_id;
 const publicKey = Buffer.from(metadata.signing_public_key, 'base64');
 const unlocked = decodeKeyring(asset(suite.keyring), { passphrase: suite.passphrase }, vaultId);
@@ -23,6 +22,10 @@ const expect = <T>(operation: () => T, error?: string): T | undefined => {
   if (error === undefined) return operation();
   assert.throws(operation, (value: unknown) => value instanceof VaultFormatError && value.code === error);
 };
+
+test('metadata: matches suite fixture', () => {
+  assert.deepStrictEqual(metadata, suite.metadata);
+});
 
 for (const vector of suite.metadata_cases) {
   test('metadata: ' + vector.name, () => {
