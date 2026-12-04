@@ -481,28 +481,30 @@ test('R32-5: importing a calendar never wipes archive-owned bytes: the entry rea
 });
 
 test('R32-6: the mail block stream yields each block itself (never a coalesced copy) and zeroes the blocks it still holds when it is stopped', async () => {
-  const size = 64 * 1024;
-  const twoBlocks = () => [Buffer.alloc(size, 0x41), Buffer.alloc(size, 0x42)];
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  // Small blocks (a header and short blocks) fit together under a byte-mode high-water mark; a consumer that awaits
+  // between reads (as the pipeline does while it encrypts) lets several queue. A byte-mode stream then merges them.
+  const blocksOf = () => [Buffer.alloc(1024, 0x41), Buffer.alloc(16 * 1024, 0x42), Buffer.alloc(16 * 1024, 0x43)];
   // A normal read: the consumer gets the producer's own blocks, and a normal end zeroes nothing.
-  const blocks = twoBlocks();
+  const blocks = blocksOf();
   const originals = [...blocks];
-  const stream = blockStream(blocks);
-  await new Promise(resolve => setImmediate(resolve)); // let the stream queue before the first read
   const seen = [];
-  for await (const chunk of stream) seen.push(chunk);
-  assert.equal(seen.length, 2, 'two blocks, not one coalesced chunk');
-  assert.ok(seen[0] === originals[0] && seen[1] === originals[1], 'buffer identity is kept');
-  assert.ok(originals[1].every(byte => byte === 0x42), 'a normal end leaves the blocks to the consumer');
-  // Stopped after the first block (the other still queued or unread): every block it still holds is zeroed.
-  const stopped = twoBlocks();
+  for await (const chunk of blockStream(blocks)) {
+    seen.push(chunk);
+    await tick();
+  }
+  assert.equal(seen.length, 3, 'three blocks, never a coalesced chunk');
+  assert.ok(seen.every((chunk, i) => chunk === originals[i]), 'buffer identity is kept');
+  assert.ok(originals[2].every(byte => byte === 0x43), 'a normal end leaves the blocks to the consumer');
+  // Stopped after the first block (the others queued or unread): every block it still holds is zeroed.
+  const stopped = blocksOf();
   const held = [...stopped];
-  const early = blockStream(stopped);
-  await new Promise(resolve => setImmediate(resolve));
-  for await (const chunk of early) {
+  for await (const chunk of blockStream(stopped)) {
     assert.equal(chunk, held[0]);
+    await tick();
     break;
   }
-  assert.ok(held.every(block => block.every(byte => byte === 0)), 'the read and the unread block are both zeroed');
+  assert.ok(held.every(block => block.every(byte => byte === 0)), 'the read and the unread blocks are all zeroed');
 });
 
 test('R32-6: a mail message of several blocks is stored byte for byte (the stream never wipes a block before the copy)', async t => {
