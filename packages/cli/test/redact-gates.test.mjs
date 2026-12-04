@@ -973,3 +973,39 @@ test('R33-3: with the active generation file replaced by another copy of it (an 
   cpSync(older, active);
   assert.equal(await status(), 'rebuild-needed', 'a generation file that is not the catalog\'s checkpoint never certifies');
 });
+
+test('R33-4: both statuses run the writers\' destroyed-key check: a name written while a key was live keeps every status at "not yet" until a refresh removes it', async t => {
+  const h = await redactionHome(t);
+  const DONE = 'partner/google-takeout/mail/2023';
+  const CUSTOM = 'partner/test-only-r33-custom';
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+  await h.ok(['import', await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]), '--profile', 'partner']);
+  await h.ok(['import', await mailArchive(h.dir, 'custom.zip', [message(4002, 'Partner', 'Partner text r33custom.')]), '--profile', 'partner', '--collection', CUSTOM]);
+  // An earlier erasure, completed: its status is done.
+  await h.ok(['collection', 'erase', DONE, '--confirm', DONE]);
+  const eraseStatus = async target => JSON.parse((await h.ok(['erase', 'status', target, '--json'])).stdout).removedFromIndex;
+  assert.equal(await eraseStatus(DONE), true);
+  const crashAt = at => ({ ...STDIN, hooks: { eraseCheckpoint: point => { if (point === at) throw new Error(`TEST ONLY crash at ${point}`); } } });
+  const named = () => {
+    const rows = withdrawalRows(join(h.home, 'index'), join(h.home, 'vault'));
+    return [...rows.hidden, ...rows.erased].filter(row => row.target === CUSTOM);
+  };
+  // The review's scenario: the custom erase stops after step 1; the binding is redacted while its key is live (the
+  // redaction's rebuild writes the collection name); the erase resumes and stops after step 2.
+  assert.notEqual((await h.run(['collection', 'erase', CUSTOM, '--confirm', CUSTOM], crashAt('after-event'))).code, 0);
+  const binding = JSON.parse((await h.ok(['redact', 'candidates', 'partner', '--reveal', '--json'])).stdout)
+    .candidates.find(c => c.kind === 'collection.created' && c.collection === CUSTOM).seq;
+  await h.ok(redactArgv([binding]));
+  assert.ok(named().length > 0, 'the redaction ran while the key was live: the name is in the index');
+  assert.notEqual((await h.run(['collection', 'erase', CUSTOM, '--confirm', CUSTOM], crashAt('after-keys'))).code, 0);
+  const redactStatus = async () => JSON.parse((await h.ok(['redact', 'status', String(binding), '--json'])).stdout).removedFromIndex;
+  assert.equal(await redactStatus(), 'rebuild-needed', 'redact status is not done while the name survives');
+  assert.equal(await eraseStatus(DONE), 'rebuild-needed', 'nor is an earlier completed erasure');
+  assert.equal(await eraseStatus(CUSTOM), 'rebuild-needed');
+  assert.ok(named().length > 0, 'status changed nothing');
+  // A refresh (any writer) rebuilds: then every status is done and no decrypted row names the collection.
+  assert.equal((await h.hits(WORDS.kept)).length, 1);
+  assert.deepEqual(named(), []);
+  assert.deepEqual([await redactStatus(), await eraseStatus(DONE), await eraseStatus(CUSTOM)], [true, true, true]);
+});

@@ -179,7 +179,9 @@ for (const point of ['after-event', 'after-keys', 'index-before-publish']) {
     assert.equal(crashed.code, 2);
     const status = JSON.parse((await h.ok(['erase', 'status', target, '--json'])).stdout);
     assert.equal(status.hidden, true);
-    assert.equal(status.removedFromIndex, false);
+    // R33-4: after step 2 the generation's checkpoint predates the destroyed key, so status runs the writers' proof and
+    // reports "index must be rebuilt"; after step 1 only (no key destroyed yet) step 3 is simply not done.
+    assert.equal(status.removedFromIndex, point === 'after-event' ? false : 'rebuild-needed');
     assert.equal(status.keyDestroyed.onCopies, point === 'after-event' ? 0 : 1);
     assert.equal(status.keyDestroyed.ofCopies, 1);
     if (point === 'after-event') {
