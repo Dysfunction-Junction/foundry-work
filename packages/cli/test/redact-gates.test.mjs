@@ -1364,3 +1364,31 @@ test('R35-1: the reviewer’s scenario (no second copy; erase stopped after the 
   assert.match(searched.stderr, /\[KEYRING_OLDER\]/u, 'search refuses: no erased item is indexed');
   assert.deepEqual(readFileSync(h.keyringPath), before);
 });
+
+test('R35-2: with a catalog written before R34-4, an erase or redact resume over a current generation stores the digest, so both statuses are done without a search', async t => {
+  const { h, goneSeq, status } = await redactedHome(t);
+  const COLLECTION = 'partner/google-takeout/mail/2023';
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+  await h.ok(['import', await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]), '--profile', 'partner']);
+  await h.ok(['collection', 'erase', COLLECTION, '--confirm', COLLECTION]);
+  const eraseStatus = async () => JSON.parse((await h.ok(['erase', 'status', COLLECTION, '--json'])).stdout).removedFromIndex;
+  assert.equal(await status(), true);
+  assert.equal(await eraseStatus(), true);
+  const dropDigests = () => {
+    const catalog = new DatabaseSync(join(h.home, 'index', 'generations.sqlite'));
+    try {
+      catalog.exec('DROP TABLE generation_checkpoint');
+    } finally {
+      catalog.close();
+    }
+  };
+  for (const resume of [['collection', 'erase', COLLECTION, '--confirm', COLLECTION], redactArgv([goneSeq])]) {
+    dropDigests();
+    assert.equal(await status(), 'rebuild-needed', 'a pre-R34-4 catalog: not done');
+    assert.equal(await eraseStatus(), 'rebuild-needed');
+    await h.ok(resume);
+    assert.equal(await status(), true, `${resume[0]} resume: redact status done without a search`);
+    assert.equal(await eraseStatus(), true, `${resume[0]} resume: erase status done without a search`);
+  }
+});

@@ -437,6 +437,20 @@ function hasPendingKeys(db: SqlDriver): boolean {
   return db.prepare('SELECT 1 FROM item_keys_pending LIMIT 1').get() !== undefined;
 }
 
+function hasCheckpointDigest(ctx: Context, id: string): boolean {
+  return ctx.catalog.prepare('SELECT 1 FROM generation_checkpoint WHERE generation=?').get(id) !== undefined;
+}
+
+/**
+ * R34-4, R35-2: store the digest of generation `id`'s checkpoint record when the catalog has none (a catalog written
+ * before R34-4). Callers run it only right after `vaultExtendsIndexed` proved that record.
+ */
+function storeMissingCheckpointDigest(ctx: Context, id: string, db: SqlDriver): void {
+  if (hasCheckpointDigest(ctx, id)) return;
+  const stored = db.prepare('SELECT value FROM meta WHERE key=?').get(INDEXED_VAULT_META)?.value;
+  if (typeof stored === 'string') ctx.catalog.prepare('INSERT INTO generation_checkpoint VALUES (?, ?)').run(id, hash(stored));
+}
+
 function published<T>(ctx: Context, input: Capture, id: string, work: (db: SqlDriver) => T): T {
   const db = openPublished(ctx, input, id);
   try {
@@ -544,12 +558,7 @@ function updateLocked(ctx: Context, input: Capture): ProjectionResult {
       if (snapshot === input.stamp && current.last_event_seq === last && !hasPendingKeys(db)) {
         input.checkKeys();
         // R34-4: a catalog written before the checkpoint digest existed gets it here (the record was just proven).
-        if (!ctx.catalog.prepare('SELECT 1 FROM generation_checkpoint WHERE generation=?').get(active)) {
-          const stored = db.prepare('SELECT value FROM meta WHERE key=?').get(INDEXED_VAULT_META)?.value;
-          if (typeof stored === 'string') {
-            ctx.catalog.prepare('INSERT INTO generation_checkpoint VALUES (?, ?)').run(active, hash(stored));
-          }
-        }
+        storeMissingCheckpointDigest(ctx, active, db);
         return { lastEventSeq: last, skipped: input.replay.skipped, hiddenChanged: false };
       }
       const record = indexedRecord(input);
@@ -916,7 +925,16 @@ export function rebuildIndexUnlessCurrent(
     const input = capture(ctx);
     try {
       // R31-1: step 3 is done only when the vault provably extends what the published generation indexed.
-      if (vaultExtendsIndexed(input) && isCurrent(generationOf(readCatalog(ctx.catalog), ctx.catalog))) return false;
+      const state = readCatalog(ctx.catalog);
+      if (vaultExtendsIndexed(input) && isCurrent(generationOf(state, ctx.catalog))) {
+        // R35-2: the record was just proven; a catalog written before R34-4 gets its digest here, so both statuses
+        // can report done after this resume without a search.
+        if (state.active !== null && !hasCheckpointDigest(ctx, state.active)) {
+          const active = state.active;
+          published(ctx, input, active, db => storeMissingCheckpointDigest(ctx, active, db));
+        }
+        return false;
+      }
       rebuildLocked(ctx, input);
     } finally {
       input.close();
@@ -940,7 +958,7 @@ export function searchIndex(options: IndexStoreOptions, query: string, filters?:
     const stale = () => new IndexError('PROJECTION', 'Working index is stale. Update or rebuild it before searching.');
     if (!active || staged || retiring) throw stale();
     // R34-4: a generation without its checkpoint digest (a catalog written before it) is brought up to date first.
-    if (!ctx.catalog.prepare('SELECT 1 FROM generation_checkpoint WHERE generation=?').get(active)) throw stale();
+    if (!hasCheckpointDigest(ctx, active)) throw stale();
     const input = capture(ctx);
     try {
       if (snapshot !== input.stamp || !vaultExtendsIndexed(input)) throw stale();
