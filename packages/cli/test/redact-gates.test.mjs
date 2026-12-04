@@ -720,7 +720,7 @@ test('R31-5: between erase steps 1 and 2 the item key is still active, so the it
   assert.equal((await h.hits(WORDS.partner)).length, 0);
 });
 
-test('R31-4: a refused batch on a vault with a torn open tail leaves every vault byte unchanged', async t => {
+test('R31-4, R32-4: every batch on a vault with a torn open tail is refused recovery-needed and leaves every vault byte unchanged', async t => {
   const h = await redactionHome(t);
   const vaultDir = join(h.home, 'vault');
   const keptSeq = await h.seqOf(WORDS.kept);
@@ -729,12 +729,18 @@ test('R31-4: a refused batch on a vault with a torn open tail leaves every vault
   const last = readdirSync(openDir).filter(name => name.startsWith('events-')).sort().at(-1);
   appendFileSync(join(openDir, last), Buffer.from('FVR'));
   const snapshot = vaultSnapshot(vaultDir);
-  const batch = await h.run(redactArgv([keptSeq, 999_999]));
-  assert.equal(batch.code, 2, batch.stderr);
-  assert.equal(batch.stderr, `foundry: ${REDACT_REFUSALS['unknown-seq']} [REDACT_NOT_ALLOWED]
-`);
-  assert.deepEqual(vaultSnapshot(vaultDir), snapshot, 'validation ran read-only: the torn tail was not even repaired');
-  // A valid redaction afterwards recovers the tail, revalidates under the writer lock and appends.
+  // R32-4: the incomplete tail is checked FIRST, before any eligibility check and before any writer opens, for every
+  // batch: a batch with an unknown seq and a valid-only batch get the same reason, and nothing is repaired.
+  for (const seqs of [[keptSeq, 999_999], [keptSeq]]) {
+    const batch = await h.run(redactArgv(seqs));
+    assert.equal(batch.code, 2, batch.stderr);
+    assert.equal(batch.stderr, `foundry: ${REDACT_REFUSALS['recovery-needed']} [REDACT_NOT_ALLOWED]
+`, `batch ${seqs.join(',')}`);
+    assert.deepEqual(vaultSnapshot(vaultDir), snapshot, `batch ${seqs.join(',')}: read-only, the torn tail was not even repaired`);
+  }
+  // The guidance of the refusal works: `profile list` lets the vault writer repair the tail; then the redaction runs.
+  await h.ok(['profile', 'list']);
+  assert.notDeepEqual(vaultSnapshot(vaultDir), snapshot, 'the writer repaired the tail');
   const done = JSON.parse((await h.ok([...redactArgv([keptSeq]), '--json'])).stdout);
   assert.deepEqual([done.redactions[0].hidden, done.redactions[0].removedFromIndex], [true, true]);
   assert.equal((await h.hits(WORDS.kept)).length, 0);

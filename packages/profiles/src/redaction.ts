@@ -330,9 +330,12 @@ function analyse(
   root: string, vaultId: string, keyringPath: string, credential: Unlock, seqs: readonly number[], refuse: boolean,
   eligibilityOnly = false,
 ): Analysis {
-  const state = loadVaultProfileState(root, credential);
   const source = openVaultReplay(root, credential);
   try {
+    // R32-4: an incomplete tail record (which only the vault writer repairs) is checked FIRST, before any eligibility
+    // check and before any writer opens, for every batch: refused `recovery-needed`, nothing written or repaired.
+    if (eligibilityOnly && source.boundary.repairs.length > 0) throw new RedactNotAllowedError(RECOVERY_NEEDED);
+    const state = loadVaultProfileState(root, credential);
     const redacted = redactedEventSeqs(source);
     const found = findEvents(source, new Set(seqs));
     const targets: Target[] = [];
@@ -437,10 +440,10 @@ export function redactEvents(vaultDir: string, credential: Unlock, seqs: readonl
     const writerOptions: VaultWriterOptions | undefined = options.writerCheckpoint === undefined ? undefined
       : { checkpoint: options.writerCheckpoint };
     // R31-4: every target is validated READ-ONLY before anything can write, recovery included: a refused batch leaves
-    // every vault byte unchanged, also on a vault with a torn open tail (the read-only replay authenticates every
-    // complete record and skips the torn tail itself). A vault in a state only the writer can recover (a pending HEAD,
-    // seal artifacts in `open/`, a renamed segment HEAD does not name yet) cannot be validated read-only: refused
-    // `recovery-needed`, nothing written.
+    // every vault byte unchanged. A vault in a state only the writer can recover (a pending HEAD, seal artifacts in
+    // `open/`, a renamed segment HEAD does not name yet) cannot be validated read-only, and R32-4: neither is a vault
+    // whose authenticated replay reports an incomplete tail (`boundary.repairs`, checked first inside `analyse`): both
+    // are refused `recovery-needed`, nothing written, for every batch (a valid-only one included).
     if (vaultNeedsRecovery(root)) throw new RedactNotAllowedError(RECOVERY_NEEDED);
     analyse(root, vaultId, keyringPath, session, wanted, true, true);
     let analysis: Analysis | undefined;
