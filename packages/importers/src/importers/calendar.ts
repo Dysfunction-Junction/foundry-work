@@ -212,7 +212,9 @@ async function readStreamBounded(
   }
 
   if (exceeded) return { exceeded: true, observedBytes: total };
-  return { buffer: chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks), exceeded: false };
+  // R32-5 (A-49): the chunks belong to the archive (an entry may serve the same Buffer on every open), and the item
+  // bytes are HANDED OVER to the pipeline, which zeroes them: always return splitter-owned storage, never a chunk.
+  return { buffer: chunks.length === 1 ? Buffer.from(chunks[0]!) : Buffer.concat(chunks), exceeded: false };
 }
 
 function extractCalendarTimestamp(parsed: ParsedCalendar, mtime?: Date): string | undefined {

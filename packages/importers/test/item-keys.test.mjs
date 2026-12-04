@@ -17,9 +17,10 @@ import {
   VaultWriter,
 } from '../../vault/codec/dist/index.js';
 import {
-  CONTACTS_SOURCE_ID, contactsImporter, importArchive, loadExistingItemKeys, mailImporter, openArchive, tombstoneDigest,
+  calendarImporter, CONTACTS_SOURCE_ID, contactsImporter, importArchive, loadExistingItemKeys, mailImporter, openArchive,
+  tombstoneDigest,
 } from '../dist/index.js';
-import { generateSyntheticMbox, generateSyntheticVcards, writeZipArchive } from '../dist/fixtures/generators.js';
+import { generateSyntheticIcalendar, generateSyntheticMbox, generateSyntheticVcards, writeZipArchive } from '../dist/fixtures/generators.js';
 
 /** Number of item events durably in the vault, sealed or open segment (read-only vault scan). */
 function storedCount({ vaultDir, unlock }) {
@@ -445,4 +446,35 @@ test('R31-9: handed-over splitter chunks are zeroed on release: a tombstoned ite
     importers: [handedOverImporter(failing, [{ parts: ['TEST ONLY first chunk', 'TEST ONLY unread'], fail: true }])],
   }), /TEST ONLY read failure/u);
   assert.ok(failing[0].every(byte => byte === 0), 'the chunk read before the failure is zeroed');
+});
+
+test('R32-5: importing a calendar never wipes archive-owned bytes: the entry reads back byte for byte afterwards', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'foundry-r32-5-calendar-'));
+  t.after(() => removeTree(root));
+  const vaultDir = join(root, 'vault');
+  const ics = Buffer.from(generateSyntheticIcalendar(2, 3205));
+  // An archive that serves its entry from memory it owns: every open() yields the SAME Buffer as one chunk (the
+  // single-chunk case the calendar importer handed over before R32-5).
+  const held = Buffer.from(ics);
+  const entry = { path: 'Takeout/Calendar/in-memory.ics', size: held.length, compressedSize: held.length, open: () => Readable.from([held]) };
+  const archive = { entries: [entry], parts: [], close: async () => {} };
+  const ctx = { vaultDir, ...createVault(vaultDir) };
+  const unlocked = ctx.unlock();
+  const writer = VaultWriter.open(vaultDir, unlocked);
+  try {
+    const result = await importArchive({
+      archive, writer, importers: [calendarImporter], resolveCollectionKeyId: () => ctx.collectionKeyId,
+      vaultDir, unlocked, readVaultRecord, batchMaxItems: BATCH,
+    });
+    assert.equal(result.totalItemsImported, 1);
+  } finally {
+    writer.release();
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+  }
+  assert.deepEqual(held, ics, 'the archive-owned buffer is untouched');
+  const reread = [];
+  for await (const chunk of entry.open()) reread.push(Buffer.from(chunk));
+  assert.deepEqual(Buffer.concat(reread), ics, 'reopening the entry reads the original bytes');
+  assert.deepEqual(storedBlobs(ctx), [ics], 'the stored item holds the original bytes');
 });
