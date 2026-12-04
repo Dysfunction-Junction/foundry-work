@@ -327,12 +327,8 @@ function indexedRecord(input: Capture): string {
  * full rebuild, never an incremental update and never "done": an incremental update applies events by sequence number,
  * and two histories ending at the same sequence would apply nothing.
  */
-function provenBy(indexed: IndexedPrefix | undefined, replay: Replay, destroyedKeys: readonly string[]): boolean {
+function provenBy(indexed: IndexedPrefix | undefined, replay: Replay): boolean {
   if (indexed === undefined) return false;
-  // R32-3: a key destroyed since this projection state was captured (erase step 2 after a refresh in the step-1
-  // window) forces a full rebuild, so rows written while that key was live (a custom collection name) cannot survive.
-  const recordedDestroyed = new Set(indexed.destroyedKeys);
-  if (!destroyedKeys.every(id => recordedDestroyed.has(id))) return false;
   if (replay.boundary.lastEventSequence < indexed.lastEventSequence) return false;
   if (replay.chain[indexed.sealed.segment] !== indexed.sealed.hash) return false;
   if (replay.boundary.sealed.segment < indexed.sealed.segment) return false;
@@ -389,9 +385,19 @@ function capture(ctx: Context) {
 
 type Capture = ReturnType<typeof capture>;
 
-/** R31-1, R32-1: the proof for a capture under the index writer lock (see `provenBy`). */
+/**
+ * R31-1, R32-1, R32-3: the check for a capture under the index writer lock: the prefix proof (`provenBy`) AND no
+ * non-index key destroyed since the record's capture. A key destroyed since then (erase step 2 after a refresh in the
+ * step-1 window) forces a full rebuild, so rows written while that key was live (a custom collection name) cannot
+ * survive. The read-only status paths need only the prefix proof: their step-3 check already requires the generation's
+ * build-time evidence (`generation_evidence`) to list the erased keys, so a key destroyed after the build never reads
+ * as done there.
+ */
 function vaultExtendsIndexed(input: Capture): boolean {
-  return provenBy(input.indexed, input.replay, input.destroyedKeys);
+  if (input.indexed === undefined) return false;
+  const recordedDestroyed = new Set(input.indexed.destroyedKeys);
+  if (!input.destroyedKeys.every(id => recordedDestroyed.has(id))) return false;
+  return provenBy(input.indexed, input.replay);
 }
 
 function openPublished(ctx: Context, input: Capture, id: string): SqlDriver {
@@ -650,20 +656,9 @@ export function readProvenIndexGeneration(options: IndexStoreOptions): ProvenInd
   const recorded = generation.active === null ? undefined : statusRecord(directory, generation.active);
   if (recorded === undefined) return { ...generation, proven: false };
   return withUnlock({ directory, vault, vaultId, policy }, options, credential => {
-    // R32-3: the current keyring's destroyed non-index keys, for the same destroyed-key condition as the writers.
-    const ring = decodeKeyring(readFileSync(join(vault, 'keyring', 'keyring.json')), credential, vaultId);
-    let destroyedKeys: string[];
-    try {
-      destroyedKeys = ring.keyring.keys.filter(entry => entry.kind !== 'index' && entry.state === 'destroyed')
-        .map(entry => entry.key_id);
-    } finally {
-      ring.masterKey.fill(0);
-      for (const key of ring.keys.values()) key.fill(0);
-      ring.labels.clear();
-    }
     const replay = openVaultReplay(vault, credential, options.verify, { prefixes: prefixesOf(recorded) });
     try {
-      return { ...generation, proven: provenBy(recorded, replay, destroyedKeys) };
+      return { ...generation, proven: provenBy(recorded, replay) };
     } finally {
       replay.close();
     }
