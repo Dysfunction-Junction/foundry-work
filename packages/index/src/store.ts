@@ -172,6 +172,11 @@ function openCatalog<T>(store: Store, opts: IndexStoreOptions, credential: Unloc
       CREATE TABLE IF NOT EXISTS generation_evidence (
         generation TEXT PRIMARY KEY, destroyed_keys TEXT NOT NULL
       ) STRICT;
+      -- R34-4: the SHA-256 of each generation's full checkpoint record (its \`indexed_vault\` meta value), written after
+      -- the generation commits; status accepts only a record with this digest.
+      CREATE TABLE IF NOT EXISTS generation_checkpoint (
+        generation TEXT PRIMARY KEY, digest TEXT NOT NULL
+      ) STRICT;
       -- R33-3: the R32-2 status copy is gone; status reads the generation's own checkpoint.
       DROP TABLE IF EXISTS generation_prefix;
     `);
@@ -228,6 +233,7 @@ function retirePending(ctx: Context): void {
   retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, retiring);
   removeGeneration(ctx, retiring);
   ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(retiring);
+  ctx.catalog.prepare('DELETE FROM generation_checkpoint WHERE generation=?').run(retiring);
   ctx.catalog.exec('UPDATE catalog SET retiring=NULL WHERE singleton=1');
 }
 
@@ -457,6 +463,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
     if (stagedKey) retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, id);
     // R27-5: also delete any evidence row of the stale generation.
     ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(id);
+    ctx.catalog.prepare('DELETE FROM generation_checkpoint WHERE generation=?').run(id);
     ctx.catalog.exec('UPDATE catalog SET staged=NULL, staged_snapshot=NULL, staged_version=NULL WHERE singleton=1');
     ctx.options.staleCheckpoint?.('pointer-cleared');
     id = null;
@@ -507,6 +514,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
   transaction(ctx.catalog, () => {
     ctx.catalog.prepare('INSERT OR REPLACE INTO generation_evidence VALUES (?, ?)')
       .run(id, JSON.stringify(input.destroyedKeys));
+    ctx.catalog.prepare('INSERT OR REPLACE INTO generation_checkpoint VALUES (?, ?)').run(id, hash(record));
     ctx.catalog.prepare(`
       UPDATE catalog SET active=?, snapshot=?, last_seq=?, retiring=active,
         staged=NULL, staged_snapshot=NULL, staged_version=NULL, keyring_floor=? WHERE singleton=1
@@ -535,6 +543,13 @@ function updateLocked(ctx: Context, input: Capture): ProjectionResult {
       // this shortcut (a restored exact pre-import history has the same stamp).
       if (snapshot === input.stamp && current.last_event_seq === last && !hasPendingKeys(db)) {
         input.checkKeys();
+        // R34-4: a catalog written before the checkpoint digest existed gets it here (the record was just proven).
+        if (!ctx.catalog.prepare('SELECT 1 FROM generation_checkpoint WHERE generation=?').get(active)) {
+          const stored = db.prepare('SELECT value FROM meta WHERE key=?').get(INDEXED_VAULT_META)?.value;
+          if (typeof stored === 'string') {
+            ctx.catalog.prepare('INSERT INTO generation_checkpoint VALUES (?, ?)').run(active, hash(stored));
+          }
+        }
         return { lastEventSeq: last, skipped: input.replay.skipped, hiddenChanged: false };
       }
       const record = indexedRecord(input);
@@ -545,8 +560,11 @@ function updateLocked(ctx: Context, input: Capture): ProjectionResult {
       ctx.options.afterProjectionCommit?.();
       // R33-3: a stop before this commit leaves the generation's checkpoint ahead of the catalog's `last_seq`: a status
       // then fails closed (the checkpoint is not the catalog's), and the next update proves the checkpoint and commits.
-      ctx.catalog.prepare('UPDATE catalog SET snapshot=?, last_seq=?, keyring_floor=? WHERE singleton=1')
-        .run(input.stamp, result.lastEventSeq, input.ring.keyring.version);
+      transaction(ctx.catalog, () => {
+        ctx.catalog.prepare('UPDATE catalog SET snapshot=?, last_seq=?, keyring_floor=? WHERE singleton=1')
+          .run(input.stamp, result.lastEventSeq, input.ring.keyring.version);
+        ctx.catalog.prepare('INSERT OR REPLACE INTO generation_checkpoint VALUES (?, ?)').run(active, hash(record));
+      });
       return result;
     });
   } catch (error) {
@@ -793,12 +811,28 @@ function readGenerationSnapshot(
     try {
       db = openSqlDriver(copy, { ...policy, key, readOnly: true });
       assertSchema(db);
-      return parseIndexed(db.prepare('SELECT value FROM meta WHERE key=?').get(INDEXED_VAULT_META)?.value);
+      const stored = db.prepare('SELECT value FROM meta WHERE key=?').get(INDEXED_VAULT_META)?.value;
+      // R34-4: only the record whose digest the catalog stored for this generation is accepted.
+      const expected = checkpointDigest(directory, id);
+      if (typeof stored !== 'string' || expected === undefined || hash(stored) !== expected) return undefined;
+      return parseIndexed(stored);
     } catch {
       return undefined;
     } finally {
       db?.close();
     }
+  }
+}
+
+/** R34-4: the catalog's digest of generation `id`'s checkpoint record, read-only; undefined when none is stored. */
+function checkpointDigest(directory: string, id: string): string | undefined {
+  const catalog = new DatabaseSync(join(directory, 'generations.sqlite'), { readOnly: true, timeout: 5000 });
+  try {
+    if (!catalog.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='generation_checkpoint'").get()) return undefined;
+    const digest = catalog.prepare('SELECT digest FROM generation_checkpoint WHERE generation=?').get(id)?.digest;
+    return typeof digest === 'string' ? digest : undefined;
+  } finally {
+    catalog.close();
   }
 }
 
@@ -905,6 +939,8 @@ export function searchIndex(options: IndexStoreOptions, query: string, filters?:
     const { active, snapshot, last_seq: last, staged, retiring } = readCatalog(ctx.catalog);
     const stale = () => new IndexError('PROJECTION', 'Working index is stale. Update or rebuild it before searching.');
     if (!active || staged || retiring) throw stale();
+    // R34-4: a generation without its checkpoint digest (a catalog written before it) is brought up to date first.
+    if (!ctx.catalog.prepare('SELECT 1 FROM generation_checkpoint WHERE generation=?').get(active)) throw stale();
     const input = capture(ctx);
     try {
       if (snapshot !== input.stamp || !vaultExtendsIndexed(input)) throw stale();

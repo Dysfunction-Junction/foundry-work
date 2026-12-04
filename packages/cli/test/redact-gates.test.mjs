@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
   blobTombstone, openSqlDriver, readIndexGeneration, readProvenIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex,
@@ -1233,4 +1234,43 @@ test('R34-3 (c): with TEMP, TMP and TMPDIR set to the home, status creates nothi
   });
   assert.deepEqual(changes, [], 'no entry in the home was created, changed or removed');
   assert.equal(readdirSync(h.home).some(name => name.startsWith('foundry-status-')), false);
+});
+
+test('R34-4: a restored generation file whose checkpoint still proves (saved, sealed without appending, refreshed) is not done: the catalog binds the record by digest', async t => {
+  const { h, status, generationFile } = await redactedHome(t);
+  const saved = join(h.dir, 'saved-generation.sqlite');
+  const active = generationFile();
+  cpSync(active, saved);
+  // Seal the open segment without appending an event: the same events, a different checkpoint record.
+  const vaultDir = join(h.home, 'vault');
+  const unlocked = decodeKeyring(readFileSync(join(vaultDir, 'keyring', 'keyring.json')), credential, vaultIdOf(vaultDir));
+  try {
+    const writer = VaultWriter.open(vaultDir, unlocked);
+    try {
+      writer.closeSegment();
+    } finally {
+      writer.release();
+    }
+  } finally {
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+  }
+  await h.hits(WORDS.kept); // the refresh (search brings the index up to date)
+  assert.equal(generationFile(), active, 'the same generation, updated incrementally');
+  assert.equal(await status(), true, 'control: done after the refresh');
+  cpSync(saved, active);
+  assert.equal(await status(), 'rebuild-needed', 'the record of the restored file is not the one the catalog bound');
+});
+
+test('R34-4: a catalog written before the checkpoint digest is not done until one writer pass (a search) stores the digest', async t => {
+  const { h, status } = await redactedHome(t);
+  const catalog = new DatabaseSync(join(h.home, 'index', 'generations.sqlite'));
+  try {
+    catalog.exec('DROP TABLE generation_checkpoint');
+  } finally {
+    catalog.close();
+  }
+  assert.equal(await status(), 'rebuild-needed', 'no digest: not done');
+  await h.hits(WORDS.kept);
+  assert.equal(await status(), true, 'the no-change pass of the search stored the digest');
 });
