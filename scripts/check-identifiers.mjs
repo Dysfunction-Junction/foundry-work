@@ -1,10 +1,10 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 
 const patterns = [
-  ['email address', /[\w.+-]+@[a-z\d-]+(?:\.[a-z\d-]+)*\.[a-z]{2,}\b/i],
+  ['email address', /(?<![\w.+-])[\w.+-]+@(?:[a-z\d-]+\.)+[a-z]{2,}\b/i],
   ['home path', /(?:^|[^\w])(?:[a-z]:)?[\\/](?:home|users|documents and settings)[\\/][^\\/\s]+/i],
   ['user profile path', /(?:^|[\s`"'(])~[\\/][^\\/\s]+/],
   ['private IPv4 address', /\b(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)(?:\.\d{1,3}){2}\b/],
@@ -39,17 +39,30 @@ function scanDirectory(root, relative = '') {
   }
 }
 
+function resolveBinary(name) {
+  const exe = process.platform === 'win32' ? `${name}.exe` : name;
+  const fixedDirs = process.platform === 'win32'
+    ? ['C:\\Program Files\\Git\\cmd', 'C:\\Program Files\\Git\\bin']
+    : ['/usr/local/bin', '/usr/bin', '/bin'];
+  const searchDirs = [...fixedDirs, ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)];
+  for (const dir of searchDirs) {
+    const candidate = join(dir, exe);
+    if (existsSync(candidate)) return candidate;
+  }
+  throw new Error(`Identifier scan: required binary '${name}' not found.`);
+}
+
 const [archiveContents] = process.argv.slice(2);
 const snapshot = archiveContents ? undefined : mkdtempSync(join(tmpdir(), 'foundry-scan-'));
 try {
   if (snapshot) {
-    execFileSync('git', ['checkout-index', '--all', '--force', `--prefix=${snapshot}/`]);
+    execFileSync(resolveBinary('git'), ['checkout-index', '--all', '--force', `--prefix=${snapshot}/`]);
   }
   const root = snapshot ?? resolve(archiveContents);
   scanDirectory(root);
 
   // Suppress scanner output so findings in file names or content cannot enter CI logs.
-  const result = spawnSync('gitleaks', ['dir', '--redact=100', root], { stdio: 'ignore' });
+  const result = spawnSync(resolveBinary('gitleaks'), ['dir', '--redact=100', root], { stdio: 'ignore' });
   if (result.status !== 0) {
     console.error('Identifier scan: Gitleaks reported a finding or could not complete.');
     process.exitCode = 1;
