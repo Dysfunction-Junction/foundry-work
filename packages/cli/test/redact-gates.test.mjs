@@ -1097,3 +1097,69 @@ test('R33-1: with only an older keyring restored (same vault), status fails clos
   for (const line of destroyed) assert.ok(keyStates(h.home).includes(line), `${line}: destroyed again by the writer`);
   assert.equal(await status(), true);
 });
+
+/**
+ * R33-2: every file-system entry change under `home` while `work` runs, from a recursive watcher. A sentinel file
+ * written before `work` (and its event awaited) proves the watcher is live; a second sentinel written after `work`
+ * (and awaited) proves every earlier event was delivered, since events arrive in order.
+ */
+async function entryChangesDuring(home, work) {
+  const events = [];
+  const watcher = watch(home, { recursive: true }, (type, name) => events.push(`${type}:${name}`));
+  const sentinel = async n => {
+    const name = `r33-sentinel-${n}`;
+    writeFileSync(join(home, name), 'x');
+    for (let waited = 0; !events.some(event => event.endsWith(name)); waited += 20) {
+      assert.ok(waited < 10_000, `the watcher saw ${name}`);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    return name;
+  };
+  try {
+    const first = await sentinel(1);
+    const start = events.length;
+    await work();
+    const last = await sentinel(2);
+    return events.slice(start).filter(event => !event.endsWith(first) && !event.endsWith(last));
+  } finally {
+    watcher.close();
+    for (const n of [1, 2]) rmSync(join(home, `r33-sentinel-${n}`), { force: true });
+  }
+}
+
+test('R33-2: redact status and erase status create, change, rename and delete no file in the home (no lock, no stale-lock recovery)', async t => {
+  const { h, goneSeq } = await redactedHome(t);
+  const COLLECTION = 'partner/google-takeout/mail/2023';
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+  await h.ok(['import', await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]), '--profile', 'partner']);
+  await h.ok(['collection', 'erase', COLLECTION, '--confirm', COLLECTION]);
+  const statuses = async () => {
+    for (const json of [true, false]) {
+      const extra = json ? ['--json'] : [];
+      const redacted = await h.run(['redact', 'status', String(goneSeq), ...extra]);
+      assert.equal(redacted.code, 0, redacted.stderr);
+      const erased = await h.run(['erase', 'status', COLLECTION, ...extra]);
+      assert.equal(erased.code, 0, erased.stderr);
+      if (json) {
+        assert.equal(JSON.parse(redacted.stdout).removedFromIndex, true);
+        assert.equal(JSON.parse(erased.stdout).removedFromIndex, true);
+      }
+    }
+  };
+  const listing = () => {
+    const out = {};
+    for (const file of filesUnder(h.home)) out[relative(h.home, file)] = createHash('sha256').update(readFileSync(file)).digest('hex');
+    return out;
+  };
+  let before = listing();
+  assert.deepEqual(await entryChangesDuring(h.home, statuses), [], 'no entry of the home changed');
+  assert.deepEqual(listing(), before);
+  // A stale lock (a dead holder on this host): status neither recovers nor removes it, and still answers.
+  const lockPath = join(h.home, 'foundry.lock');
+  writeFileSync(lockPath, JSON.stringify({ pid: 2147483646, command: 'search', started: new Date(0).toISOString(), host: hostname() }));
+  before = listing();
+  assert.deepEqual(await entryChangesDuring(h.home, statuses), [], 'the stale lock was not recovered');
+  assert.deepEqual(listing(), before, 'the stale lock is byte for byte unchanged, and no .recover file exists');
+  assert.equal(existsSync(`${lockPath}.recover`), false);
+});

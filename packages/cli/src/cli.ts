@@ -383,7 +383,11 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
       const code = options.inline ? await executeCommand(checked, io, options.testHooks) : await runInWorker(checked, options.testHooks ?? {}, io, handle);
       if (code !== 0 || finished) return code === 0 ? 2 : code;
     }
-    if (!anchorOnly) {
+    // R33-2 (A-49): `redact status` and `erase status` create, change, rename and delete NO file in the home: no lock
+    // (and so no stale-lock recovery). They read without coordination; their proof fails closed, so a status that
+    // races a writer reports "not yet" (`rebuild-needed` or `recovery-needed`), never done.
+    const readOnlyStatus = run.command === 'redact status' || run.command === 'erase status';
+    if (!anchorOnly && !readOnlyStatus) {
       withFixedFileErrors(() => {
         if (run.command === 'init') mkdirSync(home, { recursive: true, mode: 0o700 });
         lock = acquireLock(join(home, LOCK_NAME), run.command, io.err);
