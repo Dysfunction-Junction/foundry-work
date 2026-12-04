@@ -254,8 +254,9 @@ async function indexOptions(ctx: Context, session: UnlockSession): Promise<Index
  * import, redact, erase, index rebuild), before any vault, keyring or catalog write. The profile commands that can
  * publish the keyring (profile add, consent record, collection prompt-policy) and vault reset-passphrase refuse too:
  * each publish raises the version by one, so otherwise a few of them could lift an older keyring to the floor and
- * around the refusal. The second-copy commands (vault copy init, seal, session) are not guarded: their restore
- * behaviour is P-3's and P-4's (they publish the keyring only when they create `me/system`'s key on first use). Read-only. The index writer paths
+ * around the refusal. R35-1: the second-copy commands (vault copy init, seal, session) refuse only when they would
+ * publish, that is when they create `me/system`'s key on first use (`systemKeyId`); otherwise their restore behaviour
+ * (P-2a's reseal of a restored keyring) is P-3's and P-4's. Read-only. The index writer paths
  * repeat the same check; status commands do not throw (they report the step as not done).
  */
 async function refuseOlderKeyring(ctx: Context, session: UnlockSession): Promise<void> {
@@ -1477,6 +1478,18 @@ async function appendCopyEvent(
 /** `me`'s `system` collection key (created on first use), for the `copy.*` events. */
 async function systemKeyId(ctx: Context, session: UnlockSession, id: string): Promise<string> {
   const vault = await import('vault/second-copy');
+  // R35-1 (A-49): creating the key publishes the keyring (one version up), so an older keyring is refused first, and
+  // only then: a keyring that already holds the key publishes nothing (the P-2a reseal of a restored keyring).
+  const unlocked = vault.decodeKeyring(readKeyring(ctx), { session }, id);
+  let existing: string | undefined;
+  try {
+    existing = vault.collectionKeyId(unlocked, PROFILE, 'system');
+  } finally {
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+    unlocked.labels.clear();
+  }
+  if (existing === undefined) await refuseOlderKeyring(ctx, session);
   const keyId = vault.ensureCollectionKeys(ctx.paths.keyring, id, { session }, PROFILE, ['system']).keyIds.get('system');
   if (keyId === undefined) throw new CliError('INTERNAL', 'internal error: the system collection key is missing');
   return keyId;

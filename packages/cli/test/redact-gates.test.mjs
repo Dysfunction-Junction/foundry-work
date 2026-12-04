@@ -16,7 +16,7 @@ import {
 import { eraseTarget, loadVaultProfileState, redactEvents } from 'foundry-profiles';
 import { tombstoneDigest } from 'importers';
 import { syntheticEmail, writeZipArchive } from 'importers/fixtures';
-import { decodeKeyring, decodeVaultMetadata, openVaultReplay, tombstoneKey, VaultWriter } from 'vault';
+import { decodeKeyring, decodeVaultMetadata, ensureCollectionKeys, openVaultReplay, tombstoneKey, VaultWriter } from 'vault';
 import { loadProjection } from '../dist/derive.js';
 import { REDACT_LIMITS, REDACT_MIXED_LIMIT, REDACT_RECORD_LIMITS, REDACT_REFUSALS, redactLimitsFor } from '../dist/errors.js';
 import { keyStates } from './erase-cli.test.mjs';
@@ -1273,4 +1273,94 @@ test('R34-4: a catalog written before the checkpoint digest is not done until on
   assert.equal(await status(), 'rebuild-needed', 'no digest: not done');
   await h.hits(WORDS.kept);
   assert.equal(await status(), true, 'the no-change pass of the search stored the digest');
+});
+
+/** R35-1: a fresh home (no `me` profile), with `run` / `ok` bound to it. */
+async function bareHome(t, prefix) {
+  const dir = scratch(t, prefix);
+  const { home } = await initVault(dir);
+  const run = (argv, options = STDIN) => runInline(dir, [...argv, '--vault', home, '--passphrase-stdin'], options);
+  const ok = async argv => {
+    const result = await run(argv);
+    assert.equal(result.code, 0, `${argv.join(' ')}: ${result.stderr}`);
+    return result;
+  };
+  const keyringPath = join(home, 'vault', 'keyring', 'keyring.json');
+  const version = () => JSON.parse(readFileSync(keyringPath, 'utf8')).version;
+  const floor = () => {
+    const db = new DatabaseSync(join(home, 'index', 'generations.sqlite'), { readOnly: true });
+    try {
+      return Number(db.prepare('SELECT keyring_floor FROM catalog WHERE singleton=1').get().keyring_floor);
+    } finally {
+      db.close();
+    }
+  };
+  /** Lift the keyring through the library (as erase-r2-cli does) to one version below the floor. */
+  const liftToJustBelowFloor = () => {
+    const id = vaultIdOf(join(home, 'vault'));
+    for (let n = 0; version() < floor() - 1; n++) {
+      ensureCollectionKeys(keyringPath, id, credential, 'partner', [`partner/test-only-lift/${2030 + n}`]);
+    }
+    assert.equal(version(), floor() - 1, 'ONE more publish would reach the floor');
+  };
+  return { dir, home, run, ok, keyringPath, version, floor, liftToJustBelowFloor };
+}
+
+const PROBE = { ...STDIN, hooks: { secondCopyProbe: () => ({ type: 'ntfs', method: 'injected' }) } };
+
+test('R35-1: when vault copy init and vault seal would create me/system (no key yet), an older keyring one version below the floor is refused and the keyring stays byte for byte the same; search refuses too', async t => {
+  const h = await bareHome(t, 'foundry-r35-1b-');
+  const saved = join(h.dir, 'saved-vault');
+  cpSync(join(h.home, 'vault'), saved, { recursive: true });
+  // A profile (its own `partner/system` key, not `me/system`) and an index whose floor is the keyring that holds it.
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['search', 'anything', '--json']);
+  restoreWholeVault(h.home, saved);
+  assert.ok(h.version() < h.floor(), 'the restored keyring is older than the floor');
+  h.liftToJustBelowFloor();
+  const before = readFileSync(h.keyringPath);
+  const drive = join(h.dir, 'copy-a');
+  mkdirSync(drive);
+  for (const argv of [['vault', 'copy', 'init', drive, '--label', 'copy-a'], ['vault', 'seal', drive]]) {
+    const refused = await h.run(argv, PROBE);
+    assert.equal(refused.code, 2, `${argv.join(' ')}: ${refused.stderr}`);
+    if (argv[1] === 'copy') assert.match(refused.stderr, /\[KEYRING_OLDER\]/u, 'copy init refuses before it creates me/system');
+    assert.deepEqual(readFileSync(h.keyringPath), before, `${argv.join(' ')}: the keyring is byte for byte unchanged`);
+  }
+  const searched = await h.run(['search', 'anything', '--json']);
+  assert.equal(searched.code, 2, searched.stderr);
+  assert.match(searched.stderr, /\[KEYRING_OLDER\]/u);
+  assert.deepEqual(readFileSync(h.keyringPath), before);
+});
+
+test('R35-1: the reviewer’s scenario (no second copy; erase stopped after the replacement publication; pre-erase keyring and vault restored): vault copy init and vault seal never publish the keyring, and search refuses KEYRING_OLDER with no erased item indexed', async t => {
+  const h = await bareHome(t, 'foundry-r35-1a-');
+  const COLLECTION = 'partner/google-takeout/mail/2023';
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+  // The import's collection-binding event is written under `me`, so `me/system`'s key exists from here on.
+  await h.ok(['import', await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]), '--profile', 'partner']);
+  assert.equal(JSON.parse((await h.ok(['search', WORDS.partner, '--json'])).stdout).results.length, 1);
+  const saved = join(h.dir, 'pre-erase-vault');
+  cpSync(join(h.home, 'vault'), saved, { recursive: true });
+  const crash = { ...STDIN, hooks: { eraseCheckpoint: point => { if (point === 'after-keys') throw new Error('TEST ONLY crash after step 2'); } } };
+  assert.notEqual((await h.run(['collection', 'erase', COLLECTION, '--confirm', COLLECTION], crash)).code, 0);
+  const options = {
+    directory: join(h.home, 'index'), vaultDirectory: join(h.home, 'vault'), credential, projection: await loadProjection(),
+    afterPublish: () => { throw new Error('TEST ONLY stop after the publication'); },
+  };
+  assert.throws(() => rebuildIndex(options), /TEST ONLY stop after the publication/u);
+  restoreWholeVault(h.home, saved);
+  h.liftToJustBelowFloor();
+  const before = readFileSync(h.keyringPath);
+  const drive = join(h.dir, 'copy-a');
+  mkdirSync(drive);
+  for (const argv of [['vault', 'copy', 'init', drive, '--label', 'copy-a'], ['vault', 'seal', drive]]) {
+    await h.run(argv, PROBE);
+    assert.deepEqual(readFileSync(h.keyringPath), before, `${argv.join(' ')}: the keyring is not published (me/system exists)`);
+  }
+  const searched = await h.run(['search', WORDS.partner, '--json']);
+  assert.equal(searched.code, 2, searched.stderr);
+  assert.match(searched.stderr, /\[KEYRING_OLDER\]/u, 'search refuses: no erased item is indexed');
+  assert.deepEqual(readFileSync(h.keyringPath), before);
 });
