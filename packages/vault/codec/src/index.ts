@@ -23,7 +23,8 @@ export { openVaultReplay } from './vault-replay.ts';
 export type { CaptureOptions, ReplayLocation, ReplayOptions, VaultReplayItem } from './vault-replay.ts';
 export { retireIndexKey, stageIndexKey } from './index-keys.ts';
 export {
-  assertErasable, collectionKeyId, destroyErasureKeys, ensureCollectionKeys, EraseNotAllowedError, erasureEventKeyId, erasureKeyIds,
+  assertErasable, collectionKeyId, destroyErasureKeys, destroyKeyringKeysById, ensureCollectionKeys, EraseNotAllowedError,
+  erasureEventKeyId, erasureKeyIds,
   OWNER_PROFILE_LABEL, SYSTEM_COLLECTION_NAME,
 } from './collection-keys.ts';
 export type {

@@ -380,3 +380,29 @@ export function destroyErasureKeys(
     unlocked.labels.clear();
   }
 }
+
+/**
+ * R33-1 (A-49, Architecture 5.7 restore rule): mark the listed profile and collection entries destroyed in ONE keyring
+ * publish, for a restored older keyring that still lists keys the home already destroyed. IDs the keyring does not hold,
+ * index entries and entries already destroyed are skipped, so a repeated call writes nothing. Returns the number of
+ * entries destroyed. Every unlocked key buffer is zeroed before return. `publishKeyring` refuses a keyring that changed
+ * since it was read.
+ */
+export function destroyKeyringKeysById(keyringPath: string, vaultId: string, credential: Unlock, keyIds: readonly string[]): number {
+  const previous = readFileSync(keyringPath);
+  const ring = readKeyring(previous, vaultId);
+  const unlocked = unlockKeyring(ring, credential);
+  try {
+    const wanted = new Set(keyIds);
+    const active = ring.keys.filter(entry => wanted.has(entry.key_id) && entry.state === 'active'
+      && (entry.kind === 'profile' || entry.kind === 'collection')).map(entry => entry.key_id);
+    const next = destroyKeyringEntries(ring, unlocked.masterKey, active);
+    if (next === undefined) return 0;
+    publishKeyring(keyringPath, next, previous);
+    return active.length;
+  } finally {
+    for (const key of unlocked.keys.values()) key.fill(0);
+    unlocked.masterKey.fill(0);
+    unlocked.labels.clear();
+  }
+}

@@ -4,8 +4,8 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { appendFileSync, chmodSync, cpSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { blobTombstone, openSqlDriver, readIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex, updateIndex } from 'foundry-index';
@@ -1030,4 +1030,70 @@ test('R33-5: import ahead, restore the exact pre-import history, stop the update
   updateIndex({ ...options, afterProjectionCommit: undefined });
   assert.equal((await f.hits(home, WORDS.kept)).length, 1);
   assert.equal(await status(), true, 'the next update and search re-establish a proven checkpoint');
+});
+
+/** R33-1: replace the whole vault of `home` (history AND keyring) with a saved copy, as a restore of a shorter vault. */
+function restoreWholeVault(home, saved) {
+  rmSync(join(home, 'vault'), { recursive: true, force: true });
+  cpSync(saved, join(home, 'vault'), { recursive: true });
+}
+
+test('R33-1: a restored shorter vault with its own (older) keyring is rebuilt, not refused', async t => {
+  const h = await redactionHome(t);
+  const saved = join(h.dir, 'saved-vault');
+  cpSync(join(h.home, 'vault'), saved, { recursive: true });
+  const generation = () => readIndexGeneration(join(h.home, 'index'), vaultIdOf(join(h.home, 'vault'))).active;
+  const before = generation();
+  // A new collection key (a newer keyring version) with an incremental index update: no index rotation.
+  const extra = await mailArchive(h.dir, 'extra.zip', [message(6101, 'Owner extra', 'Extra text r33newer.')], 'Takeout/Mail/Extra.mbox');
+  await h.ok(['import', extra, '--collection', 'me/test-only-r33-new']);
+  assert.equal((await h.hits('r33newer')).length, 1);
+  assert.equal(generation(), before, 'no index rotation');
+  restoreWholeVault(h.home, saved);
+  const searched = await h.run(['search', WORDS.kept, '--json']);
+  assert.equal(searched.code, 0, searched.stderr);
+  assert.equal(JSON.parse(searched.stdout).results.length, 1, 'the restored vault is searchable');
+  assert.notEqual(generation(), before, 'it was rebuilt');
+  assert.equal((await h.hits('r33newer')).length, 0, 'the item of the newer history is gone');
+});
+
+test('R33-1: a key the home destroyed stays destroyed when an older keyring still lists it, and nothing under it is indexed', async t => {
+  const h = await redactionHome(t);
+  const COLLECTION = 'partner/google-takeout/mail/2023';
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+  await h.ok(['import', await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]), '--profile', 'partner']);
+  assert.equal((await h.hits(WORDS.partner)).length, 1);
+  const saved = join(h.dir, 'saved-vault');
+  cpSync(join(h.home, 'vault'), saved, { recursive: true });
+  await h.ok(['collection', 'erase', COLLECTION, '--confirm', COLLECTION]);
+  const destroyed = keyStates(h.home).filter(line => line.endsWith(':destroyed'));
+  assert.ok(destroyed.length > 0);
+  // The restored vault predates the erasure: its keyring lists the collection key as active, and no key.destroyed.
+  restoreWholeVault(h.home, saved);
+  assert.ok(destroyed.every(line => keyStates(h.home).includes(line.replace(':destroyed', ':active'))), 'the older keyring lists it as active');
+  const searched = await h.run(['search', WORDS.partner, '--json']);
+  assert.equal(searched.code, 0, searched.stderr);
+  assert.equal(JSON.parse(searched.stdout).results.length, 0, 'no item under the destroyed key is indexed');
+  assert.equal((await h.hits(WORDS.kept)).length, 1, 'the rest of the restored vault is');
+  for (const line of destroyed) assert.ok(keyStates(h.home).includes(line), `${line}: the key is destroyed again in the restored keyring`);
+});
+
+test('R33-1: with only an older keyring restored (same vault), status fails closed until a writer destroys the keys again', async t => {
+  const h = await redactionHome(t);
+  const COLLECTION = 'partner/google-takeout/mail/2023';
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+  await h.ok(['import', await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]), '--profile', 'partner']);
+  const keyringPath = join(h.home, 'vault', 'keyring', 'keyring.json');
+  const savedKeyring = readFileSync(keyringPath);
+  await h.ok(['collection', 'erase', COLLECTION, '--confirm', COLLECTION]);
+  const status = async () => JSON.parse((await h.ok(['erase', 'status', COLLECTION, '--json'])).stdout).removedFromIndex;
+  assert.equal(await status(), true);
+  const destroyed = keyStates(h.home).filter(line => line.endsWith(':destroyed'));
+  writeFileSync(keyringPath, savedKeyring);
+  assert.equal(await status(), 'rebuild-needed', 'the older keyring still lists the erased key as active');
+  assert.equal((await h.hits(WORDS.partner)).length, 0);
+  for (const line of destroyed) assert.ok(keyStates(h.home).includes(line), `${line}: destroyed again by the writer`);
+  assert.equal(await status(), true);
 });

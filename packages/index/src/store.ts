@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { platform } from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  decodeKeyring, decodeVaultMetadata, openVaultReplay, retireIndexKey, stageIndexKey, unlockVault,
+  decodeKeyring, decodeVaultMetadata, destroyKeyringKeysById, openVaultReplay, retireIndexKey, stageIndexKey, unlockVault,
 } from 'vault';
 import type { Unlock, VaultCredential, VerifyOptions } from 'vault';
 import { assertIndexPolicy, IndexError, openSqlDriver, transaction } from './driver.ts';
@@ -213,7 +213,11 @@ function removeGeneration(ctx: Context, id: string): void {
 function retirePending(ctx: Context): void {
   const { retiring } = readCatalog(ctx.catalog);
   if (!retiring) return;
-  retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, retiring);
+  // R33-1: a restored older keyring may not list the retiring generation's key at all (it was staged after that
+  // keyring's copy was taken): nothing to retire there, the generation's files still go.
+  const listed = (JSON.parse(readFileSync(ctx.keyring).toString()) as { keys: { key_id: string }[] }).keys
+    .some(entry => entry.key_id === retiring);
+  if (listed) retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, retiring);
   removeGeneration(ctx, retiring);
   ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(retiring);
   ctx.catalog.exec('UPDATE catalog SET retiring=NULL WHERE singleton=1');
@@ -342,14 +346,66 @@ function provenBy(indexed: IndexedPrefix | undefined, replay: Replay, destroyedK
     && replay.prefixDigests.get(`${stream.segment}/${stream.name}`) === stream.sha256);
 }
 
+/**
+ * R33-1 (A-49): the home's record of destroyed non-index keys: every key ID the catalog's publication evidence lists
+ * (each published generation recorded the keys destroyed when its build started). Undefined when the catalog holds no
+ * evidence row at all (a catalog written before R26-3): then nothing proves which keys the home destroyed.
+ */
+function homeDestroyedKeys(catalog: SqlDriver): Set<string> | undefined {
+  const rows = catalog.prepare('SELECT destroyed_keys FROM generation_evidence').all();
+  if (rows.length === 0) return undefined;
+  const ids = new Set<string>();
+  for (const row of rows) {
+    const list = JSON.parse(String(row.destroyed_keys)) as unknown;
+    if (!Array.isArray(list) || !list.every(id => typeof id === 'string' && KEY_ID.test(id))) {
+      throw new IndexError('FORMAT', 'The index generation catalog contains an invalid key record.');
+    }
+    for (const id of list as string[]) ids.add(id);
+  }
+  return ids;
+}
+
+/**
+ * R33-1 (A-49, Architecture 5.7 restore rule): a keyring older than the one the index last saw (a restored vault with
+ * its own keyring) is not refused. First every key the home's record lists as destroyed and the older keyring still
+ * lists as active is destroyed again in that keyring (one keyring publish), so a restore can never make an erased
+ * key usable again, and active index keys of generations the catalog no longer holds are retired; then the capture
+ * reads the corrected keyring. The prefix proof decides as always: a vault that does
+ * not extend the indexed prefix (a shorter history) is rebuilt in full, withdrawals first, and records under the
+ * re-destroyed keys replay as skipped. The one case left as an error: the keyring is older and the catalog holds no
+ * record of destroyed keys, so no safe rebuild exists.
+ */
+function redestroyForOlderKeyring(ctx: Context, ring: Ring): boolean {
+  const recorded = homeDestroyedKeys(ctx.catalog);
+  if (recorded === undefined) {
+    throw new IndexError('PROJECTION',
+      'The vault keyring predates the index and the index holds no record of destroyed keys. Restore a current keyring.');
+  }
+  const listed = ring.keyring.keys.filter(entry => recorded.has(entry.key_id) && entry.state === 'active'
+    && (entry.kind === 'profile' || entry.kind === 'collection')).map(entry => entry.key_id);
+  if (listed.length > 0) destroyKeyringKeysById(ctx.keyring, ctx.vaultId, ctx.credential, listed);
+  // The older keyring may also list, as active, index keys of generations the catalog has since retired (their files are
+  // gone): they are retired here (a retired ID stays reserved), so one active index key remains, as A-48 step 3 needs.
+  const { active, staged, retiring } = readCatalog(ctx.catalog);
+  const known = new Set([active, staged, retiring]);
+  const stale = ring.keyring.keys.filter(entry => entry.kind === 'index' && entry.state === 'active'
+    && !known.has(entry.key_id)).map(entry => entry.key_id);
+  for (const id of stale) retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, id);
+  return listed.length > 0 || stale.length > 0;
+}
+
 function capture(ctx: Context) {
-  const raw = readFileSync(ctx.keyring);
-  const ring = decodeKeyring(raw, ctx.credential, ctx.vaultId);
+  let raw = readFileSync(ctx.keyring);
+  let ring = decodeKeyring(raw, ctx.credential, ctx.vaultId);
   let replay: Replay | undefined;
   try {
     const state = readCatalog(ctx.catalog);
-    if (ring.keyring.version < state.keyring_floor) {
-      throw new IndexError('PROJECTION', 'The vault keyring predates the index. Restore a current keyring.');
+    if (ring.keyring.version < state.keyring_floor && redestroyForOlderKeyring(ctx, ring)) {
+      ring.masterKey.fill(0);
+      for (const key of ring.keys.values()) key.fill(0);
+      ring.labels.clear();
+      raw = readFileSync(ctx.keyring);
+      ring = decodeKeyring(raw, ctx.credential, ctx.vaultId);
     }
     // R31-1, R32-1: the capture also digests the prefix the published generation's projection covers (its own record,
     // same pass, no second read).
@@ -648,6 +704,7 @@ export function readProvenIndexGeneration(options: IndexStoreOptions): ProvenInd
   if (generation === undefined || generation === 'recovery-needed') return generation;
   const { active, lastSeq, destroyedKeys: evidence } = generation;
   if (active === null || evidence === null) return { ...generation, proven: false };
+  const floor = keyringFloor(directory);
   return withUnlock({ directory, vault, vaultId, policy }, options, credential => {
     const ring = decodeKeyring(readFileSync(join(vault, 'keyring', 'keyring.json')), credential, vaultId);
     let recorded: IndexedPrefix | undefined;
@@ -656,7 +713,9 @@ export function readProvenIndexGeneration(options: IndexStoreOptions): ProvenInd
       // R33-4: the current keyring's destroyed non-index keys, for the writers' destroyed-key condition.
       destroyedKeys = ring.keyring.keys.filter(entry => entry.kind !== 'index' && entry.state === 'destroyed')
         .map(entry => entry.key_id);
-      recorded = readGenerationSnapshot(directory, policy, ring, active);
+      // R33-1: a keyring older than the one the index last saw may still list keys the home destroyed; only a writer
+      // destroys them again (and rebuilds when the vault differs), so status fails closed until then.
+      recorded = ring.keyring.version < floor ? undefined : readGenerationSnapshot(directory, policy, ring, active);
     } finally {
       ring.masterKey.fill(0);
       for (const key of ring.keys.values()) key.fill(0);
@@ -671,6 +730,16 @@ export function readProvenIndexGeneration(options: IndexStoreOptions): ProvenInd
       replay.close();
     }
   });
+}
+
+/** R33-1: the catalog's keyring floor (the keyring version the index last saw), read-only; 0 when unknown. */
+function keyringFloor(directory: string): number {
+  const catalog = new DatabaseSync(join(directory, 'generations.sqlite'), { readOnly: true, timeout: 5000 });
+  try {
+    return Number(catalog.prepare('SELECT keyring_floor FROM catalog WHERE singleton=1').get()?.keyring_floor ?? 0);
+  } finally {
+    catalog.close();
+  }
 }
 
 function sameKeys(a: readonly string[], b: readonly string[]): boolean {
