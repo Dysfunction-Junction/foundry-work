@@ -581,11 +581,30 @@ function restoreHistoryUnder(home, from) {
   }
 }
 
-test('R31-1: an index of one history is never reused for another history with the same sequence and sizes', async t => {
+/** R31-1 (R32-8): seal the open segment of `h` into `segments/<n>/` through a second copy (a non-genesis chain position). */
+async function sealOpenSegment(h) {
+  const drive = join(h.dir, 'drive');
+  mkdirSync(drive);
+  const hooks = { secondCopyProbe: () => ({ type: 'ntfs', method: 'injected' }) };
+  for (const argv of [['vault', 'copy', 'init', drive, '--label', 'test-copy'], ['vault', 'seal', drive]]) {
+    const done = await h.run(argv, { ...STDIN, hooks });
+    assert.equal(done.code, 0, done.stderr);
+  }
+  assert.ok(readdirSync(join(h.home, 'vault', 'segments')).length > 0, 'the common history is sealed');
+}
+
+/**
+ * R31-1, R32-8: two equal-size histories. One indexed home; with `seal` (the default) its common history is sealed
+ * first, so the fork point is a non-genesis chain position. Home B is forked from it, then A and B each redact a
+ * DIFFERENT item: both histories end at the same sequence with the same stream sizes. `restoredCase(name)` starts from
+ * home A's state (its keyring and index) with home B's vault history restored under it.
+ */
+async function equalSizeHistories(t, { seal = true } = {}) {
   const h = await redactionHome(t);
   const goneSeq = await h.seqOf(WORDS.gone);
   const keptSeq = await h.seqOf(WORDS.kept);
   assert.equal(String(goneSeq).length, String(keptSeq).length, 'same digit count: the two redaction events have the same size');
+  if (seal) await sealOpenSegment(h);
   // Fork two homes from one state; each redacts a DIFFERENT item.
   const homeA = h.home;
   const homeB = join(h.dir, 'home-b');
@@ -606,6 +625,13 @@ test('R31-1: an index of one history is never reused for another history with th
     const run = argv => runInline(h.dir, [...argv, '--vault', home, '--passphrase-stdin', '--json'], STDIN);
     return { home, run, vaultDir: join(home, 'vault'), activeOf: () => readIndexGeneration(join(home, 'index'), vaultIdOf(join(home, 'vault'))).active };
   };
+  return { h, goneSeq, keptSeq, homeB, restoredCase };
+}
+
+test('R31-1: an index of one history is never reused for another history with the same sequence and sizes', async t => {
+  // R32-8: the common history is sealed before the fork (non-genesis chain position).
+  const { h, keptSeq, restoredCase } = await equalSizeHistories(t);
+  assert.ok(readdirSync(join(h.home, 'vault', 'segments')).length > 0);
 
   const searchCase = restoredCase('restored-search');
   const found = await searchCase.run(['search', WORDS.kept]);
@@ -628,6 +654,15 @@ test('R31-1: an index of one history is never reused for another history with th
   assert.notEqual(retryCase.activeOf(), before, 'step 3 is reported done only after a rebuild happened');
   const after = await retryCase.run(['search', WORDS.kept]);
   assert.equal(JSON.parse(after.stdout).results.length, 0);
+});
+
+test('R31-1: the same holds when the two histories fork at genesis (nothing sealed)', async t => {
+  const { restoredCase } = await equalSizeHistories(t, { seal: false });
+  const searchCase = restoredCase('restored-search-genesis');
+  const found = await searchCase.run(['search', WORDS.kept]);
+  assert.equal(found.code, 0, found.stderr);
+  assert.equal(JSON.parse(found.stdout).results.length, 0);
+  assert.equal(JSON.parse((await searchCase.run(['search', WORDS.gone])).stdout).results.length, 1);
 });
 
 test('R31-1: a normal append after indexing keeps the incremental path (no rebuild)', async t => {
