@@ -227,6 +227,31 @@ function extractCalendarTimestamp(parsed: ParsedCalendar, mtime?: Date): string 
   return mtime ? formatUtcTimestamp(mtime) : undefined;
 }
 
+/**
+ * R33-7 (A-49): the calendar item's bytes as a stream that OWNS the splitter-made copy until it delivers it
+ * (`RawItem.bytesHandedOver`). Destroyed before its end (the consumer failed or stopped before reading), it zeroes the
+ * copy; after a normal end the consumer owns it. Object mode keeps buffer identity. Exported for the tests only.
+ */
+export function ownedCopyStream(copy: Buffer): Readable {
+  let delivered = false;
+  return new Readable({
+    objectMode: true,
+    highWaterMark: 1,
+    read() {
+      if (delivered) {
+        this.push(null);
+        return;
+      }
+      delivered = true;
+      this.push(copy);
+    },
+    destroy(error, callback) {
+      if (!this.readableEnded) copy.fill(0);
+      callback(error);
+    },
+  });
+}
+
 export const calendarImporter: Importer = {
   id: CALENDAR_SOURCE_ID,
   matches(entry: ArchiveEntry): boolean {
@@ -276,15 +301,23 @@ export const calendarImporter: Importer = {
     const sourceTs = extractCalendarTimestamp(parsed, entry.mtime);
     const tags = ['calendar'];
     if (parsed.calendarName) tags.push(parsed.calendarName.toLowerCase());
-    yield {
-      bytes: Readable.from([raw]),
-      bytesHandedOver: true,
+    // R33-7: abandoned at this yield (the consumer cancelled before reading), the stream is destroyed: the copy is zeroed.
+    const bytes = ownedCopyStream(raw);
+    let resumed = false;
+    try {
+      yield {
+        bytes,
+        bytesHandedOver: true,
       path: entry.path,
-      mime: 'text/calendar',
-      sourceTs,
-      tags: uniqueSorted(tags),
-      meta: parsed.calendarName ? { calendarName: parsed.calendarName } : undefined,
-    };
+        mime: 'text/calendar',
+        sourceTs,
+        tags: uniqueSorted(tags),
+        meta: parsed.calendarName ? { calendarName: parsed.calendarName } : undefined,
+      };
+      resumed = true;
+    } finally {
+      if (!resumed) bytes.destroy();
+    }
   },
 };
 

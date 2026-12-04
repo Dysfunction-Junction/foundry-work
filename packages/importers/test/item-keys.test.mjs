@@ -22,6 +22,7 @@ import {
 } from '../dist/index.js';
 import { blockStream } from '../dist/importers/mail.js';
 import * as mailModule from '../dist/importers/mail.js';
+import * as calendarModule from '../dist/importers/calendar.js';
 import { generateSyntheticIcalendar, generateSyntheticMbox, generateSyntheticVcards, writeZipArchive } from '../dist/fixtures/generators.js';
 
 /** Number of item events durably in the vault, sealed or open segment (read-only vault scan). */
@@ -557,4 +558,25 @@ test('R33-6: cancelling the mail splitter closes the archive stream and zeroes e
   } finally {
     mailModule.setMailCursorObserverForTest?.(undefined);
   }
+});
+
+test('R33-7: a calendar item stream destroyed before its first read zeroes its copy; one read to its end hands the copy over', async () => {
+  // Through the importer: cancelling before the item's stream is read destroys it.
+  const ics = Buffer.from(generateSyntheticIcalendar(1, 3307));
+  const entry = { path: 'Takeout/Calendar/r33.ics', size: ics.length, compressedSize: ics.length, open: () => Readable.from([Buffer.from(ics)]) };
+  const iterator = calendarImporter.split(entry, {})[Symbol.asyncIterator]();
+  const first = await iterator.next();
+  await iterator.return();
+  assert.equal(first.value.bytes.destroyed, true, 'the unread item stream was destroyed (its copy zeroed)');
+  const copy = Buffer.from(generateSyntheticIcalendar(1, 3307));
+  const original = Buffer.from(copy);
+  const unread = calendarModule.ownedCopyStream(copy);
+  unread.destroy();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(copy.every(byte => byte === 0), 'the undelivered copy is zeroed');
+  const handed = Buffer.from(original);
+  const read = [];
+  for await (const chunk of calendarModule.ownedCopyStream(handed)) read.push(chunk);
+  assert.ok(read.length === 1 && read[0] === handed, 'the consumer gets the copy itself');
+  assert.deepEqual(handed, original, 'a normal end leaves it to the consumer');
 });
