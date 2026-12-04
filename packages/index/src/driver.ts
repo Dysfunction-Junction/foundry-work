@@ -36,7 +36,8 @@ export type IndexPolicy =
   | { adapter?: 'sqlcipher' }
   | { adapter: 'plain'; allowPlain?: boolean; checkDiskEncryption?: (path: string) => boolean };
 
-export type OpenOptions = IndexPolicy & { key?: Uint8Array; create?: boolean };
+/** `readOnly` (R32-1, R32-2): open an existing index without writing to it (no journal-mode change, no recovery write). */
+export type OpenOptions = IndexPolicy & { key?: Uint8Array; create?: boolean; readOnly?: boolean };
 const require = createRequire(import.meta.url);
 const timeout = 5000;
 const pageSize = 4096;
@@ -59,7 +60,7 @@ export const SQLCIPHER_PARAMETERS = Object.freeze([
 ] as const);
 for (const parameter of SQLCIPHER_PARAMETERS) Object.freeze(parameter);
 
-function openCipher(path: string, key: Uint8Array | undefined, create: boolean): NativeDriver {
+function openCipher(path: string, key: Uint8Array | undefined, create: boolean, readOnly = false): NativeDriver {
   if (key?.byteLength !== 32) throw new IndexError('KEY', 'SQLCipher requires a raw 32-byte index key.');
   let Database: Addon;
   try {
@@ -69,7 +70,7 @@ function openCipher(path: string, key: Uint8Array | undefined, create: boolean):
   }
   let db: NativeDriver;
   try {
-    db = new Database(path, { fileMustExist: !create, timeout });
+    db = new Database(path, { fileMustExist: !create, timeout, ...(readOnly ? { readonly: true } : {}) });
   } catch (error) {
     // The package loads its native binding lazily inside the constructor.
     const code = (error as { code?: unknown })?.code;
@@ -134,12 +135,12 @@ export function openSqlDriver(path: string, options: OpenOptions = {}): SqlDrive
   let db: SqlDriver;
   if (options.adapter === 'plain') {
     try {
-      db = new DatabaseSync(path, { timeout, allowExtension: false });
+      db = new DatabaseSync(path, { timeout, allowExtension: false, ...(options.readOnly ? { readOnly: true } : {}) });
     } catch {
       throw new IndexError('FORMAT', 'Plain SQLite could not open the index file.');
     }
   } else {
-    db = openCipher(path, options.key, create);
+    db = openCipher(path, options.key, create, options.readOnly === true);
   }
   try {
     if (options.adapter === 'plain') {
@@ -155,7 +156,8 @@ export function openSqlDriver(path: string, options: OpenOptions = {}): SqlDrive
       throw new IndexError('EXTENSION', 'The SQLite binary must support FTS5 and R-tree.');
     }
     db.prepare('SELECT count(*) FROM sqlite_schema').get();
-    if (db.prepare('PRAGMA journal_mode = WAL').get()?.journal_mode !== 'wal') {
+    const mode = options.readOnly ? 'PRAGMA journal_mode' : 'PRAGMA journal_mode = WAL';
+    if (db.prepare(mode).get()?.journal_mode !== 'wal') {
       throw new IndexError('CONFIG', 'The working index requires WAL journaling.');
     }
     db.exec('PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -4096;');

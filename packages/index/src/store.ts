@@ -10,7 +10,9 @@ import {
 import type { Unlock, VaultCredential, VerifyOptions } from 'vault';
 import { assertIndexPolicy, IndexError, openSqlDriver, transaction } from './driver.ts';
 import type { IndexPolicy, SqlDriver, SqlStatement } from './driver.ts';
-import { applyIncremental, applyRebuild, assertSchema, initializeSchema, OutdatedSchemaError, validateVersion } from './projection.ts';
+import {
+  applyIncremental, applyRebuild, assertSchema, INDEXED_VAULT_META, initializeSchema, OutdatedSchemaError, validateVersion,
+} from './projection.ts';
 import type { ProjectionOptions, ProjectionResult } from './projection.ts';
 import { search } from './search.ts';
 import type { SearchOptions } from './search.ts';
@@ -29,6 +31,11 @@ export interface IndexStoreOptions {
    * and synced (`files-removed`) and after its catalog entry is cleared (`pointer-cleared`).
    */
   staleCheckpoint?: (point: 'files-removed' | 'pointer-cleared') => void;
+  /**
+   * TEST ONLY (R32-1): called after an incremental update committed the generation's projection transaction and
+   * before the catalog transaction (snapshot, last sequence); throwing from it simulates a crash between the two.
+   */
+  afterProjectionCommit?: () => void;
 }
 
 interface Catalog {
@@ -149,9 +156,7 @@ function openCatalog<T>(store: Store, opts: IndexStoreOptions, credential: Unloc
       CREATE TABLE IF NOT EXISTS generation_evidence (
         generation TEXT PRIMARY KEY, destroyed_keys TEXT NOT NULL
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS generation_prefix (
-        generation TEXT PRIMARY KEY, prefix TEXT NOT NULL
-      ) STRICT;
+      DROP TABLE IF EXISTS generation_prefix;
     `);
     const adapter = policy.adapter ?? 'sqlcipher';
     catalog.prepare('INSERT OR IGNORE INTO catalog (singleton, vault_id, adapter) VALUES (1, ?, ?)')
@@ -206,7 +211,6 @@ function retirePending(ctx: Context): void {
   retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, retiring);
   removeGeneration(ctx, retiring);
   ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(retiring);
-  ctx.catalog.prepare('DELETE FROM generation_prefix WHERE generation=?').run(retiring);
   ctx.catalog.exec('UPDATE catalog SET retiring=NULL WHERE singleton=1');
 }
 
@@ -221,13 +225,16 @@ function policyHash(bytes: Buffer): string {
 }
 
 /**
- * R31-1 (A-49): the exact vault prefix a published generation (or its last incremental update) indexed: the sealed
- * chain position (its manifest hash binds every sealed byte) and, per open stream, its segment, name, authenticated
- * byte count and the SHA-256 of those bytes.
+ * R31-1, R32-1 (A-49): the exact vault prefix a generation's projection covers: the sealed chain position (its manifest
+ * hash binds every sealed byte), per open stream its segment, name, authenticated byte count and the SHA-256 of those
+ * bytes, and the vault's last event sequence. R32-1: the record lives in the generation's own `meta` table
+ * (`INDEXED_VAULT_META`), written in the SAME SQLite transaction as the projection progress (rebuild and every
+ * incremental checkpoint), so no projection cursor is ever trusted without the prefix it was computed against.
  */
 interface IndexedPrefix {
   sealed: { segment: number; hash: string; lastEventSequence: number };
   open: { segment: number; name: string; bytes: number; sha256: string }[];
+  lastEventSequence: number;
 }
 
 /**
@@ -241,43 +248,98 @@ function isSafeCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-/** The recorded prefix of generation `id`, or undefined when none is recorded (a catalog older than R31-1). */
-function recordedPrefix(catalog: SqlDriver, id: string | null): IndexedPrefix | undefined {
-  if (id === null) return undefined;
-  const row = catalog.prepare('SELECT prefix FROM generation_prefix WHERE generation=?').get(id);
-  if (row === undefined) return undefined;
-  const prefix = JSON.parse(String(row.prefix)) as IndexedPrefix;
+/** R32-1: the record in `text`, or undefined when it is missing or malformed (nothing is proven then: rebuild). */
+function parseIndexed(text: unknown): IndexedPrefix | undefined {
+  if (typeof text !== 'string') return undefined;
+  let prefix: IndexedPrefix;
+  try {
+    prefix = JSON.parse(text) as IndexedPrefix;
+  } catch {
+    return undefined;
+  }
   const valid = prefix !== null && typeof prefix === 'object' && prefix.sealed !== null && typeof prefix.sealed === 'object'
     && isSafeCount(prefix.sealed.segment) && typeof prefix.sealed.hash === 'string' && HEX64.test(prefix.sealed.hash)
-    && isSafeCount(prefix.sealed.lastEventSequence) && Array.isArray(prefix.open)
+    && isSafeCount(prefix.sealed.lastEventSequence) && isSafeCount(prefix.lastEventSequence) && Array.isArray(prefix.open)
     && prefix.open.every(stream => stream !== null && typeof stream === 'object' && isSafeCount(stream.segment)
       && typeof stream.name === 'string' && isSafeCount(stream.bytes) && stream.bytes > 0
       && typeof stream.sha256 === 'string' && HEX64.test(stream.sha256));
-  if (!valid) throw new IndexError('FORMAT', 'The index generation catalog contains an invalid vault prefix record.');
-  return prefix;
+  return valid ? prefix : undefined;
 }
 
-function prefixOf(replay: ReturnType<typeof openVaultReplay>): IndexedPrefix {
-  const { sealed, openStreams } = replay.boundary;
-  return {
+type Ring = ReturnType<typeof decodeKeyring>;
+type Replay = ReturnType<typeof openVaultReplay>;
+
+/**
+ * R32-1: the indexed-vault record of generation `id`, through a read-only connection (it writes no data and runs no
+ * recovery). Undefined when it cannot be read for ANY reason (no generation, its key not active, an older schema, no
+ * or a malformed record): the proof then fails, and a writer rebuilds while a status reports "index must be rebuilt".
+ */
+function readIndexed(directory: string, policy: IndexPolicy, ring: Ring, id: string | null): IndexedPrefix | undefined {
+  if (id === null) return undefined;
+  const entry = ring.keyring.keys.find(key => key.key_id === id);
+  if (entry?.kind !== 'index' || entry.state !== 'active') return undefined;
+  const key = policy.adapter === 'plain' ? undefined : ring.keys.get(id);
+  let db: SqlDriver | undefined;
+  try {
+    db = openSqlDriver(join(directory, `generation-${id}.sqlite`), { ...policy, key, readOnly: true });
+    assertSchema(db);
+    return parseIndexed(db.prepare('SELECT value FROM meta WHERE key=?').get(INDEXED_VAULT_META)?.value);
+  } catch {
+    return undefined;
+  } finally {
+    db?.close();
+  }
+}
+
+/** The open-stream byte counts of `indexed`, for the capture to digest in its own scan (no second read). */
+function prefixesOf(indexed: IndexedPrefix | undefined): Map<string, number> {
+  return new Map((indexed?.open ?? []).map(stream => [`${stream.segment}/${stream.name}`, stream.bytes]));
+}
+
+/** R32-1: the record of what `replay` covers, as stored in a generation's `meta` table. */
+function indexedRecord(replay: Replay): string {
+  const { sealed, openStreams, lastEventSequence } = replay.boundary;
+  const record: IndexedPrefix = {
     sealed: { segment: sealed.segment, hash: sealed.hash, lastEventSequence: sealed.lastEventSequence },
     open: openStreams.map(({ segment, name, bytes, sha256 }) => ({ segment, name, bytes, sha256 })),
+    lastEventSequence,
   };
+  return JSON.stringify(record);
+}
+
+/**
+ * R31-1, R32-1 (A-49): THE proof that the current vault EXTENDS the exact prefix a generation's projection covers (the
+ * one predicate for the incremental update, search, the importer's item-key and tombstone lookup, the step-3 done check
+ * of an erasure and a redaction, and both read-only status paths). The vault's last event is not before the recorded
+ * one (a restored shorter history fails here and is rebuilt). The sealed chain is the same or longer, with the
+ * recorded chain position on it (manifest hash at that segment). Every recorded open stream still holds at least its
+ * recorded bytes with an equal SHA-256 of that prefix, either still open or sealed since into `segments/<its segment>/`
+ * (then the digest is of the manifest-verified sealed file). No readable record proves nothing: false. False means a
+ * full rebuild, never an incremental update and never "done": an incremental update applies events by sequence number,
+ * and two histories ending at the same sequence would apply nothing.
+ */
+function provenBy(indexed: IndexedPrefix | undefined, replay: Replay): boolean {
+  if (indexed === undefined) return false;
+  if (replay.boundary.lastEventSequence < indexed.lastEventSequence) return false;
+  if (replay.chain[indexed.sealed.segment] !== indexed.sealed.hash) return false;
+  if (replay.boundary.sealed.segment < indexed.sealed.segment) return false;
+  return indexed.open.every(stream => stream.segment <= replay.boundary.openSegment
+    && replay.prefixDigests.get(`${stream.segment}/${stream.name}`) === stream.sha256);
 }
 
 function capture(ctx: Context) {
   const raw = readFileSync(ctx.keyring);
   const ring = decodeKeyring(raw, ctx.credential, ctx.vaultId);
-  let replay: ReturnType<typeof openVaultReplay> | undefined;
+  let replay: Replay | undefined;
   try {
     const state = readCatalog(ctx.catalog);
     if (ring.keyring.version < state.keyring_floor) {
       throw new IndexError('PROJECTION', 'The vault keyring predates the index. Restore a current keyring.');
     }
-    // R31-1: the capture also digests the prefix the published generation indexed (same pass, no second read).
-    const recorded = recordedPrefix(ctx.catalog, state.active);
-    const prefixes = new Map((recorded?.open ?? []).map(stream => [`${stream.segment}/${stream.name}`, stream.bytes]));
-    replay = openVaultReplay(ctx.vault, ctx.credential, ctx.options.verify, { prefixes });
+    // R31-1, R32-1: the capture also digests the prefix the published generation's projection covers (its own record,
+    // same pass, no second read).
+    const indexed = readIndexed(ctx.directory, ctx.policy, ring, state.active);
+    replay = openVaultReplay(ctx.vault, ctx.credential, ctx.options.verify, { prefixes: prefixesOf(indexed) });
     if (hash(raw) !== hash(readFileSync(ctx.keyring))) {
       throw new IndexError('PROJECTION', 'Vault keys changed during replay capture. Retry the index update.');
     }
@@ -290,7 +352,7 @@ function capture(ctx: Context) {
       Uint8Array.from(ctx.vaultId.match(/../gu)!, byte => Number.parseInt(byte, 16)),
       new TextEncoder().encode('foundry/tombstone/v1'), 32));
     return {
-      replay, ring, stamp, tombstone, destroyedKeys,
+      replay, ring, stamp, tombstone, destroyedKeys, indexed,
       checkKeys() {
         if (policyHash(readFileSync(ctx.keyring)) !== policy) {
           throw new IndexError('PROJECTION', 'Vault erasure or key rotation changed during indexing. Retry.');
@@ -314,29 +376,9 @@ function capture(ctx: Context) {
 
 type Capture = ReturnType<typeof capture>;
 
-/**
- * R31-1 (A-49): THE check that the current vault EXTENDS the exact prefix the published generation indexed. It is the
- * only such check; the incremental update (search refresh), the importer's item-key and tombstone lookup and the
- * step-3 done check of an erasure (A-48) and a redaction (A-49) all call it. The sealed chain must be the same or
- * longer, with the recorded chain position on it (manifest hash at that segment). Every recorded open stream must
- * still hold at least its recorded bytes with an equal SHA-256 of that prefix, either still open or sealed since into
- * `segments/<its segment>/` (then the digest is of the manifest-verified sealed file, so the chain covers it). No
- * recorded prefix (a generation older than R31-1, or none published) cannot prove anything: false. False means a full
- * rebuild under the index writer lock, never an incremental update: an incremental update applies events by sequence
- * number, and two histories ending at the same sequence would apply nothing.
- */
-function vaultExtendsIndexed(ctx: Context, input: Capture): boolean {
-  const recorded = recordedPrefix(ctx.catalog, readCatalog(ctx.catalog).active);
-  if (recorded === undefined) return false;
-  const { replay } = input;
-  if (replay.chain[recorded.sealed.segment] !== recorded.sealed.hash) return false;
-  if (replay.boundary.sealed.segment < recorded.sealed.segment) return false;
-  return recorded.open.every(stream => stream.segment <= replay.boundary.openSegment
-    && replay.prefixDigests.get(`${stream.segment}/${stream.name}`) === stream.sha256);
-}
-
-function recordPrefix(ctx: Context, id: string, input: Capture): void {
-  ctx.catalog.prepare('INSERT OR REPLACE INTO generation_prefix VALUES (?, ?)').run(id, JSON.stringify(prefixOf(input.replay)));
+/** R31-1, R32-1: the proof for a capture under the index writer lock (see `provenBy`). */
+function vaultExtendsIndexed(input: Capture): boolean {
+  return provenBy(input.indexed, input.replay);
 }
 
 function openPublished(ctx: Context, input: Capture, id: string): SqlDriver {
@@ -355,6 +397,11 @@ function openPublished(ctx: Context, input: Capture, id: string): SqlDriver {
   }
 }
 
+/** R32-1: true when the lookup wrote item keys after the generation's last checkpoint. */
+function hasPendingKeys(db: SqlDriver): boolean {
+  return db.prepare('SELECT 1 FROM item_keys_pending LIMIT 1').get() !== undefined;
+}
+
 function published<T>(ctx: Context, input: Capture, id: string, work: (db: SqlDriver) => T): T {
   const db = openPublished(ctx, input, id);
   try {
@@ -367,9 +414,8 @@ function published<T>(ctx: Context, input: Capture, id: string, work: (db: SqlDr
 function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): ProjectionResult {
   const version = validateVersion(ctx.options.projection ?? {});
   const state = readCatalog(ctx.catalog);
-  if (input.replay.boundary.lastEventSequence < state.last_seq) {
-    throw new IndexError('PROJECTION', 'The vault is older than the last indexed event.');
-  }
+  // R32-1: no "vault older than the index" error here: a rebuild starts a new generation from this vault (a staged one
+  // resumes only with the same stamp), so a restored shorter history is simply rebuilt.
   let id = state.staged;
   const stagedKey = input.ring.keyring.keys.find(key => key.key_id === id);
   if (id && (state.staged_snapshot !== input.stamp || state.staged_version !== version ||
@@ -382,7 +428,6 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
     if (stagedKey) retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, id);
     // R27-5: also delete any evidence row of the stale generation.
     ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(id);
-    ctx.catalog.prepare('DELETE FROM generation_prefix WHERE generation=?').run(id);
     ctx.catalog.exec('UPDATE catalog SET staged=NULL, staged_snapshot=NULL, staged_version=NULL WHERE singleton=1');
     ctx.options.staleCheckpoint?.('pointer-cleared');
     id = null;
@@ -415,7 +460,8 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
         db = open(true);
         initializeSchema(db);
       }
-      result = applyRebuild(db, input.replay, ctx.options.projection, input.tombstone, new Set(input.destroyedKeys));
+      result = applyRebuild(db, input.replay, ctx.options.projection, input.tombstone, new Set(input.destroyedKeys),
+        indexedRecord(input.replay));
       const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
       if (checkpoint?.busy !== 0) throw new IndexError('PROJECTION', 'Could not checkpoint the rebuilt index.');
     } finally {
@@ -432,8 +478,6 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
   transaction(ctx.catalog, () => {
     ctx.catalog.prepare('INSERT OR REPLACE INTO generation_evidence VALUES (?, ?)')
       .run(id, JSON.stringify(input.destroyedKeys));
-    // R31-1: the exact prefix this generation indexed, published in the same transaction.
-    recordPrefix(ctx, id, input);
     ctx.catalog.prepare(`
       UPDATE catalog SET active=?, snapshot=?, last_seq=?, retiring=active,
         staged=NULL, staged_snapshot=NULL, staged_version=NULL, keyring_floor=? WHERE singleton=1
@@ -447,12 +491,10 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
 
 function updateLocked(ctx: Context, input: Capture): ProjectionResult {
   const { active, staged, snapshot, last_seq: last } = readCatalog(ctx.catalog);
-  if (input.replay.boundary.lastEventSequence < last) {
-    throw new IndexError('PROJECTION', 'The vault is older than the last indexed event.');
-  }
   if (staged || !active) return rebuildLocked(ctx, input);
-  // R31-1: a vault that does not provably extend the indexed prefix is rebuilt, never updated incrementally.
-  if (!vaultExtendsIndexed(ctx, input)) return rebuildLocked(ctx, input);
+  // R31-1, R32-1: a vault that does not provably extend the prefix the generation's projection covers is rebuilt,
+  // never updated incrementally and never an error (a restored shorter or different history included).
+  if (!vaultExtendsIndexed(input)) return rebuildLocked(ctx, input);
 
   let hiddenChanged = false;
   try {
@@ -460,19 +502,20 @@ function updateLocked(ctx: Context, input: Capture): ProjectionResult {
       const version = validateVersion(ctx.options.projection ?? {});
       const current = db.prepare("SELECT deriver_version, last_event_seq FROM projection_state WHERE projection='complete'").get();
       if (current?.deriver_version !== version) throw requiresRebuild;
-      if (snapshot === input.stamp && current.last_event_seq === last) {
+      // R32-1: keys an import wrote ahead of the checkpoint are reconciled by the incremental pass, never kept by
+      // this shortcut (a restored exact pre-import history has the same stamp).
+      if (snapshot === input.stamp && current.last_event_seq === last && !hasPendingKeys(db)) {
         input.checkKeys();
         return { lastEventSeq: last, skipped: input.replay.skipped, hiddenChanged: false };
       }
       const result = applyIncremental(db, input.replay, ctx.options.projection, input.tombstone, changed => {
         hiddenChanged = changed;
         if (changed) throw requiresRebuild;
-      }, input.checkKeys, new Set(input.destroyedKeys));
+      }, input.checkKeys, new Set(input.destroyedKeys), indexedRecord(input.replay));
+      ctx.options.afterProjectionCommit?.();
       transaction(ctx.catalog, () => {
         ctx.catalog.prepare('UPDATE catalog SET snapshot=?, last_seq=?, keyring_floor=? WHERE singleton=1')
           .run(input.stamp, result.lastEventSeq, input.ring.keyring.version);
-        // R31-1: the incremental checkpoint records the prefix it now covers.
-        recordPrefix(ctx, active, input);
       });
       return result;
     });
@@ -574,7 +617,7 @@ export function rebuildIndexUnlessCurrent(
     const input = capture(ctx);
     try {
       // R31-1: step 3 is done only when the vault provably extends what the published generation indexed.
-      if (vaultExtendsIndexed(ctx, input) && isCurrent(generationOf(readCatalog(ctx.catalog), ctx.catalog))) return false;
+      if (vaultExtendsIndexed(input) && isCurrent(generationOf(readCatalog(ctx.catalog), ctx.catalog))) return false;
       rebuildLocked(ctx, input);
     } finally {
       input.close();
@@ -599,7 +642,7 @@ export function searchIndex(options: IndexStoreOptions, query: string, filters?:
     if (!active || staged || retiring) throw stale();
     const input = capture(ctx);
     try {
-      if (snapshot !== input.stamp || !vaultExtendsIndexed(ctx, input)) throw stale();
+      if (snapshot !== input.stamp || !vaultExtendsIndexed(input)) throw stale();
       return published(ctx, input, active, db => {
         const current = db.prepare("SELECT deriver_version, last_event_seq FROM projection_state WHERE projection='complete'").get();
         if (current?.deriver_version !== validateVersion(options.projection ?? {}) || current.last_event_seq !== last) {
@@ -636,10 +679,12 @@ export interface IndexItemKeyLookup {
  *
  * - The index must be current: run `updateIndex` first. A stale or missing index is a PROJECTION error.
  * - Memory does not grow with the vault: every `has` is one primary-key lookup in the open index.
- * - `add` writes the key with `INSERT OR IGNORE` straight into the open generation. The caller adds a key
- *   only after its event is durably in the vault, so a rebuild reproduces the same rows. The connection
- *   uses `synchronous = NORMAL`: a power loss can drop recent rows, never corrupt the file, and the next
- *   incremental update projects the same events again (projection progress is not moved by `add`).
+ * - `add` writes the key with `INSERT OR IGNORE` into the open generation's `item_keys_pending` (R32-1): it is
+ *   ahead of the index checkpoint. The caller adds a key only after its event is durably in the vault; the next
+ *   incremental checkpoint (which first proves the vault extends the indexed prefix) projects that event into
+ *   `item_keys` and deletes every pending row, so a key of another (restored) history never survives, and a rebuild
+ *   never has pending rows. The connection uses `synchronous = NORMAL`: a power loss can drop recent rows, never
+ *   corrupt the file (projection progress is not moved by `add`).
  * - The writer lock is held until `close`. Close the lookup before the next update, rebuild or search.
  */
 export function openItemKeyLookup(options: IndexStoreOptions): IndexItemKeyLookup {
@@ -659,9 +704,11 @@ function openCurrentGeneration(ctx: Context, options: IndexStoreOptions): SqlDri
   if (!active || staged || retiring) throw stale();
   const input = capture(ctx);
   try {
-    if (snapshot !== input.stamp || !vaultExtendsIndexed(ctx, input)) throw stale();
+    if (snapshot !== input.stamp || !vaultExtendsIndexed(input)) throw stale();
     const opened = openPublished(ctx, input, active);
     try {
+      // R32-1: keys written ahead of the last checkpoint must be reconciled by an update first.
+      if (hasPendingKeys(opened)) throw stale();
       const current = opened.prepare("SELECT deriver_version, last_event_seq FROM projection_state WHERE projection='complete'").get();
       if (current?.deriver_version !== validateVersion(options.projection ?? {}) || current.last_event_seq !== last) {
         throw stale();
@@ -779,8 +826,11 @@ function openLookup(store: Store, options: IndexStoreOptions, credential: Unlock
   let addKey: SqlStatement;
   let tombstones: TombstoneSet;
   try {
-    hasKey = index.prepare('SELECT 1 AS found FROM item_keys WHERE item_key = ?');
-    addKey = index.prepare('INSERT OR IGNORE INTO item_keys VALUES (?)');
+    // R32-1: a key added now is ahead of the index checkpoint: it goes to `item_keys_pending`, which the next
+    // incremental checkpoint reconciles (and a rebuild never has).
+    hasKey = index.prepare(
+      'SELECT 1 AS found FROM item_keys WHERE item_key = ? UNION ALL SELECT 1 FROM item_keys_pending WHERE item_key = ? LIMIT 1');
+    addKey = index.prepare('INSERT OR IGNORE INTO item_keys_pending VALUES (?)');
     tombstones = readTombstones(index);
   } catch (error) {
     release();
@@ -796,7 +846,8 @@ function openLookup(store: Store, options: IndexStoreOptions, credential: Unlock
   };
   return {
     has(itemKey) {
-      return hasKey.get(usable(itemKey)) !== undefined;
+      const key = usable(itemKey);
+      return hasKey.get(key, key) !== undefined;
     },
     add(itemKey) {
       addKey.run(usable(itemKey));

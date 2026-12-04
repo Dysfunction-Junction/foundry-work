@@ -774,3 +774,94 @@ test('R31-10: the redaction disclosure follows the target kinds (items, records,
   assert.deepEqual(redactLimitsFor(['record', 'item']), [...REDACT_LIMITS, REDACT_MIXED_LIMIT]);
   assert.ok(REDACT_RECORD_LIMITS.every(line => !/refused at every later import|tombstone/u.test(line)));
 });
+
+/** R32-1: one extra message per history, same layout and sizes; only one word differs (same length). */
+const WORDS_R32 = { a: 'brontheval', b: 'quistrafel' };
+
+/**
+ * R32-1: an indexed home with its common history sealed (non-genesis), saved as `base`; `homeB` is `base` plus archive
+ * B imported. `caseHome(name)` is a fresh copy of `base`. `importAheadOfIndex` imports with the final index update
+ * failing: the vault holds the new item and the lookup wrote its key, ahead of any index checkpoint.
+ */
+async function r32Fixture(t) {
+  const h = await redactionHome(t);
+  await sealOpenSegment(h);
+  const archive = (name, word) => mailArchive(h.dir, name, [message(5001, 'Owner extra', `Extra text ${word}.`)], 'Takeout/Mail/Extra.mbox');
+  const archA = await archive('extra-a.zip', WORDS_R32.a);
+  const archB = await archive('extra-b.zip', WORDS_R32.b);
+  const base = join(h.dir, 'base');
+  cpSync(h.home, base, { recursive: true });
+  const runIn = (home, argv, options = STDIN) => runInline(h.dir, [...argv, '--vault', home, '--passphrase-stdin'], options);
+  const json = async (home, argv) => {
+    const result = await runIn(home, [...argv, '--json']);
+    assert.equal(result.code, 0, `${argv.join(' ')}: ${result.stderr}`);
+    return JSON.parse(result.stdout);
+  };
+  const homeB = join(h.dir, 'home-b');
+  cpSync(base, homeB, { recursive: true });
+  assert.equal((await json(homeB, ['import', archB])).itemsAdded, 1);
+  const caseHome = (name, from = base) => {
+    const home = join(h.dir, name);
+    cpSync(from, home, { recursive: true });
+    return home;
+  };
+  const hits = async (home, word) => (await json(home, ['search', word])).results;
+  const importAheadOfIndex = async (home, archivePath) => {
+    const result = await runIn(home, ['import', archivePath], { ...STDIN, hooks: { failFinalIndexUpdate: true } });
+    assert.notEqual(result.code, 0, 'the final index update failed (TEST ONLY hook)');
+  };
+  const openSizes = home => readdirSync(join(home, 'vault', 'open')).map(name => [name, readFileSync(join(home, 'vault', 'open', name)).length]);
+  return { h, archA, archB, base, homeB, caseHome, json, hits, importAheadOfIndex, openSizes };
+}
+
+test('R32-1: a crash between the projection commit and the catalog commit never certifies the index for an equal-size other history', async t => {
+  const f = await r32Fixture(t);
+  const crashed = f.caseHome('crashed');
+  await f.importAheadOfIndex(crashed, f.archA);
+  const options = {
+    directory: join(crashed, 'index'), vaultDirectory: join(crashed, 'vault'), credential, projection: await loadProjection(),
+    afterProjectionCommit: () => { throw new Error('TEST ONLY crash after the projection commit'); },
+  };
+  assert.throws(() => updateIndex(options), /TEST ONLY crash after the projection commit/u);
+  assert.deepEqual(f.openSizes(crashed), f.openSizes(f.homeB), 'A and B end at the same sequence with the same stream sizes');
+  restoreHistoryUnder(crashed, f.homeB);
+
+  // Each operation starts from the crashed state with B restored, and behaves exactly as for B (after a rebuild).
+  const searched = f.caseHome('crashed-search', crashed);
+  assert.equal((await f.hits(searched, WORDS_R32.b)).length, 1, 'B\'s item is found');
+  assert.equal((await f.hits(searched, WORDS_R32.a)).length, 0, 'A\'s item is not: it is not in B');
+
+  const imported = f.caseHome('crashed-import', crashed);
+  const again = await f.json(imported, ['import', f.archB]);
+  assert.deepEqual([again.itemsAdded, again.itemsAlreadyPresent], [0, 1], 'B item is already present');
+  assert.equal((await f.json(imported, ['import', f.archA])).itemsAdded, 1, 'A\'s item is not in B: it is imported');
+
+  const redacted = f.caseHome('crashed-redact', crashed);
+  const seqB = (await f.hits(redacted, WORDS_R32.b))[0].eventSeq;
+  const out = await f.json(redacted, redactArgv([seqB]));
+  assert.deepEqual([out.redactions[0].hidden, out.redactions[0].removedFromIndex], [true, true]);
+  assert.equal((await f.hits(redacted, WORDS_R32.b)).length, 0);
+});
+
+test('R32-1: item keys an import wrote ahead of the index checkpoint never survive another history or an exact restore', async t => {
+  const f = await r32Fixture(t);
+  for (const [name, from] of [['ahead-other', f.homeB], ['ahead-exact', f.base]]) {
+    const home = f.caseHome(name);
+    await f.importAheadOfIndex(home, f.archA);
+    restoreHistoryUnder(home, from);
+    const added = await f.json(home, ['import', f.archA]);
+    assert.equal(added.itemsAdded, 1, `${name}: A's item is not in the restored history, so it is imported`);
+    assert.equal((await f.hits(home, WORDS_R32.a)).length, 1, `${name}: and found`);
+  }
+});
+
+test('R32-1: a restored shorter history is rebuilt instead of failing', async t => {
+  const f = await r32Fixture(t);
+  const home = f.caseHome('shorter');
+  assert.equal((await f.json(home, ['import', f.archA])).itemsAdded, 1);
+  assert.equal((await f.hits(home, WORDS_R32.a)).length, 1);
+  restoreHistoryUnder(home, f.base);
+  assert.equal((await f.hits(home, WORDS_R32.a)).length, 0, 'the item of the newer history is gone from the index');
+  assert.equal((await f.hits(home, WORDS.kept)).length, 1, 'the restored history is searchable');
+  assert.equal((await f.json(home, ['import', f.archA])).itemsAdded, 1, 'and its missing item imports again');
+});

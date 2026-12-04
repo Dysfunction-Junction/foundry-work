@@ -42,8 +42,8 @@ function withGeneration(vault, options, id, work) {
   }
 }
 
-const rows = db => db.prepare('SELECT item_key FROM item_keys ORDER BY item_key').all().map(row => row.item_key);
-const activeRows = (vault, options) => withGeneration(vault, options, catalog(options).active, rows);
+const rows = (db, table = 'item_keys') => db.prepare(`SELECT item_key FROM ${table} ORDER BY item_key`).all().map(row => row.item_key);
+const activeRows = (vault, options, table) => withGeneration(vault, options, catalog(options).active, db => rows(db, table));
 
 /** Every body.item_key of item.imported events the replay yields (live keys only). */
 function vaultItemKeys(vault) {
@@ -97,14 +97,16 @@ test('index-backed lookup: an import larger than one batch is recorded durably a
 
   const first = await withLookup(options, lookup => importMail(vault, zipPath, { itemKeys: lookup }));
   assert.equal(first.totalItemsImported, MESSAGES);
-  // The lookup wrote the keys straight into the open generation; they persist after close and
-  // equal the keys stored in the vault, before any index update has run.
+  // R32-1: the lookup wrote the keys into the open generation as PENDING (ahead of the index checkpoint); they
+  // persist after close and equal the keys stored in the vault, before any index update has run.
   const stored = vaultItemKeys(vault);
   assert.equal(stored.length, MESSAGES);
-  assert.deepEqual(activeRows(vault, options), stored);
+  assert.deepEqual(activeRows(vault, options, 'item_keys_pending'), stored);
+  assert.deepEqual(activeRows(vault, options), []);
 
   updateIndex(options);
-  assert.deepEqual(activeRows(vault, options), stored, 'the projection adds the same rows (INSERT OR IGNORE)');
+  assert.deepEqual(activeRows(vault, options), stored, 'the checkpoint projects the same rows from the vault');
+  assert.deepEqual(activeRows(vault, options, 'item_keys_pending'), [], 'and reconciles every pending row');
 
   // Second import: a reopened lookup knows every key, so nothing is added and the vault is never scanned.
   const reader = () => assert.fail('loadExistingItemKeys must not run when itemKeys is given');

@@ -1,13 +1,21 @@
 /**
- * Version 2 adds `item_keys`. Version 3 adds `erased` (R26-3). An index at an older version is replaced by a rebuild.
+ * Version 2 adds `item_keys`. Version 3 adds `erased` (R26-3). Version 4 adds `item_keys_pending` (R32-1). An index at
+ * an older version is replaced by a rebuild.
  */
-export const SCHEMA_VERSION = 3;
-export const OLDER_SCHEMA_VERSIONS: ReadonlySet<number> = new Set([1, 2]);
+export const SCHEMA_VERSION = 4;
+export const OLDER_SCHEMA_VERSIONS: ReadonlySet<number> = new Set([1, 2, 3]);
 
 export const SCHEMA_SQL = `
 -- Importer item keys from every item.imported event (body.item_key), including hidden items, for
 -- idempotent re-import. Events under destroyed collection keys reach the projection as skipped records.
 CREATE TABLE item_keys (
+  item_key TEXT PRIMARY KEY
+) WITHOUT ROWID;
+
+-- R32-1: item keys the importer's lookup wrote AHEAD of the index checkpoint (its events are durable in the vault, not
+-- yet projected). They count for the lookup only; the next incremental checkpoint, which proves the vault extends the
+-- indexed prefix and projects those events into item_keys, deletes every pending row (a key of another history dies).
+CREATE TABLE item_keys_pending (
   item_key TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 

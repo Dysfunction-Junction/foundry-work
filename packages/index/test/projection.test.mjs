@@ -136,7 +136,11 @@ test('two-pass rebuild equals real incremental batches across every table after 
   assert.notEqual(catalog(options).active, first);
   assert.equal(vault.unlock().keyring.keys.find(key => key.key_id === first).state, 'destroyed');
   const rebuilt = readGeneration(vault, options, db => canonical(db));
-  assert.deepEqual(rebuilt, canonical(incremental));
+  // R32-1: the store's generation also holds its indexed-vault record (the prefix its projection covers, written with
+  // the progress); the bare applyIncremental call above has no store and records none. Every projection row is equal.
+  const record = rebuilt.meta.filter(row => JSON.parse(row).key === 'indexed_vault');
+  assert.equal(record.length, 1, 'the published generation records the vault prefix it covers');
+  assert.deepEqual({ ...rebuilt, meta: rebuilt.meta.filter(row => !record.includes(row)) }, canonical(incremental));
   assert.equal(rebuilt.graph_edge_evidence.length, 1);
   assert.equal(rebuilt.graph_positions.length, 1);
   assert.equal(rebuilt.vectors.length, 0);
