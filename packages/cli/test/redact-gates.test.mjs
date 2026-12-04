@@ -843,8 +843,9 @@ test('R32-1: a crash between the projection commit and the catalog commit never 
   assert.deepEqual([again.itemsAdded, again.itemsAlreadyPresent], [0, 1], 'B item is already present');
   assert.equal((await f.json(imported, ['import', f.archA])).itemsAdded, 1, 'A\'s item is not in B: it is imported');
 
+  // R33-8: B's sequence comes from a copy of the B control, so `redact` is the first operation on the crashed fixture.
+  const seqB = (await f.hits(f.caseHome('control-b', f.homeB), WORDS_R32.b))[0].eventSeq;
   const redacted = f.caseHome('crashed-redact', crashed);
-  const seqB = (await f.hits(redacted, WORDS_R32.b))[0].eventSeq;
   const out = await f.json(redacted, redactArgv([seqB]));
   assert.deepEqual([out.redactions[0].hidden, out.redactions[0].removedFromIndex], [true, true]);
   assert.equal((await f.hits(redacted, WORDS_R32.b)).length, 0);
