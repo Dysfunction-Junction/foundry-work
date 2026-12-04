@@ -426,7 +426,7 @@ export class VaultWriter {
       format: 'foundry-segment/1', vault_id: this.#unlocked.keyring.vault_id, epoch: 1,
       segment: this.#position.segment + 1, prev_manifest_sha256: this.#position.hash,
       first_event_seq: scanned.first, last_event_seq: scanned.first === null ? null : scanned.last,
-      files: scanned.files, key_ids: [...scanned.keyIds].sort(),
+      files: scanned.files, key_ids: [...scanned.keyIds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
       closed_at: new Date().toISOString().replace(/\.\d{3}Z$/u, 'Z'), writer: this.#options.writer ?? 'foundry 0.1.0',
     };
     const { bytes, signature } = encodeManifest(manifest, this.#signingSeed);

@@ -1,7 +1,17 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import { blockCount, generateFixture } from './fixture.mjs';
+
+function resolvePowershell() {
+  for (const dir of ['C:\\Windows\\System32\\WindowsPowerShell\\v1.0', ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)]) {
+    const candidate = join(dir, 'powershell.exe');
+    if (existsSync(candidate)) return candidate;
+  }
+  return 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+}
 
 if (process.version !== 'v24.22.3' || process.arch !== 'x64' || !['win32', 'linux'].includes(process.platform)) {
   throw new Error('This benchmark requires Node 24.22.3 on Windows x64 or Linux x64');
@@ -16,7 +26,7 @@ function outsidePeakKiB(pid) {
     const status = readFileSync(`/proc/${pid}/status`, 'utf8');
     return Number(/^VmHWM:\s+(\d+) kB$/m.exec(status)?.[1]);
   }
-  const result = spawnSync('powershell.exe', [
+  const result = spawnSync(resolvePowershell(), [
     '-NoProfile', '-NonInteractive', '-Command',
     `$ErrorActionPreference = 'Stop'; (Get-Process -Id ${pid}).PeakWorkingSet64`,
   ], { encoding: 'utf8', timeout: 15000, windowsHide: true });
@@ -77,10 +87,8 @@ function validate(row) {
   if (!valid[row.operation] || !(row.innerKiB > 0)) throw new Error(`Invalid ${row.operation} result`);
 }
 
-const temp = process.platform === 'win32' ? process.env.TEMP : process.env.TMPDIR || '/tmp';
-const absolute = process.platform === 'win32' ? /^[a-z]:[\\/]|^[\\/]{2}/i : /^\//;
-if (!temp || !absolute.test(temp)) throw new Error('Set TEMP or TMPDIR to an absolute temporary directory');
-const root = mkdtempSync(`${temp}/facts-z1-`);
+const temp = tmpdir();
+const root = mkdtempSync(join(temp, 'facts-z1-'));
 try {
   const base = `${root}/base`;
   mkdirSync(base);

@@ -94,8 +94,10 @@ with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
 
 export function measurePeakRss(script, command, cwd, input) {
   const options = { encoding: 'utf8', input, timeout: TIMEOUT_MS + 15_000, windowsHide: true };
+  const psBin = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+  const pyBin = '/usr/bin/python3';
   const measured = process.platform === 'win32'
-    ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windows], {
+    ? spawnSync(psBin, ['-NoProfile', '-NonInteractive', '-Command', windows], {
       ...options, env: {
         ...process.env,
         FOUNDRY_RSS_NODE: process.execPath,
@@ -105,7 +107,7 @@ export function measurePeakRss(script, command, cwd, input) {
         FOUNDRY_RSS_TIMEOUT: String(TIMEOUT_MS),
       },
     })
-    : spawnSync('python3', ['-c', posix, process.execPath, script, command, cwd, String(TIMEOUT_MS)], options);
+    : spawnSync(pyBin, ['-c', posix, process.execPath, script, command, cwd, String(TIMEOUT_MS)], options);
   assert.ifError(measured.error);
   assert.equal(measured.status, 0, measured.stderr);
   const result = JSON.parse(measured.stdout);

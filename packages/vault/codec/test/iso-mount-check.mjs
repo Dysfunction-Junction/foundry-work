@@ -69,7 +69,8 @@ if (command === 'make') {
     }
   };
   list([]);
-  assert.deepEqual(found.sort(), wanted.sort(), 'the primary-tree inventory');
+  const byCodeUnits = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  assert.deepEqual(found.sort(byCodeUnits), wanted.sort(byCodeUnits), 'the primary-tree inventory');
   assert.ok(checked >= 10, `checked ${checked} primary-tree files`);
   process.stdout.write(`primary tree: ${checked} file(s) match the source\n`);
 } else {

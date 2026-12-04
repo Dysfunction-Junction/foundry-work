@@ -11,7 +11,7 @@ registerHooks({
 });
 
 const P3 = /\/dist\/(second-copy-index|second-copy|iso9660|schedule|qr|anchor)\.js$/u;
-const p3Loaded = () => [...new Set(loaded.filter(url => P3.test(url)).map(url => url.slice(url.lastIndexOf('/') + 1)))].sort();
+const p3Loaded = () => [...new Set(loaded.filter(url => P3.test(url)).map(url => url.slice(url.lastIndexOf('/') + 1)))].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
 const { mkdtempSync, rmSync } = await import('node:fs');
 const { tmpdir } = await import('node:os');

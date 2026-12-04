@@ -124,7 +124,7 @@ export function streamOrdinal(name: string): number {
 
 export function checkManifestRecords(manifest: Manifest, keyIds: Set<string>, first: number | null, last: number): void {
   check(manifest.first_event_seq === first && (first === null || manifest.last_event_seq === last), 'SEQUENCE');
-  check(manifest.key_ids.join() === [...keyIds].sort().join(), 'KEY');
+  check(manifest.key_ids.join() === [...keyIds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join(), 'KEY');
 }
 
 export function verifySegment(

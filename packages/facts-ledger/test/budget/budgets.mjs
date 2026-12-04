@@ -49,7 +49,7 @@ function outsidePeakKiB(pid) {
   }
   if (process.platform === 'win32') {
     const r = spawnSync(
-      'powershell.exe',
+      'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'; (Get-Process -Id ${pid}).PeakWorkingSet64`],
       { encoding: 'utf8', timeout: 30000, windowsHide: true },
     );
@@ -117,8 +117,9 @@ function buildRealisticFixture(root, work) {
   for (let c = 0; c < COMPONENTS; c++) {
     writeFileSync(join(repoDir, 'fixtures', `component-${c}.txt`), Buffer.from(`Reference signal is stable.\nComponent ${c}.\n`));
   }
+  const gitBin = process.platform === 'win32' ? 'C:\\Program Files\\Git\\cmd\\git.exe' : '/usr/bin/git';
   const git = (args) => {
-    const r = spawnSync('git', ['-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false', '-c', 'user.name=Budget Fixture', '-c', `user.email=${FIXTURE_EMAIL}`, ...args], { cwd: repoDir, encoding: 'utf8', windowsHide: true });
+    const r = spawnSync(gitBin, ['-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false', '-c', 'user.name=Budget Fixture', '-c', `user.email=${FIXTURE_EMAIL}`, ...args], { cwd: repoDir, encoding: 'utf8', windowsHide: true });
     if (r.status !== 0) throw new Error(`git ${args[0]} failed: ${r.stderr}`);
     return r.stdout;
   };
@@ -238,7 +239,7 @@ try {
   delete env.FACTS_LEDGER_GIT;
   let gitLog;
   if (process.platform === 'linux') {
-    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    const realGit = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
     const wrapper = join(root, 'git-peak.py');
     copyFileSync(join(here, 'git-peak.py'), wrapper);
     chmodSync(wrapper, 0o755);

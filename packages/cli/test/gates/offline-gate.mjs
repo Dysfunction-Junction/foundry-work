@@ -102,13 +102,14 @@ try {
 
   // 4. Mandatory Linux OS-level strace check (init, import, search + negative control).
   if (process.platform === 'linux') {
-    const straceVer = spawnSync('strace', ['-V'], { encoding: 'utf8' });
+    const straceBin = existsSync('/usr/bin/strace') ? '/usr/bin/strace' : existsSync('/bin/strace') ? '/bin/strace' : 'strace';
+    const straceVer = spawnSync(straceBin, ['-V'], { encoding: 'utf8' });
     assert.equal(straceVer.status, 0, 'strace is required on Linux for the offline gate');
 
     // Negative control: prove strace + findInetLines detects an AF_INET socket call.
     const negTrace = join(root, 'strace-neg.log');
     const negRun = spawnSync(
-      'strace',
+      straceBin,
       [
         '-f', '-e', 'trace=socket,connect,sendto,sendmsg', '-o', negTrace,
         process.execPath, '--input-type=module', '-e',
@@ -128,7 +129,7 @@ try {
     ]) {
       const tracePath = join(root, `strace-${step}.log`);
       const traced = spawnSync(
-        'strace',
+        straceBin,
         ['-f', '-e', 'trace=socket,connect,sendto,sendmsg', '-o', tracePath, process.execPath, BIN, ...cliArgs],
         { encoding: 'utf8', input: PASSPHRASE + '\n', env: cleanChildEnv(), timeout: 180_000 },
       );

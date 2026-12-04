@@ -141,7 +141,7 @@ export function commitExists(repoDir: string, commit: string): boolean {
 export function batchCheck(repoDir: string, specs: readonly string[]): ({ id: string; type: string } | null)[] {
   if (specs.length === 0) return [];
   for (const spec of specs) {
-    if (/[\r\n\u0000]/.test(spec)) throw new Error('Invalid object spec');
+    if (spec.includes('\0') || /[\r\n]/.test(spec)) throw new Error('Invalid object spec');
   }
   const r = runGit(repoDir, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], specs.map((s) => `${s}\n`).join(''));
   if (r.exitCode !== 0) throw new Error('git cat-file --batch-check failed');
@@ -251,7 +251,7 @@ const TEMPLATES: Readonly<Record<string, TemplateSpec>> = Object.freeze({
 });
 
 export function templateNames(): readonly string[] {
-  return Object.keys(TEMPLATES).sort();
+  return Object.keys(TEMPLATES).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 /** Validate a template name and its typed arguments; returns the spec. */

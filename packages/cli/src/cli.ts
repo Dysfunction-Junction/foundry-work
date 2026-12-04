@@ -217,7 +217,7 @@ function checkHome(run: Run, home: string): void {
   refuseLinkedFolders(home);
   if (run.command === 'init') {
     if (!existsSync(home)) return;
-    const names = readdirSync(home).sort();
+    const names = readdirSync(home).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     // init never deletes a folder: any `.init-*` folder is refused. Only quote a generated hex staging folder whose
     // ownership marker is a regular file with exact content; any other `.init-*` folder gets fixed text so a secret
     // in a directory name (even a 16-hex one) is never echoed.

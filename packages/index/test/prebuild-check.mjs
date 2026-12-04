@@ -22,7 +22,7 @@ process.dlopen = function (module, path, ...args) {
 using dir = mkdtempDisposableSync(join(tmpdir(), 'foundry-v4-binary-'));
 const db = openSqlDriver(join(dir.path, 'probe.sqlite'), { key: Buffer.alloc(32, 44), create: true });
 try {
-  assert.ok(loaded.map(toNamespacedPath).includes(toNamespacedPath(expected)), 'The installed prebuild must be the binary actually loaded.');
+  assert.ok(loaded.some((p) => toNamespacedPath(p) === toNamespacedPath(expected)), 'The installed prebuild must be the binary actually loaded.');
   console.log(JSON.stringify({ runtime: process.version, prebuild: `${process.platform}-${process.arch}`,
     addon: '13.2.0', ...db.prepare('SELECT sqlite_version() AS sqlite, sqlite3mc_version() AS cipher').get() }));
 } finally {

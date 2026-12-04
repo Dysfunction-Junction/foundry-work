@@ -210,14 +210,14 @@ export interface PromptIo {
  * and rejects the prompt with `INTERRUPTED`, all synchronously. The cancel never throws: a terminal restore that
  * fails is ignored.
  */
-export function promptHidden(label: string, io: PromptIo = { input: process.stdin, output: process.stderr },
+export function promptHidden(label: string, io?: PromptIo,
   track?: (pending: Cancellable) => void): Promise<Buffer> {
-  const { input, output } = io;
+  const { input, output, observe } = io ?? { input: process.stdin, output: process.stderr };
   if (!input.isTTY || typeof input.setRawMode !== 'function') {
     return Promise.reject(usage('no terminal for a prompt; use --passphrase-stdin or --recovery-key-stdin'));
   }
   const editor = new LineEditor();
-  io.observe?.('editor', editor.view());
+  observe?.('editor', editor.view());
   output.write(label);
   // The raw-mode state before this prompt; the prompt puts it back (not blindly `false`).
   const wasRaw = input.isRaw === true;

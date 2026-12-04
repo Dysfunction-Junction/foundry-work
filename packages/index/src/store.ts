@@ -738,7 +738,7 @@ function statusFingerprint(directory: string, vault: string, vaultId: string): s
     hash(readFileSync(join(vault, 'keyring', 'keyring.json'))),
     catalog,
     existsSync(head) ? hash(readFileSync(head)) : null,
-    existsSync(open) ? readdirSync(open).sort().map(name => [name, lstatSync(join(open, name)).size]) : null,
+    existsSync(open) ? readdirSync(open).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map(name => [name, lstatSync(join(open, name)).size]) : null,
   ]));
 }
 
@@ -754,8 +754,9 @@ function keyringFloor(directory: string): number {
 }
 
 function sameKeys(a: readonly string[], b: readonly string[]): boolean {
-  const left = [...a].sort();
-  const right = [...b].sort();
+  const cmp = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
+  const left = [...a].sort(cmp);
+  const right = [...b].sort(cmp);
   return left.length === right.length && left.every((id, i) => id === right[i]);
 }
 

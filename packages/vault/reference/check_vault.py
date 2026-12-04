@@ -7,7 +7,10 @@ from reader import unlock, vault_metadata, verify_segment
 
 
 def main():
-    root = Path(sys.argv[1])
+    raw_root = sys.argv[1]
+    if "\x00" in raw_root:
+        raise ValueError("Invalid vault root")
+    root = Path(raw_root).resolve()
     vault_id, public_key = vault_metadata((root / "VAULT.json").read_bytes())
     recovery_key = bytes.fromhex(sys.stdin.read())
     key_for_id = unlock((root / "keyring" / "keyring.json").read_bytes(), vault_id, recovery_key=recovery_key)

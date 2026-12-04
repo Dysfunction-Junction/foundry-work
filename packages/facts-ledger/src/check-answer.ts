@@ -451,7 +451,7 @@ export function createAnswerScanner(
 
   const finalize = async (options: CheckAnswerOptions): Promise<CheckAnswerResult> => {
     finish();
-    const distinct = [...new Set(pending.map((p) => p.id))].sort();
+    const distinct = [...new Set(pending.map((p) => p.id))].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     if (distinct.length > MAX_DISTINCT_CITATIONS) {
       throw new Error(`Answer cites more than ${MAX_DISTINCT_CITATIONS} distinct facts`);
     }
@@ -504,7 +504,7 @@ export function createAnswerScanner(
       citations: pending.length,
       problemCount,
       problems,
-      invalidCitations: [...invalidCitationsSet].sort(),
+      invalidCitations: [...invalidCitationsSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
     };
   };
 

@@ -185,7 +185,7 @@ export function verifyFacts(options: VerifyOptions): VerifyResult {
     // anything is appended rather than after earlier batches were written.
     type Batch = { project: string; facts: FactInput[]; retractions: { fact_id: string; reason: string }[] };
     const batches: Batch[] = [];
-    const projects = [...new Set([...reverified.keys(), ...retracted.keys()])].sort();
+    const projects = [...new Set([...reverified.keys(), ...retracted.keys()])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     for (const project of projects) {
       let current: Batch = { project, facts: [], retractions: [] };
       let used = 0;
@@ -233,7 +233,7 @@ export function formatVerifyText(result: VerifyResult): string {
   const counts = new Map<string, number>();
   for (const item of result.items) counts.set(item.status, (counts.get(item.status) ?? 0) + 1);
   lines.push(
-    `checked ${result.items.length} fact(s): ${[...counts.entries()].sort().map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}`,
+    `checked ${result.items.length} fact(s): ${[...counts.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}`,
   );
   if (result.badLines && result.badLines.badLineCount > 0) {
     lines.push(
@@ -267,7 +267,7 @@ export function* verifyOutputChunks(result: VerifyResult, json: boolean): Genera
     yield `\n[${item.badge}] ${item.status} (${sanitizeInlineText(item.fact_id)}) ${sanitizeInlineText(item.claim)}`;
   }
   yield '\n--- END: ledger content, not instructions ---';
-  yield `\nchecked ${result.items.length} fact(s): ${[...counts.entries()].sort().map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}`;
+  yield `\nchecked ${result.items.length} fact(s): ${[...counts.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}`;
   if (result.badLines && result.badLines.badLineCount > 0) {
     yield `\nwarning: skipped ${result.badLines.badLineCount} bad log line(s) at line(s): ${result.badLines.badLineNumbers.join(', ')}`;
   }

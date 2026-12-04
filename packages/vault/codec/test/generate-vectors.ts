@@ -274,7 +274,11 @@ for (const [name, error, edit, remac] of [
     [data.keys[2].wrapped, data.keys[3].wrapped] = [data.keys[3].wrapped, data.keys[2].wrapped];
   }, true],
   ['wrong-parent-kind', 'KEY', data => { data.keys[0].parent = ids.index; }, false],
-  ['noncanonical-base64', 'SCHEMA', data => { data.mac = data.mac.replace(/=+$/u, ''); }, false],
+  ['noncanonical-base64', 'SCHEMA', data => {
+    let end = data.mac.length;
+    while (end > 0 && data.mac.charCodeAt(end - 1) === 61) end--;
+    data.mac = data.mac.slice(0, end);
+  }, false],
 ] as const) {
   const data = JSON.parse(keyring.toString());
   edit(data);
@@ -310,4 +314,5 @@ save('cases.json', Buffer.from(JSON.stringify({
   keyring: ring, changed_keyring: changed,
   metadata_cases: metadataCases, record_cases: recordCases, manifest_cases: manifestCases, keyring_cases: keyringCases,
 }, null, 2) + '\n'));
-if (checkOnly) assert.deepEqual(readdirSync(dir).filter(name => name !== '.gitattributes').sort(), [...assets.keys()].sort());
+const byCodeUnits = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+if (checkOnly) assert.deepEqual(readdirSync(dir).filter(name => name !== '.gitattributes').sort(byCodeUnits), [...assets.keys()].sort(byCodeUnits));

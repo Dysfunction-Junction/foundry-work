@@ -181,7 +181,7 @@ function linuxMagic(): ReadonlyMap<number, string> {
 }
 
 function unescapeMount(value: string): string {
-  return value.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+  return value.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 }
 
 /** The fstype of the longest mount point that holds `path`, from `/proc/self/mountinfo`. */
@@ -1431,16 +1431,17 @@ export function copyInitRefusal(workingVault: string, target: string, options: R
   workingVault = resolve(workingVault);
   target = resolve(target);
   const { expected, refusal, checkpoint, ...inspect } = options;
-  if (!samePresence(target, expected.present)) return refusal;
-  writeProtected(() => {
-    const lock = lockExistingTarget(target);
-    try {
-      checkpoint?.('refusal-after-lock');
-      lockedInspection(workingVault, target, inspect, expected);
-    } finally {
-      lock.close();
-    }
-  });
+  if (samePresence(target, expected.present)) {
+    writeProtected(() => {
+      const lock = lockExistingTarget(target);
+      try {
+        checkpoint?.('refusal-after-lock');
+        lockedInspection(workingVault, target, inspect, expected);
+      } finally {
+        lock.close();
+      }
+    });
+  }
   return refusal;
 }
 
@@ -2408,7 +2409,7 @@ export function openSecondCopySession(workingVault: string, target: string, opti
           checkManifestLink(manifest, meta.vault_id, position);
           const names = streamNames(source, [MANIFEST, SIGNATURE]);
           check(names.length === manifest.files.length
-            && [...names].sort().every((entry, index) => entry === manifest.files[index]!.name), 'INVENTORY');
+            && [...names].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).every((entry, index) => entry === manifest.files[index]!.name), 'INVENTORY');
           files = manifest.files;
           next = { segment, hash: sha256(bytes), lastEventSequence: manifest.last_event_seq ?? position.lastEventSequence };
         } catch (error) {
@@ -2460,7 +2461,7 @@ export function openSecondCopySession(workingVault: string, target: string, opti
           checkManifestLink(manifest, meta.vault_id, derived);
           const names = streamNames(folder, [MANIFEST, SIGNATURE]);
           check(names.length === manifest.files.length
-            && [...names].sort().every((entry, index) => entry === manifest.files[index]!.name), 'INVENTORY');
+            && [...names].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).every((entry, index) => entry === manifest.files[index]!.name), 'INVENTORY');
           const scanned = scanStreams(folder, names, derived.lastEventSequence, scanner, undefined, manifest.files);
           checkManifestRecords(manifest, scanned.keyIds, scanned.first, scanned.last);
           derived = { segment, hash: sha256(bytes), lastEventSequence: scanned.last };

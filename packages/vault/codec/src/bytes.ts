@@ -21,12 +21,14 @@ export function check(condition: unknown, code: ErrorCode = 'SCHEMA'): asserts c
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
+const byCodeUnits = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
 export function canonical(value: Json): string {
   if (typeof value === 'number') check(Number.isSafeInteger(value));
   if (typeof value === 'string') check(value.isWellFormed());
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
-  return '{' + Object.keys(value).sort().map(key => canonical(key) + ':' + canonical(value[key])).join(',') + '}';
+  return '{' + Object.keys(value).sort(byCodeUnits).map(key => canonical(key) + ':' + canonical(value[key])).join(',') + '}';
 }
 
 export function parseCanonical(raw: Buffer): Json {
@@ -43,7 +45,7 @@ export function parseCanonical(raw: Buffer): Json {
 
 export function object(value: unknown, fields: string): asserts value is Record<string, Json> {
   check(value !== null && typeof value === 'object' && !Array.isArray(value));
-  check(Object.keys(value).sort().join(' ') === fields.split(' ').sort().join(' ')
+  check(Object.keys(value).sort(byCodeUnits).join(' ') === fields.split(' ').sort(byCodeUnits).join(' ')
     && fields.split(' ').every(field => Object.hasOwn(value, field)));
 }
 

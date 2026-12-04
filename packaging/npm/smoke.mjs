@@ -4,25 +4,36 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 // The generator comes from the checkout (the workspace link), never from the installed tester package.
 import { writeMultiPartTakeoutFolder } from 'importers/fixtures';
 
+function resolveTar() {
+  const exe = process.platform === 'win32' ? 'tar.exe' : 'tar';
+  const fixed = process.platform === 'win32' ? ['C:\\Windows\\System32'] : ['/usr/bin', '/bin', '/usr/local/bin'];
+  for (const dir of [...fixed, ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)]) {
+    const candidate = join(dir, exe);
+    if (existsSync(candidate)) return candidate;
+  }
+  return exe;
+}
+
+const byCodeUnits = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 // Usage: node packaging/npm/smoke.mjs PACKED_TGZ VERIFIED_BINARIES DRY_RUN_PACK_JSON
 const [tgzPath, binaryDir, packJson] = process.argv.slice(2);
 const tgz = resolve(tgzPath);
 const packed = JSON.parse(readFileSync(packJson, 'utf8'))[0];
 const expected = readFileSync('packaging/npm/allowlist.txt', 'utf8').trim().split(/\r?\n/);
-assert.deepEqual(packed.files.map(f => f.path).sort(), expected.sort());
+assert.deepEqual(packed.files.map(f => f.path).sort(byCodeUnits), [...expected].sort(byCodeUnits));
 // The real archive holds exactly the allowlisted files. tar gets the bare file name from the archive's folder: GNU
 // tar would read a `D:` path prefix as a remote host name.
-const listing = spawnSync('tar', ['-tzf', basename(tgz)], { cwd: dirname(tgz), encoding: 'utf8' });
+const listing = spawnSync(resolveTar(), ['-tzf', basename(tgz)], { cwd: dirname(tgz), encoding: 'utf8' });
 assert.ifError(listing.error);
 assert.equal(listing.status, 0, listing.stderr);
 const entries = listing.stdout.split(/\r?\n/).filter(Boolean);
 assert(entries.every(entry => entry.startsWith('package/')), 'Every archive entry is under package/');
-assert.deepEqual(entries.map(entry => entry.slice('package/'.length)).sort(), expected.sort());
+assert.deepEqual(entries.map(entry => entry.slice('package/'.length)).sort(byCodeUnits), [...expected].sort(byCodeUnits));
 const consumer = mkdtempSync(join(tmpdir(), 'foundry-v8-consumer-'));
 writeFileSync(join(consumer, 'package.json'), '{"name":"v8-consumer","version":"1.0.0","private":true}');
 // An empty npm cache of this run only: nothing can come from an earlier download.

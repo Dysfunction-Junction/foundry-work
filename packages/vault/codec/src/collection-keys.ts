@@ -290,7 +290,7 @@ export function erasureKeyIds(unlocked: UnlockedKeyring, target: ErasureTarget, 
     const recorded = recordedKeyId === undefined ? undefined : entries.find(entry => entry.key_id === recordedKeyId);
     if (recorded !== undefined && target.collection === undefined && recorded.kind === 'profile') {
       return [recorded.key_id, ...entries.filter(entry => entry.kind === 'collection' && entry.parent === recorded.key_id)
-        .map(entry => entry.key_id)].sort();
+        .map(entry => entry.key_id)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     }
     if (recorded !== undefined && target.collection !== undefined && recorded.kind === 'collection') return [recorded.key_id];
     if (entries.some(entry => entry.kind === 'profile' && entry.state === 'destroyed')) return [];
@@ -299,7 +299,7 @@ export function erasureKeyIds(unlocked: UnlockedKeyring, target: ErasureTarget, 
   const profileKeyId = matches[0]!.key_id;
   if (target.collection === undefined) {
     return [profileKeyId, ...entries.filter(entry => entry.kind === 'collection' && entry.parent === profileKeyId)
-      .map(entry => entry.key_id)].sort();
+      .map(entry => entry.key_id)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }
   const nk = vaultKey(masterKey, keyring.vault_id, ID_LABEL);
   let id: string;

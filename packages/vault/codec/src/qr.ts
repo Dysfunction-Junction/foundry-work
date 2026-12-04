@@ -237,7 +237,8 @@ class QrSymbol {
 
   drawCodewords(data: readonly number[]): void {
     let i = 0;
-    for (let right = this.size - 1; right >= 1; right -= 2) {
+    let right = this.size - 1;
+    while (right >= 1) {
       if (right === 6) right = 5;
       for (let vertical = 0; vertical < this.size; vertical++) {
         for (let j = 0; j < 2; j++) {
@@ -250,6 +251,7 @@ class QrSymbol {
           }
         }
       }
+      right -= 2;
     }
     check(i === data.length * 8, 'LENGTH');
   }

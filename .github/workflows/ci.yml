@@ -139,7 +139,7 @@ jobs:
 
       - name: Build SQLCipher native addon from source
         working-directory: benchmarks/v0/node_modules/better-sqlite3-multiple-ciphers
-        run: npx --yes node-gyp@13.1.0 rebuild --release --force_build=1
+        run: npx --ignore-scripts --yes node-gyp@13.1.0 rebuild --release --force_build=1
 
       - name: Run V-0 measurements
         env:

@@ -1,8 +1,19 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { cpus, tmpdir, totalmem } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+function resolveSystemBin(name) {
+  const fixed = process.platform === 'win32'
+    ? ['C:\\Windows\\System32\\WindowsPowerShell\\v1.0', 'C:\\Windows\\System32']
+    : ['/usr/local/bin', '/usr/bin', '/bin'];
+  for (const dir of [...fixed, ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)]) {
+    const candidate = join(dir, name);
+    if (existsSync(candidate)) return candidate;
+  }
+  return name;
+}
 
 const PINNED_NODE_VERSION = '24.22.3';
 if (process.versions.node !== PINNED_NODE_VERSION) {
@@ -17,7 +28,7 @@ const CHILD_TIMEOUT_MS = 120_000;
 function getGlibcVersion() {
   if (process.platform !== 'linux') return null;
   try {
-    const out = spawnSync('ldd', ['--version'], { encoding: 'utf8' });
+    const out = spawnSync(resolveSystemBin('ldd'), ['--version'], { encoding: 'utf8' });
     const first = (out.stdout || out.stderr || '').split(/\r?\n/)[0]?.trim();
     return first || null;
   } catch {
@@ -95,7 +106,7 @@ if (-not $ok -or $peakBytes -eq 0) {
   externalPeakBytes = $peakBytes
 } | ConvertTo-Json -Compress
 `;
-  const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+  const res = spawnSync(resolveSystemBin('powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', psScript], {
     encoding: 'utf8',
     timeout: CHILD_TIMEOUT_MS + 15_000,
     env: {
@@ -158,7 +169,7 @@ print(json.dumps({
 }))
 `;
   const res = spawnSync(
-    'python3',
+    resolveSystemBin('python3'),
     ['-c', pyCode, nodeBin, scriptPath, dir, String(CHILD_TIMEOUT_MS), stdoutPath, stderrPath],
     { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS + 15_000 },
   );

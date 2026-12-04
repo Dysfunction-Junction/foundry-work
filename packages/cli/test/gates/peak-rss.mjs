@@ -2,9 +2,21 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, readdirSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+
+function resolveBin(name) {
+  const exe = process.platform === 'win32' && !name.endsWith('.exe') ? `${name}.exe` : name;
+  const fixed = process.platform === 'win32'
+    ? ['C:\\Windows\\System32\\WindowsPowerShell\\v1.0', 'C:\\Windows\\System32']
+    : ['/usr/local/bin', '/usr/bin', '/bin'];
+  for (const dir of [...fixed, ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)]) {
+    const candidate = join(dir, exe);
+    if (existsSync(candidate)) return candidate;
+  }
+  return exe;
+}
 
 export const BIN = fileURLToPath(new URL('../../bin/foundry.mjs', import.meta.url));
 const DEFAULT_TIMEOUT_MS = 600_000;
@@ -139,7 +151,24 @@ with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
 function quoteWinArg(arg) {
   const s = String(arg);
   if (s.length > 0 && !/[\s"]/u.test(s)) return s;
-  return `"${s.replace(/(\\*)"/gu, '$1$1\\"').replace(/(\\+)$/gu, '$1$1')}"`;
+  let out = '"';
+  let bs = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') {
+      bs++;
+    } else if (ch === '"') {
+      out += '\\'.repeat(bs * 2 + 1) + '"';
+      bs = 0;
+    } else {
+      if (bs > 0) {
+        out += '\\'.repeat(bs);
+        bs = 0;
+      }
+      out += ch;
+    }
+  }
+  return `${out}${'\\'.repeat(bs * 2)}"`;
 }
 
 /**
@@ -160,8 +189,8 @@ export function measureCliPeakRss(argv, { cwd = process.cwd(), stdin = '', env =
   const options = { encoding: 'utf8', input: stdin, timeout: timeoutMs + 30_000, windowsHide: true, env: wrapperEnv };
   const started = Date.now();
   const measured = process.platform === 'win32'
-    ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsScript], options)
-    : spawnSync('python3', ['-c', posixScript], options);
+    ? spawnSync(resolveBin('powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', windowsScript], options)
+    : spawnSync(resolveBin('python3'), ['-c', posixScript], options);
   const wallMs = Date.now() - started;
   assert.ifError(measured.error);
   assert.equal(measured.status, 0, `peak-RSS wrapper failed: ${measured.stderr}`);

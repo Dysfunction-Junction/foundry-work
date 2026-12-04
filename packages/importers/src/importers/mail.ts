@@ -666,7 +666,9 @@ function stripHtmlTags(html: string): string {
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
-    .replace(/[ \t]+\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -732,10 +734,26 @@ export interface ParsedEmailAddress {
   address: string;
 }
 
+function splitUnquotedCommas(input: string): string[] {
+  const out: string[] = [];
+  let inQuotes = false;
+  let start = 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '"') inQuotes = !inQuotes;
+    else if (ch === ',' && !inQuotes) {
+      out.push(input.slice(start, i));
+      start = i + 1;
+    }
+  }
+  out.push(input.slice(start));
+  return out;
+}
+
 export function parseAddressList(raw: string | undefined): ParsedEmailAddress[] {
   if (!raw) return [];
   const results: ParsedEmailAddress[] = [];
-  const parts = raw.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/);
+  const parts = splitUnquotedCommas(raw);
   for (const part of parts) {
     const trimmed = decodeRfc2047(part.trim());
     if (!trimmed) continue;

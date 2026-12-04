@@ -294,7 +294,7 @@ export function scanSealed(
     checkManifestLink(manifest, vault.vault_id, position);
     const names = streamNames(path, [MANIFEST, SIGNATURE]);
     check(names.length === manifest.files.length
-      && [...names].sort().every((name, index) => name === manifest.files[index].name), 'INVENTORY');
+      && [...names].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).every((name, index) => name === manifest.files[index].name), 'INVENTORY');
     const result = scanStreams(path, names, position.lastEventSequence, scanner, unlocked, manifest.files,
       inspect && ((name, record) => inspect(number, name, record)), undefined,
       prefixes && { segment: number, prefixes });

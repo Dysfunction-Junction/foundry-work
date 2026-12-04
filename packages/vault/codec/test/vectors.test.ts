@@ -13,7 +13,7 @@ function asset(name: string): Buffer {
 }
 const suite = JSON.parse(asset('cases.json').toString());
 const metadata = decodeVaultMetadata(asset('VAULT.json'));
-assert.deepEqual(metadata, suite.metadata);
+assert.deepStrictEqual(metadata, suite.metadata);
 const vaultId = metadata.vault_id;
 const publicKey = Buffer.from(metadata.signing_public_key, 'base64');
 const unlocked = decodeKeyring(asset(suite.keyring), { passphrase: suite.passphrase }, vaultId);

@@ -260,7 +260,7 @@ function volumeDescriptor(
   textField(sector, 776, 37, '', tree);
   const date = volumeDate(now);
   sector.set(date, 813);
-  sector.set(date, 830);
+  sector.set(Uint8Array.from(date), 830);
   sector.set(unusedDate(), 847);
   sector.set(unusedDate(), 864);
   sector[881] = 1;
