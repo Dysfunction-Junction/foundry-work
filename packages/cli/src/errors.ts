@@ -49,6 +49,8 @@ const INDEX_MESSAGES: Readonly<Record<string, string>> = {
   EXTENSION: 'the index engine lacks a required extension',
   PLAIN_POLICY: 'an unencrypted index is not allowed here',
   PROJECTION: 'the index cannot be brought up to date; run `foundry index rebuild`',
+  // R34-1: fixed text; a rebuild would meet the same refusal, so it never suggests one.
+  KEYRING_OLDER: 'the vault keyring is older than the one this index last saw (a restored backup?); restore your current keyring and try again',
 };
 
 const ARCHIVE_MESSAGES: Readonly<Record<string, string>> = {

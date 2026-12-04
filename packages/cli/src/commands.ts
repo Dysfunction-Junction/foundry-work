@@ -244,6 +244,19 @@ async function indexOptions(ctx: Context, session: UnlockSession): Promise<Index
   };
 }
 
+/**
+ * R34-1 (A-49): refuse an OLDER keyring (a restored backup) FIRST, at the start of every command that writes (search,
+ * import, redact, erase, index rebuild), before any vault, keyring or catalog write. Every other command that can
+ * publish the keyring (profile add, consent record, collection prompt-policy, vault copy init, vault seal and session,
+ * vault reset-passphrase) refuses too: each publish raises the version by one, so otherwise a few of them could lift an
+ * older keyring to the floor and around the refusal. Read-only. The index writer paths
+ * repeat the same check; status commands do not throw (they report the step as not done).
+ */
+async function refuseOlderKeyring(ctx: Context, session: UnlockSession): Promise<void> {
+  const { assertKeyringNotOlder } = await import('foundry-index');
+  assertKeyringNotOlder({ directory: ctx.paths.index, vaultDirectory: ctx.paths.vault, credential: { session } });
+}
+
 /** Run `work` with one session that is disposed in `finally`. */
 async function keyed<T>(ctx: Context, work: (session: UnlockSession, id: string) => Promise<T>): Promise<T> {
   const id = await vaultId(ctx);
@@ -375,6 +388,7 @@ async function verify(ctx: Context): Promise<void> {
 
 async function rebuild(ctx: Context): Promise<void> {
   await keyed(ctx, async session => {
+    await refuseOlderKeyring(ctx, session);
     const options = await indexOptions(ctx, session);
     const { rebuildIndex } = await import('foundry-index');
     stall(ctx.hooks);
@@ -387,6 +401,7 @@ async function rebuild(ctx: Context): Promise<void> {
 async function search(ctx: Context): Promise<void> {
   const query = ctx.request.query ?? '';
   await keyed(ctx, async session => {
+    await refuseOlderKeyring(ctx, session);
     const options = await indexOptions(ctx, session);
     const { searchIndex, updateIndex } = await import('foundry-index');
     stall(ctx.hooks);
@@ -414,7 +429,15 @@ async function resetPassphraseCommand(ctx: Context): Promise<void> {
   const passphrase = requireNewPassphrase(ctx);
   const recovery = text(ctx.request.secrets.recoveryKey, 'recovery key');
   const id = await vaultId(ctx);
-  const { resetPassphrase } = await import('vault');
+  const { decodeRecoveryKey, resetPassphrase } = await import('vault');
+  // R34-1: a passphrase reset publishes the keyring (next version), so an older keyring is refused first here too.
+  const { assertKeyringNotOlder } = await import('foundry-index');
+  const recoveryKey = decodeRecoveryKey(recovery);
+  try {
+    assertKeyringNotOlder({ directory: ctx.paths.index, vaultDirectory: ctx.paths.vault, credential: { recoveryKey } });
+  } finally {
+    recoveryKey.fill(0);
+  }
   stall(ctx.hooks);
   try {
     resetPassphrase(ctx.paths.keyring, id, recovery, { passphrase });
@@ -743,6 +766,7 @@ async function importCommand(ctx: Context): Promise<void> {
   }
 
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     // An earlier command may have stopped inside a segment seal (a pending HEAD). The read-only replay of the index
     // update or profile state refuses that state; only the vault writer recovers it. So: writer first. (It completes
     // or rolls back an EARLIER command's seal and stores no imported item.)
@@ -848,6 +872,7 @@ async function profileAddCommand(ctx: Context): Promise<void> {
       : profiles.assertDisplayName(ctx.request.displayName);
 
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     await recoverVaultWriter(ctx, session, id);
     stall(ctx.hooks);
     const result = profiles.addProfile(ctx.paths.vault, { session }, { profile, displayName });
@@ -934,6 +959,7 @@ async function consentRecordCommand(ctx: Context): Promise<void> {
   const note = profiles.assertConsentNoteForBasis(basis, ctx.request.note);
 
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     await recoverVaultWriter(ctx, session, id);
     stall(ctx.hooks);
     const result = profiles.recordConsent(ctx.paths.vault, { session }, { profile, basis, note });
@@ -990,6 +1016,7 @@ async function collectionPromptPolicyCommand(ctx: Context): Promise<void> {
   const allowChildModelPrompts = Boolean(ctx.request.childPrompts);
 
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     await recoverVaultWriter(ctx, session, id);
     stall(ctx.hooks);
     const result = profiles.setCollectionPromptPolicy(ctx.paths.vault, { session }, {
@@ -1161,6 +1188,7 @@ async function eraseCommand(ctx: Context): Promise<void> {
   const index = await import('foundry-index');
   const secondCopy = await import('vault/second-copy');
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     const options = await indexOptions(ctx, session);
     const checkpoint = ctx.hooks.eraseCheckpoint;
     const base = options.projection ?? {};
@@ -1256,6 +1284,7 @@ async function redactCommand(ctx: Context): Promise<void> {
   const profiles = await import('foundry-profiles');
   const index = await import('foundry-index');
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     const options = await indexOptions(ctx, session);
     const checkpoint = ctx.hooks.redactCheckpoint;
     const base = options.projection ?? {};
@@ -1452,6 +1481,7 @@ async function copyInitCommand(ctx: Context): Promise<void> {
   const target = ctx.request.target!;
   const label = ctx.request.label;
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     // `copy init` compares no chain head, so the working vault may finish an earlier interrupted write first.
     await recoverVaultWriter(ctx, session, id);
     const path = registerPath(ctx);
@@ -1677,6 +1707,7 @@ async function sealCommand(ctx: Context): Promise<void> {
   // path is the one written (R19-5).
   const svg = ctx.request.anchorSvg === undefined ? undefined : await checkNewOutput(ctx.request.anchorSvg, [ctx.paths.vault, target]);
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     const path = registerPath(ctx);
     // Read-only so far: the register (or its replay) and the selected record.
     let register = await keyedRegister(ctx, session, id);

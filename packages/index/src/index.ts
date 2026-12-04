@@ -5,7 +5,7 @@ export type { DeriveItem, ProjectionOptions, ProjectionResult } from './projecti
 export { search } from './search.ts';
 export type { SearchHit, SearchOptions } from './search.ts';
 export {
-  openItemKeyLookup, readIndexGeneration, readProvenIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex,
+  assertKeyringNotOlder, openItemKeyLookup, readIndexGeneration, readProvenIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex,
   updateIndex,
 } from './store.ts';
 export type {

@@ -198,7 +198,9 @@ test('a changed replay boundary discards partial work and an older vault is reje
   assert.deepEqual(searchIndex(options, 'needle').map(hit => hit.item_id), ['visible']);
   assert.equal(vault.unlock().keyring.keys.find(key => key.key_id === stale).state, 'destroyed');
   writeFileSync(vault.keyring, olderRing);
-  assert.throws(() => searchIndex(options, 'needle'), { code: 'PROJECTION' });
+  // R34-1: an older keyring is refused with the dedicated code, by readers and writers alike.
+  assert.throws(() => searchIndex(options, 'needle'), { code: 'KEYRING_OLDER' });
+  assert.throws(() => updateIndex(options), { code: 'KEYRING_OLDER' });
 });
 
 test('projection authenticates and clears all frames after a deriver stops early', t => {

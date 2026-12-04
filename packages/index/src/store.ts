@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { platform } from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  decodeKeyring, decodeVaultMetadata, destroyKeyringKeysById, openVaultReplay, retireIndexKey, stageIndexKey, unlockVault,
+  decodeKeyring, decodeVaultMetadata, openVaultReplay, retireIndexKey, stageIndexKey, unlockVault,
 } from 'vault';
 import type { Unlock, VaultCredential, VerifyOptions } from 'vault';
 import { assertIndexPolicy, IndexError, openSqlDriver, transaction } from './driver.ts';
@@ -135,6 +135,7 @@ function withUnlock<T>(store: Store, opts: IndexStoreOptions, work: (credential:
 function withCatalog<T>(opts: IndexStoreOptions, work: (ctx: Context) => T): T {
   const store = prepareStore(opts);
   return withUnlock(store, opts, credential => {
+    refuseOlderKeyring(store, credential);
     const lock = openWriterLock(store);
     try {
       return transaction(lock, () => openCatalog(store, opts, credential, work));
@@ -213,11 +214,7 @@ function removeGeneration(ctx: Context, id: string): void {
 function retirePending(ctx: Context): void {
   const { retiring } = readCatalog(ctx.catalog);
   if (!retiring) return;
-  // R33-1: a restored older keyring may not list the retiring generation's key at all (it was staged after that
-  // keyring's copy was taken): nothing to retire there, the generation's files still go.
-  const listed = (JSON.parse(readFileSync(ctx.keyring).toString()) as { keys: { key_id: string }[] }).keys
-    .some(entry => entry.key_id === retiring);
-  if (listed) retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, retiring);
+  retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, retiring);
   removeGeneration(ctx, retiring);
   ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(retiring);
   ctx.catalog.exec('UPDATE catalog SET retiring=NULL WHERE singleton=1');
@@ -346,67 +343,14 @@ function provenBy(indexed: IndexedPrefix | undefined, replay: Replay, destroyedK
     && replay.prefixDigests.get(`${stream.segment}/${stream.name}`) === stream.sha256);
 }
 
-/**
- * R33-1 (A-49): the home's record of destroyed non-index keys: every key ID the catalog's publication evidence lists
- * (each published generation recorded the keys destroyed when its build started). Undefined when the catalog holds no
- * evidence row at all (a catalog written before R26-3): then nothing proves which keys the home destroyed.
- */
-function homeDestroyedKeys(catalog: SqlDriver): Set<string> | undefined {
-  const rows = catalog.prepare('SELECT destroyed_keys FROM generation_evidence').all();
-  if (rows.length === 0) return undefined;
-  const ids = new Set<string>();
-  for (const row of rows) {
-    const list = JSON.parse(String(row.destroyed_keys)) as unknown;
-    if (!Array.isArray(list) || !list.every(id => typeof id === 'string' && KEY_ID.test(id))) {
-      throw new IndexError('FORMAT', 'The index generation catalog contains an invalid key record.');
-    }
-    for (const id of list as string[]) ids.add(id);
-  }
-  return ids;
-}
-
-/**
- * R33-1 (A-49, Architecture 5.7 restore rule): a keyring older than the one the index last saw (a restored vault with
- * its own keyring) is not refused. First every key the home's record lists as destroyed and the older keyring still
- * lists as active is destroyed again in that keyring (one keyring publish), so a restore can never make an erased
- * key usable again, and active index keys of generations the catalog no longer holds are retired; then the capture
- * reads the corrected keyring. The prefix proof decides as always: a vault that does
- * not extend the indexed prefix (a shorter history) is rebuilt in full, withdrawals first, and records under the
- * re-destroyed keys replay as skipped. The one case left as an error: the keyring is older and the catalog holds no
- * record of destroyed keys, so no safe rebuild exists.
- */
-function redestroyForOlderKeyring(ctx: Context, ring: Ring): boolean {
-  const recorded = homeDestroyedKeys(ctx.catalog);
-  if (recorded === undefined) {
-    throw new IndexError('PROJECTION',
-      'The vault keyring predates the index and the index holds no record of destroyed keys. Restore a current keyring.');
-  }
-  const listed = ring.keyring.keys.filter(entry => recorded.has(entry.key_id) && entry.state === 'active'
-    && (entry.kind === 'profile' || entry.kind === 'collection')).map(entry => entry.key_id);
-  if (listed.length > 0) destroyKeyringKeysById(ctx.keyring, ctx.vaultId, ctx.credential, listed);
-  // The older keyring may also list, as active, index keys of generations the catalog has since retired (their files are
-  // gone): they are retired here (a retired ID stays reserved), so one active index key remains, as A-48 step 3 needs.
-  const { active, staged, retiring } = readCatalog(ctx.catalog);
-  const known = new Set([active, staged, retiring]);
-  const stale = ring.keyring.keys.filter(entry => entry.kind === 'index' && entry.state === 'active'
-    && !known.has(entry.key_id)).map(entry => entry.key_id);
-  for (const id of stale) retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, id);
-  return listed.length > 0 || stale.length > 0;
-}
-
 function capture(ctx: Context) {
-  let raw = readFileSync(ctx.keyring);
-  let ring = decodeKeyring(raw, ctx.credential, ctx.vaultId);
+  const raw = readFileSync(ctx.keyring);
+  const ring = decodeKeyring(raw, ctx.credential, ctx.vaultId);
   let replay: Replay | undefined;
   try {
     const state = readCatalog(ctx.catalog);
-    if (ring.keyring.version < state.keyring_floor && redestroyForOlderKeyring(ctx, ring)) {
-      ring.masterKey.fill(0);
-      for (const key of ring.keys.values()) key.fill(0);
-      ring.labels.clear();
-      raw = readFileSync(ctx.keyring);
-      ring = decodeKeyring(raw, ctx.credential, ctx.vaultId);
-    }
+    // R34-1: never reached with an older keyring (`refuseOlderKeyring` runs first); kept as the last line of defence.
+    if (ring.keyring.version < state.keyring_floor) throw olderKeyring();
     // R31-1, R32-1: the capture also digests the prefix the published generation's projection covers (its own record,
     // same pass, no second read).
     const indexed = readIndexed(ctx.directory, ctx.policy, ring, state.active);
@@ -732,10 +676,11 @@ export function readProvenIndexGeneration(options: IndexStoreOptions): ProvenInd
   });
 }
 
-/** R33-1: the catalog's keyring floor (the keyring version the index last saw), read-only; 0 when unknown. */
+/** R33-1, R34-1: the catalog's keyring floor (the keyring version the index last saw), read-only; 0 when unknown. */
 function keyringFloor(directory: string): number {
   const catalog = new DatabaseSync(join(directory, 'generations.sqlite'), { readOnly: true, timeout: 5000 });
   try {
+    if (!catalog.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog'").get()) return 0;
     return Number(catalog.prepare('SELECT keyring_floor FROM catalog WHERE singleton=1').get()?.keyring_floor ?? 0);
   } finally {
     catalog.close();
@@ -901,7 +846,42 @@ export interface IndexItemKeyLookup {
 export function openItemKeyLookup(options: IndexStoreOptions, reuse?: { tombstones?: TombstoneSet }): IndexItemKeyLookup {
   const store = prepareStore(options);
   // The lookup uses the vault only while it opens, so the call's own session is disposed before it returns.
-  return withUnlock(store, options, credential => openLookup(store, options, credential, reuse?.tombstones));
+  return withUnlock(store, options, credential => {
+    refuseOlderKeyring(store, credential);
+    return openLookup(store, options, credential, reuse?.tombstones);
+  });
+}
+
+/**
+ * R34-1 (A-49): the dedicated refusal of a keyring OLDER than the one the index last saw (its version below the
+ * catalog's keyring floor), for example a restored backup. The index never reconciles an older keyring (restoring one
+ * is P-4's job). Read-only: the catalog is opened read-only and nothing is written. Every index writer path runs it
+ * FIRST, before any key retirement, keyring write or catalog write; the CLI also runs it at the start of every command
+ * that writes (search, import, redact, erase, index rebuild). No catalog yet: nothing to compare, no refusal.
+ */
+export function assertKeyringNotOlder(options: IndexStoreOptions): void {
+  const directory = resolve(options.directory);
+  const vault = resolve(options.vaultDirectory);
+  const { vault_id: vaultId } = decodeVaultMetadata(readFileSync(join(vault, 'VAULT.json')));
+  withUnlock({ directory, vault, vaultId, policy: options.policy ?? {} }, options, credential =>
+    refuseOlderKeyring({ directory, vault, vaultId }, credential));
+}
+
+function refuseOlderKeyring(store: { directory: string; vault: string; vaultId: string }, credential: Unlock): void {
+  if (!existsSync(join(store.directory, 'generations.sqlite'))) return;
+  const floor = keyringFloor(store.directory);
+  const ring = decodeKeyring(readFileSync(join(store.vault, 'keyring', 'keyring.json')), credential, store.vaultId);
+  try {
+    if (ring.keyring.version < floor) throw olderKeyring();
+  } finally {
+    ring.masterKey.fill(0);
+    for (const key of ring.keys.values()) key.fill(0);
+    ring.labels.clear();
+  }
+}
+
+function olderKeyring(): IndexError {
+  return new IndexError('KEYRING_OLDER', 'The vault keyring is older than the one this index last saw. Restore the current keyring.');
 }
 
 /**
