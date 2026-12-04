@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import fs, { mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -697,23 +697,50 @@ test('A-50: tombstoneKey equals HKDF-SHA256(MK, raw vault ID, foundry/tombstone/
 const DERIVERS = new Set(['vaultKey', 'derive', 'hkdfSync']);
 const TOMBSTONE_INFO = 'foundry/tombstone/v1';
 
-function calleeName(expression) {
-  if (ts.isIdentifier(expression)) return expression.text;
+/** The repository root and the one file allowed to derive the tombstone key (AR1-F3: by full repo-relative path). */
+const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+const CANONICAL_FILE = 'packages/vault/codec/src/keyring.ts';
+const repoPath = file => relative(REPO_ROOT, resolve(REPO_ROOT, file)).split(sep).join('/');
+
+/** AR1-F3: parentheses, `as`, `satisfies`, `<T>` type assertions and `!` removed. */
+function unwrap(node) {
+  while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAsExpression(node)
+    || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) node = node.expression;
+  return node;
+}
+
+/** AR1-F3: local names imported as one of the derivers (`import { vaultKey as k }`) mapped to the original name. */
+function importAliases(source) {
+  const aliases = new Map();
+  for (const statement of source.statements) {
+    const bindings = ts.isImportDeclaration(statement) ? statement.importClause?.namedBindings : undefined;
+    if (bindings === undefined || !ts.isNamedImports(bindings)) continue;
+    for (const element of bindings.elements) {
+      const original = (element.propertyName ?? element.name).text;
+      if (DERIVERS.has(original)) aliases.set(element.name.text, original);
+    }
+  }
+  return aliases;
+}
+
+function calleeName(expression, aliases = new Map()) {
+  expression = unwrap(expression);
+  // A namespace import (`ns.vaultKey`, `ns['vaultKey']`) keeps the original name as the property.
+  if (ts.isIdentifier(expression)) return aliases.get(expression.text) ?? expression.text;
   if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
   if (ts.isElementAccessExpression(expression) && ts.isStringLiteralLike(expression.argumentExpression)) {
     return expression.argumentExpression.text;
   }
-  if (ts.isParenthesizedExpression(expression) || ts.isNonNullExpression(expression) || ts.isAsExpression(expression)
-    || ts.isSatisfiesExpression(expression) || ts.isTypeAssertionExpression(expression)) return calleeName(expression.expression);
   // `(0, codec.derive)(...)`: the last operand of a comma expression is the callee.
   if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.CommaToken) {
-    return calleeName(expression.right);
+    return calleeName(expression.right, aliases);
   }
   return undefined;
 }
 
 function mentionsTombstone(argument) {
-  if (ts.isStringLiteralLike(argument) && argument.text === 'tombstone') return true;
+  const bare = unwrap(argument);
+  if (ts.isStringLiteralLike(bare) && bare.text === 'tombstone') return true;
   let found = false;
   const visit = node => {
     if ((ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node))
@@ -726,15 +753,17 @@ function mentionsTombstone(argument) {
 
 function tombstoneDerivations(fileName, text) {
   const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const aliases = importAliases(source);
   const found = [];
   const visit = (node, enclosing) => {
     let inside = enclosing;
     if ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && node.name && ts.isIdentifier(node.name)) {
       inside = node.name.text;
     }
-    if (ts.isCallExpression(node) && DERIVERS.has(calleeName(node.expression) ?? '') && node.arguments.some(mentionsTombstone)) {
+    const callee = ts.isCallExpression(node) ? calleeName(node.expression, aliases) : undefined;
+    if (DERIVERS.has(callee ?? '') && node.arguments.some(mentionsTombstone)) {
       const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
-      found.push({ file: fileName, line: line + 1, callee: calleeName(node.expression), inside });
+      found.push({ file: fileName, line: line + 1, callee, inside });
     }
     ts.forEachChild(node, child => visit(child, inside));
   };
@@ -742,10 +771,10 @@ function tombstoneDerivations(fileName, text) {
   return found;
 }
 
-/** The one allowed derivation: inside `tombstoneKey` in keyring.ts. */
+/** The one allowed derivation: inside `tombstoneKey` in `packages/vault/codec/src/keyring.ts` (full path). */
 function forbiddenDerivations(fileName, text) {
   return tombstoneDerivations(fileName, text)
-    .filter(found => !(basename(fileName) === 'keyring.ts' && found.inside === 'tombstoneKey'));
+    .filter(found => !(repoPath(fileName) === CANONICAL_FILE && found.inside === 'tombstoneKey'));
 }
 
 test('A-50, AR1-F1: the tombstone source gate flags every tombstone derivation form and passes the canonical call', () => {
@@ -765,11 +794,30 @@ test('A-50, AR1-F1: the tombstone source gate flags every tombstone derivation f
     + '  hex(vaultId, 16);\n'
     + "  return vaultKey(masterKey, vaultId, 'tombstone');\n"
     + '}\n';
-  assert.deepEqual(forbiddenDerivations(join('src', 'keyring.ts'), canonical), [], 'the canonical keyring.ts call passes');
-  assert.equal(tombstoneDerivations(join('src', 'keyring.ts'), canonical).length, 1, 'and it is seen');
-  assert.equal(forbiddenDerivations(join('src', 'keyring.ts'), canonical.replace('tombstoneKey', 'otherKey')).length, 1,
+  const keyringFile = join(REPO_ROOT, 'packages', 'vault', 'codec', 'src', 'keyring.ts');
+  assert.deepEqual(forbiddenDerivations(keyringFile, canonical), [], 'the canonical keyring.ts call passes');
+  assert.equal(tombstoneDerivations(keyringFile, canonical).length, 1, 'and it is seen');
+  assert.equal(forbiddenDerivations(keyringFile, canonical.replace('tombstoneKey', 'otherKey')).length, 1,
     'the same call in another keyring.ts function is flagged');
   assert.equal(forbiddenDerivations('store.ts', canonical).length, 1, 'the same function in another file is flagged');
+  // AR1-F3: only the full repo-relative path is exempt, not any file named keyring.ts.
+  assert.equal(forbiddenDerivations(join(REPO_ROOT, 'packages', 'index', 'src', 'keyring.ts'), canonical).length, 1,
+    'a second keyring.ts elsewhere with the same function is flagged');
+  assert.equal(forbiddenDerivations(join('src', 'keyring.ts'), canonical).length, 1, 'a relative src/keyring.ts is flagged');
+  // AR1-F3: wrapped arguments.
+  assert.equal(flagged("const k = vaultKey(mk, id, ('tombstone'));"), 1, 'a parenthesised label');
+  assert.equal(flagged("const k = vaultKey(mk, id, 'tombstone' as const);"), 1, 'a label with as const');
+  assert.equal(flagged("const k = vaultKey(mk, id, 'tombstone' satisfies string);"), 1, 'a label with satisfies');
+  assert.equal(flagged("const k = vaultKey(mk, id, <const>'tombstone');"), 1, 'a type-asserted label');
+  // AR1-F3: import aliases.
+  assert.equal(flagged("import { vaultKey as k } from './keyring.ts';\nconst key = k(mk, id, 'tombstone');"), 1,
+    'a renamed named import');
+  assert.equal(flagged("import { derive as d } from './bytes.ts';\nconst key = d(mk, 'tombstone', salt);"), 1,
+    'a renamed derive import');
+  assert.equal(flagged("import * as codec from './keyring.ts';\nconst key = codec.vaultKey(mk, id, 'tombstone');"), 1,
+    'a namespace import');
+  assert.equal(flagged("import { vaultKey as k } from './keyring.ts';\nconst key = k(mk, id, 'collection-id');"), 0,
+    'a renamed import with another label is not flagged');
 });
 
 test('A-50: no source file other than keyring.ts derives the tombstone key itself', () => {
