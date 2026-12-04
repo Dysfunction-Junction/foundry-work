@@ -580,3 +580,40 @@ test('R33-7: a calendar item stream destroyed before its first read zeroes its c
   assert.ok(read.length === 1 && read[0] === handed, 'the consumer gets the copy itself');
   assert.deepEqual(handed, original, 'a normal end leaves it to the consumer');
 });
+
+test('R33-10: contacts never wipe archive-owned bytes (the entry reads back byte for byte), and a card stream cancelled before it is read is destroyed', async t => {
+  // Cancelling the split before the yielded card's stream is read destroys it (its copy is zeroed by ownedCopyStream).
+  const vcf = Buffer.from(generateSyntheticVcards(2, 3310));
+  const once = { path: 'Takeout/Contacts/r33.vcf', size: vcf.length, compressedSize: vcf.length, open: () => Readable.from([Buffer.from(vcf)]) };
+  const iterator = contactsImporter.split(once, {})[Symbol.asyncIterator]();
+  const first = await iterator.next();
+  assert.equal(first.done, false);
+  await iterator.return();
+  assert.equal(first.value.bytes.destroyed, true, 'the unread card stream was destroyed (its copy zeroed)');
+  // An archive that serves its entry from memory it owns (the SAME Buffer as one chunk on every open).
+  const root = mkdtempSync(join(tmpdir(), 'foundry-r33-10-contacts-'));
+  t.after(() => removeTree(root));
+  const vaultDir = join(root, 'vault');
+  const held = Buffer.from(vcf);
+  const entry = { path: 'Takeout/Contacts/in-memory.vcf', size: held.length, compressedSize: held.length, open: () => Readable.from([held]) };
+  const archive = { entries: [entry], parts: [], close: async () => {} };
+  const ctx = { vaultDir, ...createVault(vaultDir) };
+  const unlocked = ctx.unlock();
+  const writer = VaultWriter.open(vaultDir, unlocked);
+  try {
+    const result = await importArchive({
+      archive, writer, importers: [contactsImporter], resolveCollectionKeyId: () => ctx.collectionKeyId,
+      vaultDir, unlocked, readVaultRecord, batchMaxItems: BATCH,
+    });
+    assert.equal(result.totalItemsImported, 2);
+  } finally {
+    writer.release();
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+  }
+  assert.deepEqual(held, vcf, 'the archive-owned buffer is untouched');
+  const reread = [];
+  for await (const chunk of entry.open()) reread.push(Buffer.from(chunk));
+  assert.deepEqual(Buffer.concat(reread), vcf, 'reopening the entry reads the original bytes');
+  assert.deepEqual(Buffer.concat(storedBlobs(ctx)), vcf, 'the stored cards hold the original bytes');
+});
