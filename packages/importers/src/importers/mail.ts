@@ -130,6 +130,8 @@ function parseHeaderMetadata(headerBytes: Buffer): {
 class MboxCursor {
   readonly #iter: AsyncIterator<Buffer>;
   #buffer: Buffer = Buffer.alloc(0);
+  /** R33-6: the cursor-made join of a partial line and the next chunk (`#buffer` is a view of it), or null. */
+  #owned: Buffer | null = null;
   #eof = false;
   #atLineStart = true;
   #stashedNextSeparator: Buffer | null = null;
@@ -147,8 +149,28 @@ class MboxCursor {
     }
     const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value as Uint8Array);
     if (chunk.length === 0) return this.#fill();
-    this.#buffer = this.#buffer.length > 0 ? Buffer.concat([this.#buffer, chunk]) : chunk;
+    // R33-6: a join is cursor-owned; the join it replaces (its unread rest was copied into the new one) is zeroed. Every
+    // chunk returned earlier was already copied by the splitter before it asked for more.
+    const joined = this.#buffer.length > 0 ? Buffer.concat([this.#buffer, chunk]) : null;
+    this.#owned?.fill(0);
+    this.#owned = joined;
+    this.#buffer = joined ?? chunk;
     return true;
+  }
+
+  /**
+   * R33-6: on cancellation or error, zero every buffer the cursor owns (the current join and the stashed next-message
+   * separator line) and close the source iterator (which destroys the archive stream).
+   */
+  async close(): Promise<void> {
+    const owned = [this.#owned, this.#stashedNextSeparator].filter((buffer): buffer is Buffer => buffer !== null);
+    cursorObserver?.(owned);
+    for (const buffer of owned) buffer.fill(0);
+    this.#owned = null;
+    this.#stashedNextSeparator = null;
+    this.#buffer = EMPTY;
+    this.#eof = true;
+    await this.#iter.return?.();
   }
 
   /**
@@ -254,6 +276,13 @@ class MboxCursor {
     if (this.#stashedNextSeparator || this.#buffer.length > 0) return true;
     return this.#fill();
   }
+}
+
+let cursorObserver: ((owned: readonly Buffer[]) => void) | undefined;
+
+/** @internal TEST ONLY (R33-6): observe the buffers a mail cursor owns when it is closed (to check they are zeroed). */
+export function setMailCursorObserverForTest(observer: ((owned: readonly Buffer[]) => void) | undefined): void {
+  cursorObserver = observer;
 }
 
 function findHeaderEnd(buf: Buffer): number {
@@ -375,6 +404,9 @@ async function* splitMboxStream(entry: ArchiveEntry, options?: SplitOptions): As
   // R32-6: the splitter-owned copies of the message being assembled; zeroed in `finally` when the split fails or the
   // consumer stops before they are handed over (yielded), and zeroed when the message is dropped as over the limit.
   let header: Buffer | null = null;
+  // R33-6: the item stream handed out last, and whether the split ran to its end.
+  let lastYielded: Readable | null = null;
+  let completed = false;
   let blocks: MessageBlocks | null = null;
   const prefixChunks: Buffer[] = [];
   const dropPrefix = () => {
@@ -472,8 +504,10 @@ async function* splitMboxStream(entry: ArchiveEntry, options?: SplitOptions): As
     if (meta.mboxSeparator !== undefined) itemMeta.mbox_separator = meta.mboxSeparator;
     if (meta.messageId !== undefined) itemMeta.message_id = meta.messageId;
 
+    const stream = blockStream(messageBlocks);
+    lastYielded = stream;
     yield {
-      bytes: blockStream(messageBlocks),
+      bytes: stream,
       bytesHandedOver: true,
       path: itemPath,
       mime: 'message/rfc822',
@@ -482,10 +516,16 @@ async function* splitMboxStream(entry: ArchiveEntry, options?: SplitOptions): As
       meta: Object.keys(itemMeta).length > 0 ? itemMeta : undefined,
     };
   }
+  completed = true;
   } finally {
     dropPrefix();
     header?.fill(0);
     blocks?.wipe();
+    // R33-6: stopped early (the consumer cancelled, or an error): the item handed out last may be unread; destroying
+    // it zeroes the blocks it still holds (a stream already read to its end zeroes nothing). Then the cursor wipes what
+    // it owns and closes the archive stream.
+    if (!completed) lastYielded?.destroy();
+    await cursor.close();
   }
 }
 

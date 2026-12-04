@@ -21,6 +21,7 @@ import {
   tombstoneDigest,
 } from '../dist/index.js';
 import { blockStream } from '../dist/importers/mail.js';
+import * as mailModule from '../dist/importers/mail.js';
 import { generateSyntheticIcalendar, generateSyntheticMbox, generateSyntheticVcards, writeZipArchive } from '../dist/fixtures/generators.js';
 
 /** Number of item events durably in the vault, sealed or open segment (read-only vault scan). */
@@ -523,4 +524,37 @@ test('R32-6: a mail message of several blocks is stored byte for byte (the strea
   assert.ok(stored.length > 3 * 64 * 1024, 'the message spans several 64 KiB blocks');
   assert.ok(stored.subarray(stored.length - body.length).equals(Buffer.from(body)), 'every block arrived intact');
   assert.equal(stored.indexOf(0), -1, 'no zeroed block reached the vault');
+});
+
+test('R33-6: cancelling the mail splitter closes the archive stream and zeroes every buffer it owns (after the first item is drained, and before its stream is read)', async () => {
+  const owned = [];
+  mailModule.setMailCursorObserverForTest?.(buffers => owned.push(...buffers));
+  try {
+    const text = [1, 2, 3].map(n => `From ${n}@xxx Mon Jan 01 00:00:00 +0000 2024\r\nSubject: TEST ONLY ${n}\r\n\r\nBody ${n} r33cancel\r\n`).join('');
+    for (const drainFirst of [true, false]) {
+      owned.length = 0;
+      const bytes = Buffer.from(text);
+      // Small chunks, so the cursor joins partial lines (cursor-owned copies).
+      const chunks = [];
+      for (let i = 0; i < bytes.length; i += 7) chunks.push(Buffer.from(bytes.subarray(i, i + 7)));
+      let source;
+      const entry = { path: 'Takeout/Mail/All mail.mbox', size: bytes.length, compressedSize: bytes.length, open: () => (source = Readable.from(chunks)) };
+      const iterator = mailImporter.split(entry, {})[Symbol.asyncIterator]();
+      const first = await iterator.next();
+      assert.equal(first.done, false);
+      const stream = first.value.bytes;
+      if (drainFirst) {
+        const read = [];
+        for await (const chunk of stream) read.push(Buffer.from(chunk));
+        assert.match(Buffer.concat(read).toString(), /Body 1 r33cancel/u);
+      }
+      await iterator.return();
+      assert.equal(source.destroyed, true, `${drainFirst ? 'drained' : 'unread'}: the archive stream is closed`);
+      assert.ok(owned.length > 0, 'the cursor owned the next-message separator');
+      assert.ok(owned.every(buffer => buffer.every(byte => byte === 0)), 'every cursor-owned buffer is zeroed');
+      if (!drainFirst) assert.equal(stream.destroyed, true, 'the unread item stream was destroyed (its blocks zeroed)');
+    }
+  } finally {
+    mailModule.setMailCursorObserverForTest?.(undefined);
+  }
 });
