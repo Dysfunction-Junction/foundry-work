@@ -305,33 +305,54 @@ class MessageBlocks {
     }
   }
 
+  /** R32-6: zero every block this splitter still owns (a dropped over-limit message, or a stopped split). */
+  wipe(): void {
+    for (const block of this.blocks) block.fill(0);
+    this.blocks.length = 0;
+    this.#block?.fill(0);
+    this.#block = null;
+  }
+
   finish(): Buffer[] {
     if (this.#block !== null && this.#used > 0) {
       // Copy a partly used block to release its unused tail, but only when the copy also fits
       // the remaining budget; otherwise keep a view of the block, which is already in budget.
-      this.blocks.push(this.#used <= this.#remaining
-        ? Buffer.from(this.#block.subarray(0, this.#used))
-        : this.#block.subarray(0, this.#used));
+      if (this.#used <= this.#remaining) {
+        this.blocks.push(Buffer.from(this.#block.subarray(0, this.#used)));
+        this.#block.fill(0); // R32-6: the copied-from block is dropped; zero it first.
+      } else {
+        this.blocks.push(this.#block.subarray(0, this.#used));
+      }
     }
     this.#block = null;
     return this.blocks;
   }
 }
 
-/** Streams buffered blocks and releases each one as it is read, so nothing stays referenced here. */
-function blockStream(blocks: Buffer[]): Readable {
+/**
+ * R31-9, R32-6 (A-49): a message's blocks as a stream that HANDS OVER each block (`RawItem.bytesHandedOver`). Object
+ * mode keeps buffer identity: a byte-mode stream may coalesce queued blocks into one new Buffer when it is read, and
+ * zeroing that copy would leave the blocks themselves intact. The stream keeps a reference to every block until it
+ * ends. Destroyed before its end (the consumer failed or stopped reading), it zeroes every block it still holds,
+ * pushed-but-unread blocks included. After a normal end it only drops its references: the consumer owns the blocks (it
+ * copies them and then zeroes them). Exported for the importers' tests only.
+ */
+export function blockStream(blocks: Buffer[]): Readable {
   let next = 0;
   return new Readable({
-    highWaterMark: MESSAGE_BLOCK_BYTES,
+    objectMode: true,
+    highWaterMark: 1,
     read() {
       if (next >= blocks.length) {
-        blocks.length = 0;
         this.push(null);
         return;
       }
-      const block = blocks[next]!;
-      blocks[next++] = EMPTY;
-      this.push(block);
+      this.push(blocks[next++]!);
+    },
+    destroy(error, callback) {
+      if (!this.readableEnded) for (const block of blocks) block.fill(0);
+      blocks.length = 0;
+      callback(error);
     },
   });
 }
@@ -351,10 +372,19 @@ async function* splitMboxStream(entry: ArchiveEntry, options?: SplitOptions): As
   const peekLimit = Math.min(MAX_HEADER_PEEK_BYTES, maxItemBytes + 1);
   const cursor = new MboxCursor(entry.open());
   let messageIndex = 0;
-
+  // R32-6: the splitter-owned copies of the message being assembled; zeroed in `finally` when the split fails or the
+  // consumer stops before they are handed over (yielded), and zeroed when the message is dropped as over the limit.
+  let header: Buffer | null = null;
+  let blocks: MessageBlocks | null = null;
+  const prefixChunks: Buffer[] = [];
+  const dropPrefix = () => {
+    for (const chunk of prefixChunks) chunk.fill(0);
+    prefixChunks.length = 0;
+  };
+  try {
   while (await cursor.hasMore()) {
     // Peek up to MAX_HEADER_PEEK_BYTES (or end of headers / end of message) to extract timestamp & labels.
-    const prefixChunks: Buffer[] = [];
+    dropPrefix();
     let prefixBytes = 0;
     let messageEndedDuringPeek = false;
     let oversizedDuringPeek = false;
@@ -370,7 +400,7 @@ async function* splitMboxStream(entry: ArchiveEntry, options?: SplitOptions): As
       if (prefixBytes + chunk.length > maxItemBytes) {
         // Review round 1 #4: check the count before copying. At the crossing, drop the prefix and
         // copy nothing; the rest of the message is only counted below.
-        prefixChunks.length = 0;
+        dropPrefix();
         prefixBytes += chunk.length;
         oversizedDuringPeek = true;
         break;
@@ -379,10 +409,12 @@ async function* splitMboxStream(entry: ArchiveEntry, options?: SplitOptions): As
       prefixBytes += chunk.length;
       const combined = prefixChunks.length === 1 ? prefixChunks[0]! : Buffer.concat(prefixChunks);
       if (findHeaderEnd(combined) !== -1) {
+        if (combined !== prefixChunks[0]) dropPrefix();
         prefixChunks.length = 0;
         prefixChunks.push(combined);
         break;
       }
+      if (combined !== prefixChunks[0]) combined.fill(0);
     }
 
     if (prefixBytes === 0) continue;
@@ -390,14 +422,16 @@ async function* splitMboxStream(entry: ArchiveEntry, options?: SplitOptions): As
     const headerBuffer = oversizedDuringPeek
       ? EMPTY
       : prefixChunks.length === 1 ? prefixChunks[0]! : Buffer.concat(prefixChunks);
-    prefixChunks.length = 0;
+    if (prefixChunks.length === 1) prefixChunks.length = 0;
+    else dropPrefix();
+    header = headerBuffer;
     messageIndex++;
     const itemPath = `${entry.path}#${messageIndex}`;
 
     // Buffer the message up to the limit. Past the limit, drop every buffered byte and read
     // forward to the next separator, counting bytes only.
     let observedBytes = prefixBytes;
-    let blocks: MessageBlocks | null = oversizedDuringPeek ? null : new MessageBlocks(maxItemBytes - headerBuffer.length);
+    blocks = oversizedDuringPeek ? null : new MessageBlocks(maxItemBytes - headerBuffer.length);
     if (!messageEndedDuringPeek) {
       for (;;) {
         const chunk = await cursor.readMessageChunk(false);
@@ -405,6 +439,7 @@ async function* splitMboxStream(entry: ArchiveEntry, options?: SplitOptions): As
         observedBytes += chunk.length;
         if (blocks === null) continue;
         if (observedBytes > maxItemBytes) {
+          blocks.wipe();
           blocks = null;
           continue;
         }
@@ -413,6 +448,8 @@ async function* splitMboxStream(entry: ArchiveEntry, options?: SplitOptions): As
     }
 
     if (blocks === null) {
+      header.fill(0);
+      header = null;
       options?.onItemError?.({
         code: 'ITEM_TOO_LARGE',
         source: MAIL_SOURCE_ID,
@@ -430,6 +467,7 @@ async function* splitMboxStream(entry: ArchiveEntry, options?: SplitOptions): As
     const messageBlocks = blocks.finish();
     blocks = null;
     messageBlocks.unshift(headerBuffer);
+    header = null;
     const itemMeta: Record<string, unknown> = {};
     if (meta.mboxSeparator !== undefined) itemMeta.mbox_separator = meta.mboxSeparator;
     if (meta.messageId !== undefined) itemMeta.message_id = meta.messageId;
@@ -443,6 +481,11 @@ async function* splitMboxStream(entry: ArchiveEntry, options?: SplitOptions): As
       tags: meta.tags,
       meta: Object.keys(itemMeta).length > 0 ? itemMeta : undefined,
     };
+  }
+  } finally {
+    dropPrefix();
+    header?.fill(0);
+    blocks?.wipe();
   }
 }
 

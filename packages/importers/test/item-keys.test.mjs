@@ -20,6 +20,7 @@ import {
   calendarImporter, CONTACTS_SOURCE_ID, contactsImporter, importArchive, loadExistingItemKeys, mailImporter, openArchive,
   tombstoneDigest,
 } from '../dist/index.js';
+import { blockStream } from '../dist/importers/mail.js';
 import { generateSyntheticIcalendar, generateSyntheticMbox, generateSyntheticVcards, writeZipArchive } from '../dist/fixtures/generators.js';
 
 /** Number of item events durably in the vault, sealed or open segment (read-only vault scan). */
@@ -477,4 +478,47 @@ test('R32-5: importing a calendar never wipes archive-owned bytes: the entry rea
   for await (const chunk of entry.open()) reread.push(Buffer.from(chunk));
   assert.deepEqual(Buffer.concat(reread), ics, 'reopening the entry reads the original bytes');
   assert.deepEqual(storedBlobs(ctx), [ics], 'the stored item holds the original bytes');
+});
+
+test('R32-6: the mail block stream yields each block itself (never a coalesced copy) and zeroes the blocks it still holds when it is stopped', async () => {
+  const size = 64 * 1024;
+  const twoBlocks = () => [Buffer.alloc(size, 0x41), Buffer.alloc(size, 0x42)];
+  // A normal read: the consumer gets the producer's own blocks, and a normal end zeroes nothing.
+  const blocks = twoBlocks();
+  const originals = [...blocks];
+  const stream = blockStream(blocks);
+  await new Promise(resolve => setImmediate(resolve)); // let the stream queue before the first read
+  const seen = [];
+  for await (const chunk of stream) seen.push(chunk);
+  assert.equal(seen.length, 2, 'two blocks, not one coalesced chunk');
+  assert.ok(seen[0] === originals[0] && seen[1] === originals[1], 'buffer identity is kept');
+  assert.ok(originals[1].every(byte => byte === 0x42), 'a normal end leaves the blocks to the consumer');
+  // Stopped after the first block (the other still queued or unread): every block it still holds is zeroed.
+  const stopped = twoBlocks();
+  const held = [...stopped];
+  const early = blockStream(stopped);
+  await new Promise(resolve => setImmediate(resolve));
+  for await (const chunk of early) {
+    assert.equal(chunk, held[0]);
+    break;
+  }
+  assert.ok(held.every(block => block.every(byte => byte === 0)), 'the read and the unread block are both zeroed');
+});
+
+test('R32-6: a mail message of several blocks is stored byte for byte (the stream never wipes a block before the copy)', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'foundry-r32-6-mail-'));
+  t.after(() => removeTree(root));
+  const zipPath = join(root, 'takeout.zip');
+  const vaultDir = join(root, 'vault');
+  const line = `${'TEST ONLY multi block mail line '.repeat(2)}\r\n`;
+  const body = line.repeat(Math.ceil((200 * 1024) / line.length));
+  const message = `From 1@xxx Mon Jan 01 00:00:00 +0000 2024\r\nDate: Mon, 01 Jan 2024 00:00:00 +0000\r\nSubject: Big\r\n\r\n${body}`;
+  await writeZipArchive(zipPath, [{ path: 'Takeout/Mail/All mail.mbox', data: Buffer.from(message), compression: 'deflate' }]);
+  const ctx = { zipPath, vaultDir, ...createVault(vaultDir) };
+  const result = await runImport(ctx, {});
+  assert.equal(result.totalItemsImported, 1);
+  const [stored] = storedBlobs(ctx);
+  assert.ok(stored.length > 3 * 64 * 1024, 'the message spans several 64 KiB blocks');
+  assert.ok(stored.subarray(stored.length - body.length).equals(Buffer.from(body)), 'every block arrived intact');
+  assert.equal(stored.indexOf(0), -1, 'no zeroed block reached the vault');
 });

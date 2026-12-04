@@ -124,12 +124,14 @@ declare module 'node:stream' {
 
   export interface ReadableOptions {
     highWaterMark?: number;
+    objectMode?: boolean;
     read?(this: Readable, size: number): void;
     destroy?(this: Readable, error: Error | null, callback: (error?: Error | null) => void): void;
   }
 
   export class Readable {
     constructor(options?: ReadableOptions);
+    readonly readableEnded: boolean;
     push(chunk: Buffer | Uint8Array | string | null): boolean;
     destroy(error?: Error): this;
     pipe<T extends Transform>(destination: T): T;
