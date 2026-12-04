@@ -251,10 +251,11 @@ async function indexOptions(ctx: Context, session: UnlockSession): Promise<Index
 
 /**
  * R34-1 (A-49): refuse an OLDER keyring (a restored backup) FIRST, at the start of every command that writes (search,
- * import, redact, erase, index rebuild), before any vault, keyring or catalog write. Every other command that can
- * publish the keyring (profile add, consent record, collection prompt-policy, vault copy init, vault seal and session,
- * vault reset-passphrase) refuses too: each publish raises the version by one, so otherwise a few of them could lift an
- * older keyring to the floor and around the refusal. Read-only. The index writer paths
+ * import, redact, erase, index rebuild), before any vault, keyring or catalog write. The profile commands that can
+ * publish the keyring (profile add, consent record, collection prompt-policy) and vault reset-passphrase refuse too:
+ * each publish raises the version by one, so otherwise a few of them could lift an older keyring to the floor and
+ * around the refusal. The second-copy commands (vault copy init, seal, session) are not guarded: their restore
+ * behaviour is P-3's and P-4's (they publish the keyring only when they create `me/system`'s key on first use). Read-only. The index writer paths
  * repeat the same check; status commands do not throw (they report the step as not done).
  */
 async function refuseOlderKeyring(ctx: Context, session: UnlockSession): Promise<void> {
@@ -1486,7 +1487,6 @@ async function copyInitCommand(ctx: Context): Promise<void> {
   const target = ctx.request.target!;
   const label = ctx.request.label;
   await keyed(ctx, async (session, id) => {
-    await refuseOlderKeyring(ctx, session);
     // `copy init` compares no chain head, so the working vault may finish an earlier interrupted write first.
     await recoverVaultWriter(ctx, session, id);
     const path = registerPath(ctx);
@@ -1712,7 +1712,6 @@ async function sealCommand(ctx: Context): Promise<void> {
   // path is the one written (R19-5).
   const svg = ctx.request.anchorSvg === undefined ? undefined : await checkNewOutput(ctx.request.anchorSvg, [ctx.paths.vault, target]);
   await keyed(ctx, async (session, id) => {
-    await refuseOlderKeyring(ctx, session);
     const path = registerPath(ctx);
     // Read-only so far: the register (or its replay) and the selected record.
     let register = await keyedRegister(ctx, session, id);
