@@ -1009,3 +1009,25 @@ test('R33-4: both statuses run the writers\' destroyed-key check: a name written
   assert.deepEqual(named(), []);
   assert.deepEqual([await redactStatus(), await eraseStatus(DONE), await eraseStatus(CUSTOM)], [true, true, true]);
 });
+
+test('R33-5: import ahead, restore the exact pre-import history, stop the update after its projection commit: the next update and search make status done again', async t => {
+  const f = await r32Fixture(t);
+  const home = f.caseHome('r33-5');
+  const goneSeq = (await f.hits(home, WORDS.gone))[0].eventSeq;
+  await f.json(home, redactArgv([goneSeq]));
+  const status = async () => (await f.json(home, ['redact', 'status', String(goneSeq)])).removedFromIndex;
+  assert.equal(await status(), true);
+  const pre = f.caseHome('r33-5-pre', home);
+  await f.importAheadOfIndex(home, f.archA);
+  restoreHistoryUnder(home, pre);
+  const options = {
+    directory: join(home, 'index'), vaultDirectory: join(home, 'vault'), credential, projection: await loadProjection(),
+    afterProjectionCommit: () => { throw new Error('TEST ONLY stop after the projection commit'); },
+  };
+  assert.throws(() => updateIndex(options), /TEST ONLY stop after the projection commit/u);
+  // The vault equals the checkpoint again and the stopped update cleared the pending keys in its projection commit: that
+  // checkpoint is proven (same last sequence as the catalog), so status may already read done here; it must not stay stuck.
+  updateIndex({ ...options, afterProjectionCommit: undefined });
+  assert.equal((await f.hits(home, WORDS.kept)).length, 1);
+  assert.equal(await status(), true, 'the next update and search re-establish a proven checkpoint');
+});
