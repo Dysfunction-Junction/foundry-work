@@ -13,6 +13,8 @@ import { canonical, derive, seal } from '../src/bytes.ts';
 import { publishKeyring } from '../src/keyring-file.ts';
 import { getKdfCallCountForTest, resetKdfCallCountForTest } from '../src/keyring.ts';
 import { formatRecoveryKey } from '../src/recovery.ts';
+// A-50: the one tombstone-key derivation (tested below).
+import { tombstoneKey } from '../src/index.ts';
 import {
   changePassphrase, create, decodeKeyring, decodeRecord, decodeRecoveryKey, rekeyAll, resetPassphrase,
   guardSecretInput, readSecretFromFd, signingPublicKey, unlockByPassphrase, unlockByRecovery, unlockVault,
@@ -672,4 +674,40 @@ test('resetPassphrase validates the replacement passphrase exactly as changePass
       assert.deepEqual(pendingFiles(resetPath), [], String(value));
     }
   }
+});
+
+// A-50: `tombstoneKey` is the only derivation of the tombstone key. TEST ONLY: synthetic master key and vault ID.
+test('A-50: tombstoneKey equals HKDF-SHA256(MK, raw vault ID, foundry/tombstone/v1) and a fixed vector', () => {
+  const masterKey = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
+  const vaultId = '00112233445566778899aabbccddeeff';
+  const expected = Buffer.from(crypto.hkdfSync('sha256', masterKey, Buffer.from(vaultId, 'hex'),
+    Buffer.from('foundry/tombstone/v1'), 32));
+  const key = tombstoneKey(masterKey, vaultId);
+  assert.equal(key.length, 32);
+  assert.deepEqual(key, expected);
+  assert.equal(key.toString('hex'), '744342df5613cf9ccbb79377f220ca64d73d43e66726c3f4e3b8a16e3e210a32');
+});
+
+test('A-50: no source file other than keyring.ts derives the tombstone key itself', () => {
+  const packages = fileURLToPath(new URL('../../../', import.meta.url));
+  const roots = [];
+  for (const name of fs.readdirSync(packages)) roots.push(join(packages, name, 'src'));
+  for (const name of fs.readdirSync(join(packages, 'vault'))) roots.push(join(packages, 'vault', name, 'src'));
+  const files = [];
+  const walk = dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.isFile()) files.push(path);
+    }
+  };
+  for (const root of roots) if (fs.existsSync(root)) walk(root);
+  const keyring = fileURLToPath(new URL('../src/keyring.ts', import.meta.url));
+  assert.ok(files.includes(keyring), 'the walk reaches keyring.ts');
+  assert.ok(files.some(file => file.endsWith(join('index', 'src', 'store.ts'))), 'the walk reaches the index store');
+  const offenders = files.filter(file => file !== keyring).filter(file => {
+    const text = fs.readFileSync(file, 'utf8');
+    return text.includes('foundry/tombstone/v1') || /vaultKey\([^)]*['"`]tombstone['"`]/u.test(text);
+  });
+  assert.deepEqual(offenders, []);
 });
