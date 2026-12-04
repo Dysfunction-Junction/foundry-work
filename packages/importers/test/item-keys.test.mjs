@@ -555,6 +555,20 @@ test('R33-6: cancelling the mail splitter closes the archive stream and zeroes e
       assert.ok(owned.every(buffer => buffer.every(byte => byte === 0)), 'every cursor-owned buffer is zeroed');
       if (!drainFirst) assert.equal(stream.destroyed, true, 'the unread item stream was destroyed (its blocks zeroed)');
     }
+    // R33-9: a full split: each separator line the cursor hands out at a message boundary (messages 2 and 3) is zeroed
+    // when it is dropped (the splitter has copied it by then), not left for the collector.
+    owned.length = 0;
+    const entry = { path: 'Takeout/Mail/All mail.mbox', size: text.length, compressedSize: text.length, open: () => Readable.from([Buffer.from(text)]) };
+    let items = 0;
+    for await (const item of mailImporter.split(entry, {})) {
+      const read = [];
+      for await (const chunk of item.bytes) read.push(Buffer.from(chunk));
+      assert.match(Buffer.concat(read).toString(), new RegExp(`^From ${++items}@xxx`, 'u'), 'each message keeps its own separator line');
+    }
+    assert.equal(items, 3);
+    const separators = owned.filter(buffer => buffer.length > 0);
+    assert.ok(separators.length >= 2, 'the separators of messages 2 and 3 were handed out and dropped');
+    assert.ok(separators.every(buffer => buffer.every(byte => byte === 0)), 'every dropped separator copy is zeroed');
   } finally {
     mailModule.setMailCursorObserverForTest?.(undefined);
   }

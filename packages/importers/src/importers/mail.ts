@@ -135,6 +135,8 @@ class MboxCursor {
   #eof = false;
   #atLineStart = true;
   #stashedNextSeparator: Buffer | null = null;
+  /** R33-9: the separator copy handed out last; the splitter copies it before it asks for the next chunk. */
+  #handedSeparator: Buffer | null = null;
 
   constructor(source: Readable) {
     this.#iter = source[Symbol.asyncIterator]();
@@ -162,7 +164,16 @@ class MboxCursor {
    * R33-6: on cancellation or error, zero every buffer the cursor owns (the current join and the stashed next-message
    * separator line) and close the source iterator (which destroys the archive stream).
    */
+  /** R33-9: zero the separator copy handed out last (the caller has copied it), instead of leaving it to the collector. */
+  #dropHandedSeparator(): void {
+    if (this.#handedSeparator === null) return;
+    cursorObserver?.([this.#handedSeparator]);
+    this.#handedSeparator.fill(0);
+    this.#handedSeparator = null;
+  }
+
   async close(): Promise<void> {
+    this.#dropHandedSeparator();
     const owned = [this.#owned, this.#stashedNextSeparator].filter((buffer): buffer is Buffer => buffer !== null);
     cursorObserver?.(owned);
     for (const buffer of owned) buffer.fill(0);
@@ -179,9 +190,11 @@ class MboxCursor {
    * otherwise a `From ` separator at line start terminates the current message and is stashed for the next.
    */
   async readMessageChunk(allowLeadingSeparator: boolean): Promise<Buffer | null> {
+    this.#dropHandedSeparator();
     if (allowLeadingSeparator && this.#stashedNextSeparator) {
       const sep = this.#stashedNextSeparator;
       this.#stashedNextSeparator = null;
+      this.#handedSeparator = sep;
       this.#atLineStart = true;
       return sep;
     }
@@ -280,7 +293,10 @@ class MboxCursor {
 
 let cursorObserver: ((owned: readonly Buffer[]) => void) | undefined;
 
-/** @internal TEST ONLY (R33-6): observe the buffers a mail cursor owns when it is closed (to check they are zeroed). */
+/**
+ * @internal TEST ONLY (R33-6, R33-9): observe the buffers a mail cursor owns when it is closed, and each separator copy
+ * when it is dropped (to check they end zeroed).
+ */
 export function setMailCursorObserverForTest(observer: ((owned: readonly Buffer[]) => void) | undefined): void {
   cursorObserver = observer;
 }
