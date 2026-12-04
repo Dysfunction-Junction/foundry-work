@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { appendFileSync, chmodSync, cpSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { blobTombstone, openSqlDriver, readIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex, updateIndex } from 'foundry-index';
@@ -936,4 +937,39 @@ test('R32-3: a search between erase steps 1 and 2, then a stop after step 2: the
   assert.deepEqual(named(), [], 'no row of the decrypted hidden or erased table names the collection');
   assert.notEqual(readIndexGeneration(indexDir, vaultIdOf(vaultDir)).active, before, 'the refresh rebuilt');
   assert.equal((await h.hits(WORDS.partner)).length, 0);
+});
+
+/** R33-3: the redaction home after `redact <gone>`, both statuses read as done, with its active generation file path. */
+async function redactedHome(t) {
+  const h = await redactionHome(t);
+  const goneSeq = await h.seqOf(WORDS.gone);
+  await h.ok(redactArgv([goneSeq]));
+  const status = async () => JSON.parse((await h.ok(['redact', 'status', String(goneSeq), '--json'])).stdout).removedFromIndex;
+  const generationFile = () => join(h.home, 'index', `generation-${readIndexGeneration(join(h.home, 'index'), vaultIdOf(join(h.home, 'vault'))).active}.sqlite`);
+  assert.equal(await status(), true, 'done before the generation file is touched');
+  return { h, goneSeq, status, generationFile };
+}
+
+test('R33-3: with only the active generation file deleted, redact status is not done', async t => {
+  const { status, generationFile } = await redactedHome(t);
+  const snapshots = () => readdirSync(tmpdir()).filter(name => name.startsWith('foundry-status-'));
+  const leftBefore = snapshots();
+  rmSync(generationFile());
+  assert.equal(await status(), 'rebuild-needed');
+  assert.deepEqual(snapshots(), leftBefore, 'every status snapshot folder was removed');
+});
+
+test('R33-3: with the active generation file replaced by another copy of it (an older checkpoint), redact status is not done', async t => {
+  const { h, status, generationFile } = await redactedHome(t);
+  const older = join(h.dir, 'older-generation.sqlite');
+  cpSync(generationFile(), older);
+  // An incremental update moves the same generation forward (no hidden row changes: same generation ID).
+  const extra = await mailArchive(h.dir, 'extra.zip', [message(6001, 'Owner extra', 'Extra text r33older.')], 'Takeout/Mail/Extra.mbox');
+  const active = generationFile();
+  await h.ok(['import', extra]);
+  assert.equal((await h.hits('r33older')).length, 1);
+  assert.equal(generationFile(), active, 'the same generation, updated incrementally');
+  assert.equal(await status(), true);
+  cpSync(older, active);
+  assert.equal(await status(), 'rebuild-needed', 'a generation file that is not the catalog\'s checkpoint never certifies');
 });

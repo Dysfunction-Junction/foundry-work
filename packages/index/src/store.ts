@@ -1,6 +1,10 @@
 import type { Buffer } from 'node:buffer';
 import { createHash, hkdfSync, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync } from 'node:fs';
+import {
+  closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, unlinkSync,
+  writeSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { platform } from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
@@ -156,10 +160,8 @@ function openCatalog<T>(store: Store, opts: IndexStoreOptions, credential: Unloc
       CREATE TABLE IF NOT EXISTS generation_evidence (
         generation TEXT PRIMARY KEY, destroyed_keys TEXT NOT NULL
       ) STRICT;
-      -- R32-2: the read-only status copy of a published generation's indexed-vault record (see \`statusRecord\`).
-      CREATE TABLE IF NOT EXISTS generation_prefix (
-        generation TEXT PRIMARY KEY, prefix TEXT NOT NULL
-      ) STRICT;
+      -- R33-3: the R32-2 status copy is gone; status reads the generation's own checkpoint.
+      DROP TABLE IF EXISTS generation_prefix;
     `);
     const adapter = policy.adapter ?? 'sqlcipher';
     catalog.prepare('INSERT OR IGNORE INTO catalog (singleton, vault_id, adapter) VALUES (1, ?, ?)')
@@ -214,7 +216,6 @@ function retirePending(ctx: Context): void {
   retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, retiring);
   removeGeneration(ctx, retiring);
   ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(retiring);
-  ctx.catalog.prepare('DELETE FROM generation_prefix WHERE generation=?').run(retiring);
   ctx.catalog.exec('UPDATE catalog SET retiring=NULL WHERE singleton=1');
 }
 
@@ -447,7 +448,6 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
     if (stagedKey) retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, id);
     // R27-5: also delete any evidence row of the stale generation.
     ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(id);
-    ctx.catalog.prepare('DELETE FROM generation_prefix WHERE generation=?').run(id);
     ctx.catalog.exec('UPDATE catalog SET staged=NULL, staged_snapshot=NULL, staged_version=NULL WHERE singleton=1');
     ctx.options.staleCheckpoint?.('pointer-cleared');
     id = null;
@@ -498,8 +498,6 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
   transaction(ctx.catalog, () => {
     ctx.catalog.prepare('INSERT OR REPLACE INTO generation_evidence VALUES (?, ?)')
       .run(id, JSON.stringify(input.destroyedKeys));
-    // R32-2: the status copy of the record the generation's projection holds, published with it.
-    ctx.catalog.prepare('INSERT OR REPLACE INTO generation_prefix VALUES (?, ?)').run(id, record);
     ctx.catalog.prepare(`
       UPDATE catalog SET active=?, snapshot=?, last_seq=?, retiring=active,
         staged=NULL, staged_snapshot=NULL, staged_version=NULL, keyring_floor=? WHERE singleton=1
@@ -530,20 +528,16 @@ function updateLocked(ctx: Context, input: Capture): ProjectionResult {
         input.checkKeys();
         return { lastEventSeq: last, skipped: input.replay.skipped, hiddenChanged: false };
       }
-      // R32-2: the status copy goes first: a stop between the projection commit and the catalog commit below leaves
-      // no copy, so a read-only status reports "index must be rebuilt" until the next update writes it again.
       const record = indexedRecord(input);
-      ctx.catalog.prepare('DELETE FROM generation_prefix WHERE generation=?').run(active);
       const result = applyIncremental(db, input.replay, ctx.options.projection, input.tombstone, changed => {
         hiddenChanged = changed;
         if (changed) throw requiresRebuild;
       }, input.checkKeys, new Set(input.destroyedKeys), record);
       ctx.options.afterProjectionCommit?.();
-      transaction(ctx.catalog, () => {
-        ctx.catalog.prepare('UPDATE catalog SET snapshot=?, last_seq=?, keyring_floor=? WHERE singleton=1')
-          .run(input.stamp, result.lastEventSeq, input.ring.keyring.version);
-        ctx.catalog.prepare('INSERT OR REPLACE INTO generation_prefix VALUES (?, ?)').run(active, record);
-      });
+      // R33-3: a stop before this commit leaves the generation's checkpoint ahead of the catalog's `last_seq`: a status
+      // then fails closed (the checkpoint is not the catalog's), and the next update proves the checkpoint and commits.
+      ctx.catalog.prepare('UPDATE catalog SET snapshot=?, last_seq=?, keyring_floor=? WHERE singleton=1')
+        .run(input.stamp, result.lastEventSeq, input.ring.keyring.version);
       return result;
     });
   } catch (error) {
@@ -638,12 +632,13 @@ export interface ProvenIndexGeneration extends IndexGeneration {
 }
 
 /**
- * R32-2 (A-49): `readIndexGeneration` plus THE proof (`provenBy`), read-only, for `foundry erase status` and `foundry
- * redact status`. It writes nothing and recovers nothing: the catalog is opened read-only (a hot journal gives
- * `'recovery-needed'`), the vault is read through the read-only replay, and the generation file is not opened. The
- * record it proves is the catalog's status copy (`generation_prefix`) of the record in the generation's own `meta`
- * table: the publication writes both; an incremental checkpoint deletes the copy before its projection commit and
- * writes it again in its catalog commit, so a copy exists only while it equals the projection's record.
+ * R32-2, R33-3 (A-49): `readIndexGeneration` plus the proof, read-only, for `foundry erase status` and `foundry redact
+ * status`. It writes nothing in the home and recovers nothing: the catalog is opened read-only (a hot journal gives
+ * `'recovery-needed'`) and the vault is read through the read-only replay. The record it proves is the active
+ * generation's OWN checkpoint (`meta` row `indexed_vault`, committed with the projection progress), read from a
+ * snapshot copy of the generation file in a private OS temporary folder (`readGenerationSnapshot`), never from the
+ * home. The checkpoint must also be the catalog's: the same last event sequence and the same destroyed-key set as the
+ * catalog's publication evidence, so a missing, unreadable or foreign generation file fails closed (proven: false).
  */
 export function readProvenIndexGeneration(options: IndexStoreOptions): ProvenIndexGeneration | 'recovery-needed' | undefined {
   const directory = resolve(options.directory);
@@ -653,9 +648,20 @@ export function readProvenIndexGeneration(options: IndexStoreOptions): ProvenInd
   const { vault_id: vaultId } = decodeVaultMetadata(readFileSync(join(vault, 'VAULT.json')));
   const generation = readIndexGeneration(directory, vaultId);
   if (generation === undefined || generation === 'recovery-needed') return generation;
-  const recorded = generation.active === null ? undefined : statusRecord(directory, generation.active);
-  if (recorded === undefined) return { ...generation, proven: false };
+  const { active, lastSeq, destroyedKeys: evidence } = generation;
+  if (active === null || evidence === null) return { ...generation, proven: false };
   return withUnlock({ directory, vault, vaultId, policy }, options, credential => {
+    const ring = decodeKeyring(readFileSync(join(vault, 'keyring', 'keyring.json')), credential, vaultId);
+    let recorded: IndexedPrefix | undefined;
+    try {
+      recorded = readGenerationSnapshot(directory, policy, ring, active);
+    } finally {
+      ring.masterKey.fill(0);
+      for (const key of ring.keys.values()) key.fill(0);
+      ring.labels.clear();
+    }
+    if (recorded === undefined || recorded.lastEventSequence !== lastSeq
+      || !sameKeys(recorded.destroyedKeys, evidence)) return { ...generation, proven: false };
     const replay = openVaultReplay(vault, credential, options.verify, { prefixes: prefixesOf(recorded) });
     try {
       return { ...generation, proven: provenBy(recorded, replay) };
@@ -665,15 +671,72 @@ export function readProvenIndexGeneration(options: IndexStoreOptions): ProvenInd
   });
 }
 
-/** R32-2: the catalog's status copy of generation `id`'s record, read-only; undefined when none or malformed. */
-function statusRecord(directory: string, id: string): IndexedPrefix | undefined {
-  const catalog = new DatabaseSync(join(directory, 'generations.sqlite'), { readOnly: true, timeout: 5000 });
+function sameKeys(a: readonly string[], b: readonly string[]): boolean {
+  const left = [...a].sort();
+  const right = [...b].sort();
+  return left.length === right.length && left.every((id, i) => id === right[i]);
+}
+
+/**
+ * R33-3 (option b): the indexed-vault record of generation `id` WITHOUT opening any file of the home for writing. A
+ * read-only SQLite open of a WAL database creates `-wal`/`-shm` side files beside it, and this driver rejects URI
+ * filenames (`immutable`), so the generation file is copied into a new private folder under the OS temporary
+ * directory and opened there; the copy and every side file are then overwritten with zeros and removed. Undefined
+ * (fail closed) when the generation's key is not active, the file is missing, it holds committed WAL frames not yet in
+ * the main file, it changed while it was copied, or its record is unreadable or malformed.
+ */
+function readGenerationSnapshot(directory: string, policy: IndexPolicy, ring: Ring, id: string): IndexedPrefix | undefined {
+  const entry = ring.keyring.keys.find(key => key.key_id === id);
+  if (entry?.kind !== 'index' || entry.state !== 'active') return undefined;
+  const path = join(directory, `generation-${id}.sqlite`);
+  const walOf = () => lstatSync(`${path}-wal`, { throwIfNoEntry: false });
+  const before = lstatSync(path, { throwIfNoEntry: false });
+  const walBefore = walOf();
+  if (!before?.isFile() || (walBefore !== undefined && (!walBefore.isFile() || walBefore.size > 0))) return undefined;
+  const folder = mkdtempSync(join(tmpdir(), 'foundry-status-'));
+  const copy = join(folder, 'generation.sqlite');
   try {
-    if (!catalog.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='generation_prefix'").get()) return undefined;
-    return parseIndexed(catalog.prepare('SELECT prefix FROM generation_prefix WHERE generation=?').get(id)?.prefix);
+    copyFileSync(path, copy);
+    const after = lstatSync(path, { throwIfNoEntry: false });
+    const walAfter = walOf();
+    if (!after?.isFile() || after.size !== before.size || after.mtimeMs !== before.mtimeMs
+      || (walAfter !== undefined && (!walAfter.isFile() || walAfter.size > 0))) return undefined;
+    const key = policy.adapter === 'plain' ? undefined : ring.keys.get(id);
+    let db: SqlDriver | undefined;
+    try {
+      db = openSqlDriver(copy, { ...policy, key, readOnly: true });
+      assertSchema(db);
+      return parseIndexed(db.prepare('SELECT value FROM meta WHERE key=?').get(INDEXED_VAULT_META)?.value);
+    } catch {
+      return undefined;
+    } finally {
+      db?.close();
+    }
+  } catch {
+    return undefined;
   } finally {
-    catalog.close();
+    for (const suffix of ['', '-wal', '-shm', '-journal']) wipeFile(copy + suffix);
+    rmSync(folder, { recursive: true, force: true });
   }
+}
+
+/** Overwrite a temporary file with zeros (1 MiB at a time), then remove it. Missing: nothing to do. */
+function wipeFile(path: string): void {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined) return;
+  if (stat.isFile() && stat.size > 0) {
+    const zeros = new Uint8Array(Math.min(stat.size, 1 << 20));
+    const fd = openSync(path, 'r+');
+    try {
+      for (let offset = 0; offset < stat.size; offset += zeros.length) {
+        writeSync(fd, zeros, 0, Math.min(zeros.length, stat.size - offset), offset);
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  }
+  rmSync(path, { force: true });
 }
 
 /**
