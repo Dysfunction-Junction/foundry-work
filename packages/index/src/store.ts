@@ -239,6 +239,8 @@ interface IndexedPrefix {
   sealed: { segment: number; hash: string; lastEventSequence: number };
   open: { segment: number; name: string; bytes: number; sha256: string }[];
   lastEventSequence: number;
+  /** R32-3: the non-index key IDs already destroyed when the capture this projection state came from was taken. */
+  destroyedKeys: string[];
 }
 
 /**
@@ -247,6 +249,7 @@ interface IndexedPrefix {
  */
 const STAMP_VERSION = 'foundry-index-stamp/2';
 const HEX64 = /^[0-9a-f]{64}$/u;
+const KEY_ID = /^[0-9a-f]{32}$/u;
 
 function isSafeCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -264,6 +267,7 @@ function parseIndexed(text: unknown): IndexedPrefix | undefined {
   const valid = prefix !== null && typeof prefix === 'object' && prefix.sealed !== null && typeof prefix.sealed === 'object'
     && isSafeCount(prefix.sealed.segment) && typeof prefix.sealed.hash === 'string' && HEX64.test(prefix.sealed.hash)
     && isSafeCount(prefix.sealed.lastEventSequence) && isSafeCount(prefix.lastEventSequence) && Array.isArray(prefix.open)
+    && Array.isArray(prefix.destroyedKeys) && prefix.destroyedKeys.every(id => typeof id === 'string' && KEY_ID.test(id))
     && prefix.open.every(stream => stream !== null && typeof stream === 'object' && isSafeCount(stream.segment)
       && typeof stream.name === 'string' && isSafeCount(stream.bytes) && stream.bytes > 0
       && typeof stream.sha256 === 'string' && HEX64.test(stream.sha256));
@@ -300,13 +304,14 @@ function prefixesOf(indexed: IndexedPrefix | undefined): Map<string, number> {
   return new Map((indexed?.open ?? []).map(stream => [`${stream.segment}/${stream.name}`, stream.bytes]));
 }
 
-/** R32-1: the record of what `replay` covers, as stored in a generation's `meta` table. */
-function indexedRecord(replay: Replay): string {
-  const { sealed, openStreams, lastEventSequence } = replay.boundary;
+/** R32-1, R32-3: the record of what a capture covers, as stored in a generation's `meta` table. */
+function indexedRecord(input: Capture): string {
+  const { sealed, openStreams, lastEventSequence } = input.replay.boundary;
   const record: IndexedPrefix = {
     sealed: { segment: sealed.segment, hash: sealed.hash, lastEventSequence: sealed.lastEventSequence },
     open: openStreams.map(({ segment, name, bytes, sha256 }) => ({ segment, name, bytes, sha256 })),
     lastEventSequence,
+    destroyedKeys: [...input.destroyedKeys],
   };
   return JSON.stringify(record);
 }
@@ -322,8 +327,12 @@ function indexedRecord(replay: Replay): string {
  * full rebuild, never an incremental update and never "done": an incremental update applies events by sequence number,
  * and two histories ending at the same sequence would apply nothing.
  */
-function provenBy(indexed: IndexedPrefix | undefined, replay: Replay): boolean {
+function provenBy(indexed: IndexedPrefix | undefined, replay: Replay, destroyedKeys: readonly string[]): boolean {
   if (indexed === undefined) return false;
+  // R32-3: a key destroyed since this projection state was captured (erase step 2 after a refresh in the step-1
+  // window) forces a full rebuild, so rows written while that key was live (a custom collection name) cannot survive.
+  const recordedDestroyed = new Set(indexed.destroyedKeys);
+  if (!destroyedKeys.every(id => recordedDestroyed.has(id))) return false;
   if (replay.boundary.lastEventSequence < indexed.lastEventSequence) return false;
   if (replay.chain[indexed.sealed.segment] !== indexed.sealed.hash) return false;
   if (replay.boundary.sealed.segment < indexed.sealed.segment) return false;
@@ -382,7 +391,7 @@ type Capture = ReturnType<typeof capture>;
 
 /** R31-1, R32-1: the proof for a capture under the index writer lock (see `provenBy`). */
 function vaultExtendsIndexed(input: Capture): boolean {
-  return provenBy(input.indexed, input.replay);
+  return provenBy(input.indexed, input.replay, input.destroyedKeys);
 }
 
 function openPublished(ctx: Context, input: Capture, id: string): SqlDriver {
@@ -443,7 +452,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
       .run(id, input.stamp, version);
   }
   const path = indexPath(ctx, id);
-  const record = indexedRecord(input.replay);
+  const record = indexedRecord(input);
   const key = stageIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, id);
   let result: ProjectionResult;
   try {
@@ -517,7 +526,7 @@ function updateLocked(ctx: Context, input: Capture): ProjectionResult {
       }
       // R32-2: the status copy goes first: a stop between the projection commit and the catalog commit below leaves
       // no copy, so a read-only status reports "index must be rebuilt" until the next update writes it again.
-      const record = indexedRecord(input.replay);
+      const record = indexedRecord(input);
       ctx.catalog.prepare('DELETE FROM generation_prefix WHERE generation=?').run(active);
       const result = applyIncremental(db, input.replay, ctx.options.projection, input.tombstone, changed => {
         hiddenChanged = changed;
@@ -641,9 +650,20 @@ export function readProvenIndexGeneration(options: IndexStoreOptions): ProvenInd
   const recorded = generation.active === null ? undefined : statusRecord(directory, generation.active);
   if (recorded === undefined) return { ...generation, proven: false };
   return withUnlock({ directory, vault, vaultId, policy }, options, credential => {
+    // R32-3: the current keyring's destroyed non-index keys, for the same destroyed-key condition as the writers.
+    const ring = decodeKeyring(readFileSync(join(vault, 'keyring', 'keyring.json')), credential, vaultId);
+    let destroyedKeys: string[];
+    try {
+      destroyedKeys = ring.keyring.keys.filter(entry => entry.kind !== 'index' && entry.state === 'destroyed')
+        .map(entry => entry.key_id);
+    } finally {
+      ring.masterKey.fill(0);
+      for (const key of ring.keys.values()) key.fill(0);
+      ring.labels.clear();
+    }
     const replay = openVaultReplay(vault, credential, options.verify, { prefixes: prefixesOf(recorded) });
     try {
-      return { ...generation, proven: provenBy(recorded, replay) };
+      return { ...generation, proven: provenBy(recorded, replay, destroyedKeys) };
     } finally {
       replay.close();
     }

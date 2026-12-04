@@ -902,3 +902,31 @@ test('R32-2: on an equal-size restore, redact status and erase status report ste
   assert.equal(JSON.parse((await restored.run(['redact', 'status', String(keptSeq)])).stdout).removedFromIndex, true);
   assert.equal(JSON.parse((await restored.run(['erase', 'status', COLLECTION])).stdout).removedFromIndex, true);
 });
+
+test('R32-3: a search between erase steps 1 and 2, then a stop after step 2: the next refresh rebuilds and no collection name stays in the decrypted index', async t => {
+  const h = await redactionHome(t);
+  const COLLECTION = 'partner/test-only-r32-custom';
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+  const partnerArchive = await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]);
+  await h.ok(['import', partnerArchive, '--profile', 'partner', '--collection', COLLECTION]);
+  const crashAt = at => ({ ...STDIN, hooks: { eraseCheckpoint: point => { if (point === at) throw new Error(`TEST ONLY crash at ${point}`); } } });
+  const indexDir = join(h.home, 'index');
+  const vaultDir = join(h.home, 'vault');
+  const named = () => {
+    const rows = withdrawalRows(indexDir, vaultDir);
+    return [...rows.hidden, ...rows.erased].filter(row => row.target === COLLECTION);
+  };
+  assert.notEqual((await h.run(['collection', 'erase', COLLECTION, '--confirm', COLLECTION], crashAt('after-event'))).code, 0);
+  // The step-1 window: a search publishes the withdrawal while the collection key is still live, name included.
+  assert.equal((await h.hits(WORDS.kept)).length, 1);
+  assert.ok(named().length > 0, 'the step-1 window wrote the collection name (its key was live)');
+  // The erase resumes and stops after step 2 (key destroyed, step 3 not run).
+  assert.notEqual((await h.run(['collection', 'erase', COLLECTION, '--confirm', COLLECTION], crashAt('after-keys'))).code, 0);
+  const before = readIndexGeneration(indexDir, vaultIdOf(vaultDir)).active;
+  // The next refresh sees a key destroyed since the generation's capture: a full rebuild, never an incremental update.
+  assert.equal((await h.hits(WORDS.kept)).length, 1);
+  assert.deepEqual(named(), [], 'no row of the decrypted hidden or erased table names the collection');
+  assert.notEqual(readIndexGeneration(indexDir, vaultIdOf(vaultDir)).active, before, 'the refresh rebuilt');
+  assert.equal((await h.hits(WORDS.partner)).length, 0);
+});
