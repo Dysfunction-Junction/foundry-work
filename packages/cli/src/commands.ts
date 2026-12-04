@@ -12,7 +12,7 @@ import { join, resolve as resolvePath } from 'node:path';
 import process from 'node:process';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import type { IndexStoreOptions } from 'foundry-index';
+import type { IndexStoreOptions, TombstoneSet } from 'foundry-index';
 import type { ConsentRecord, ProfileId, UserSensitivityRule } from 'foundry-profiles';
 import type { ImportResult } from 'importers';
 import type { ErasedTargets, UnlockSession } from 'vault';
@@ -21,7 +21,8 @@ import type { CommandRunner, CopyCheckpoint, FileSystemProbe } from 'vault/secon
 import { checkPathOperands, SECOND_COPY_COMMANDS } from './args.ts';
 import type { CommandName, SearchFilters } from './args.ts';
 import {
-  CliError, debugText, ERASE_CONSENT_NOTE, ERASE_LIMITS, errorLine, isRecoveryFormatError, mapError, usage,
+  CliError, debugText, ERASE_CONSENT_NOTE, ERASE_LIMITS, errorLine, IMPORT_REFUSED_REDACTED_TEXT, isRecoveryFormatError,
+  mapError, redactLimitsFor, usage,
 } from './errors.ts';
 import { fixedFileError, homeSystemError, isSystemError, withFixedFileErrors, withHomeSystemErrors } from './files.ts';
 
@@ -69,8 +70,15 @@ export interface CommandRequest {
   anchor?: string;
   /** P-2a `erase status`: a profile or a `<profile>/<name>` collection. */
   eraseSubject?: string;
+  /** P-2b `redact` / `redact status`: event sequence numbers (validated by the argument parser). */
+  redactSeqs?: number[];
   /** Keyed commands: which secret unlocks the vault. */
   credential?: 'passphrase' | 'recovery';
+  /**
+   * R34-3: `redact status` / `erase status` only. The temporary folder the supervisor created outside the home and
+   * removes (null: the OS temporary directory lies inside the home, so status reports not done and creates nothing).
+   */
+  statusScratch?: string | null;
   /**
    * `vault seal` / `vault session` only (R19-7): run the keyless, read-only drive check that comes before the
    * working-home lock and the secrets, instead of the command body.
@@ -143,6 +151,11 @@ export interface TestHooks {
    */
   eraseCheckpoint?: (point: 'after-event' | 'before-keys' | 'after-keys' | 'index-before-publish') => void;
   /**
+   * P-2b, inline only: a crash point of `foundry redact`. `after-event` (step 1 durable) and `index-before-publish`
+   * (inside the step-3 rebuild, before its publish).
+   */
+  redactCheckpoint?: (point: 'after-event' | 'index-before-publish') => void;
+  /**
    * R26-2, inline only: the copy-register read/replay of `profile erase` / `collection erase` / `erase status` fails.
    * `true` throws a `VaultFormatError` (the existing fault); an Error object is thrown as-is (R27-2: a hook that
    * carries an fs `code` such as EACCES exercises the "copies not counted" path, one without a code exercises INTERNAL).
@@ -190,6 +203,11 @@ class Context {
    * index update) and `done` (the final index update finished).
    */
   importStage: ImportStage = 'before';
+  /**
+   * R32-7: the tombstone set packed by Run A's lookup, reused by Run B's lookup (same command, command lock held) while
+   * Run B's own freshness check finds the same generation; packed again otherwise.
+   */
+  importTombstones: TombstoneSet | undefined = undefined;
   /** `vault reset-passphrase` failed in a way that may follow the atomic keyring replacement. */
   resetMayBeDone = false;
   /** `init` failed before the rename and left its staging folder (this name, inside H). */
@@ -229,6 +247,21 @@ async function indexOptions(ctx: Context, session: UnlockSession): Promise<Index
     directory: ctx.paths.index, vaultDirectory: ctx.paths.vault, credential: { session },
     projection: { ...base, checkpoint: () => maybeCollectGarbage() },
   };
+}
+
+/**
+ * R34-1 (A-49): refuse an OLDER keyring (a restored backup) FIRST, at the start of every command that writes (search,
+ * import, redact, erase, index rebuild), before any vault, keyring or catalog write. The profile commands that can
+ * publish the keyring (profile add, consent record, collection prompt-policy) and vault reset-passphrase refuse too:
+ * each publish raises the version by one, so otherwise a few of them could lift an older keyring to the floor and
+ * around the refusal. R35-1: the second-copy commands (vault copy init, seal, session) refuse only when they would
+ * publish, that is when they create `me/system`'s key on first use (`systemKeyId`); otherwise their restore behaviour
+ * (P-2a's reseal of a restored keyring) is P-3's and P-4's. Read-only. The index writer paths
+ * repeat the same check; status commands do not throw (they report the step as not done).
+ */
+async function refuseOlderKeyring(ctx: Context, session: UnlockSession): Promise<void> {
+  const { assertKeyringNotOlder } = await import('foundry-index');
+  assertKeyringNotOlder({ directory: ctx.paths.index, vaultDirectory: ctx.paths.vault, credential: { session } });
 }
 
 /** Run `work` with one session that is disposed in `finally`. */
@@ -362,6 +395,7 @@ async function verify(ctx: Context): Promise<void> {
 
 async function rebuild(ctx: Context): Promise<void> {
   await keyed(ctx, async session => {
+    await refuseOlderKeyring(ctx, session);
     const options = await indexOptions(ctx, session);
     const { rebuildIndex } = await import('foundry-index');
     stall(ctx.hooks);
@@ -374,6 +408,7 @@ async function rebuild(ctx: Context): Promise<void> {
 async function search(ctx: Context): Promise<void> {
   const query = ctx.request.query ?? '';
   await keyed(ctx, async session => {
+    await refuseOlderKeyring(ctx, session);
     const options = await indexOptions(ctx, session);
     const { searchIndex, updateIndex } = await import('foundry-index');
     stall(ctx.hooks);
@@ -392,7 +427,8 @@ async function search(ctx: Context): Promise<void> {
     }));
     if (ctx.request.json) ctx.out({ results });
     else if (results.length === 0) ctx.out('No results.\n');
-    else ctx.out(results.map(r => `${r.date}  ${r.source}  ${r.snippet}\n`).join(''));
+    // A-49: each line names its event sequence number, so a redaction target can be picked without --json.
+    else ctx.out(results.map(r => `${r.date}  ${r.source}  event ${r.eventSeq}  ${r.snippet}\n`).join(''));
   });
 }
 
@@ -400,7 +436,15 @@ async function resetPassphraseCommand(ctx: Context): Promise<void> {
   const passphrase = requireNewPassphrase(ctx);
   const recovery = text(ctx.request.secrets.recoveryKey, 'recovery key');
   const id = await vaultId(ctx);
-  const { resetPassphrase } = await import('vault');
+  const { decodeRecoveryKey, resetPassphrase } = await import('vault');
+  // R34-1: a passphrase reset publishes the keyring (next version), so an older keyring is refused first here too.
+  const { assertKeyringNotOlder } = await import('foundry-index');
+  const recoveryKey = decodeRecoveryKey(recovery);
+  try {
+    assertKeyringNotOlder({ directory: ctx.paths.index, vaultDirectory: ctx.paths.vault, credential: { recoveryKey } });
+  } finally {
+    recoveryKey.fill(0);
+  }
   stall(ctx.hooks);
   try {
     resetPassphrase(ctx.paths.keyring, id, recovery, { passphrase });
@@ -426,6 +470,8 @@ export interface ImportSummary {
   itemsAdded: number;
   itemsAlreadyPresent: number;
   itemsSkipped: number;
+  /** A-49: items whose bytes match a redaction tombstone, refused before anything else (Run A: every archive item once). */
+  itemsRefusedRedacted: number;
   skippedByReason: Record<string, number>;
   partsCount: number;
   parts: string[];
@@ -443,6 +489,8 @@ export function summarise(runA: ImportResult, runB: ImportResult | undefined, co
     itemsAdded: runA.totalItemsImported + (runB?.totalItemsImported ?? 0),
     itemsAlreadyPresent: runA.totalItemsSkipped - runA.totalItemsErrored,
     itemsSkipped: last.totalItemsErrored,
+    // A-49: Run B reads the whole archive again and refuses the same items again, so the count comes from Run A only.
+    itemsRefusedRedacted: runA.totalItemsRefusedRedacted ?? 0,
     skippedByReason,
     partsCount: last.partsCount,
     parts: last.parts,
@@ -629,8 +677,12 @@ async function importRun(
   let writer: ReturnType<typeof vault.VaultWriter.open> | undefined;
   let lookup: ReturnType<typeof openItemKeyLookup> | undefined;
   let archive: Awaited<ReturnType<typeof openParts>> | undefined;
+  let tombstoneKey: Buffer | undefined;
   let batches = 0;
   try {
+    // A-49: the vault-wide tombstone key, derived with the codec's `tombstoneKey` (= `vaultKey(MK, vaultId,
+    // 'tombstone')`) like every other derived key, and zeroed in `finally`.
+    tombstoneKey = vault.tombstoneKey(unlocked.masterKey, id);
     archive = await openParts(parts);
     const opened = writer = vault.VaultWriter.open(ctx.paths.vault, unlocked);
     // Counts the events this command durably stored: a batch counts once `appendBatch` has returned.
@@ -643,7 +695,8 @@ async function importRun(
       },
       closeSegment: () => opened.closeSegment(),
     };
-    lookup = openItemKeyLookup(options);
+    lookup = openItemKeyLookup(options, { tombstones: ctx.importTombstones });
+    ctx.importTombstones = lookup.tombstones;
     stall(ctx.hooks);
     return await importers.importArchive({
       archive,
@@ -676,6 +729,8 @@ async function importRun(
       vaultDir: ctx.paths.vault,
       unlocked,
       itemKeys: lookup,
+      // A-49, R31-6: the tombstone set comes from the same lookup (one freshness check, no vault scan of its own).
+      tombstones: { key: tombstoneKey, set: lookup.tombstones },
       batchMaxBytes: IMPORT_BATCH_MAX_BYTES,
       batchMaxItems: IMPORT_BATCH_MAX_ITEMS,
       // Not called while `itemKeys` is given; bound to this run's unlocked keyring for type safety.
@@ -692,6 +747,7 @@ async function importRun(
         try {
           await archive?.close();
         } finally {
+          tombstoneKey?.fill(0);
           unlocked.masterKey.fill(0);
           for (const key of unlocked.keys.values()) key.fill(0);
         }
@@ -717,6 +773,7 @@ async function importCommand(ctx: Context): Promise<void> {
   }
 
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     // An earlier command may have stopped inside a segment seal (a pending HEAD). The read-only replay of the index
     // update or profile state refuses that state; only the vault writer recovers it. So: writer first. (It completes
     // or rolls back an EARLIER command's seal and stores no imported item.)
@@ -736,11 +793,14 @@ async function importCommand(ctx: Context): Promise<void> {
     const options = await indexOptions(ctx, session);
     const { updateIndex } = await import('foundry-index');
     const { ensureCollectionKeys } = await import('vault');
-    updateIndex(options); // catch-up after an earlier crash: the item-key lookup needs a current index
+    // Catch-up after an earlier crash: the item-key lookup (which also reads the A-49 tombstone set) needs a current
+    // index.
+    updateIndex(options);
     const path = ctx.request.path!;
     const parts = await resolveArchiveParts(path);
     const stamps = await stampParts(parts);
     ctx.importStage = 'runA';
+    ctx.importTombstones = undefined; // R32-7: one set per import command
     const runA = await importRun(
       ctx,
       session,
@@ -804,6 +864,7 @@ async function importCommand(ctx: Context): Promise<void> {
     const reasons = Object.entries(summary.skippedByReason).map(([code, count]) => `${code} ${count}`).join(', ');
     ctx.out(`Imported ${summary.itemsAdded} new item(s); ${summary.itemsAlreadyPresent} item(s) were already stored.\n`
       + `Skipped: ${summary.itemsSkipped}${reasons ? ` (${reasons})` : ''}.\n`
+      + `${IMPORT_REFUSED_REDACTED_TEXT}: ${summary.itemsRefusedRedacted}.\n`
       + `Parts seen: ${summary.partsCount}. Unrecognised entries: ${summary.unrecognisedEntries}.\n`
       + (summary.collectionsCreated > 0 ? `New collection keys: ${summary.collectionsCreated}.\n` : ''));
   });
@@ -818,6 +879,7 @@ async function profileAddCommand(ctx: Context): Promise<void> {
       : profiles.assertDisplayName(ctx.request.displayName);
 
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     await recoverVaultWriter(ctx, session, id);
     stall(ctx.hooks);
     const result = profiles.addProfile(ctx.paths.vault, { session }, { profile, displayName });
@@ -904,6 +966,7 @@ async function consentRecordCommand(ctx: Context): Promise<void> {
   const note = profiles.assertConsentNoteForBasis(basis, ctx.request.note);
 
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     await recoverVaultWriter(ctx, session, id);
     stall(ctx.hooks);
     const result = profiles.recordConsent(ctx.paths.vault, { session }, { profile, basis, note });
@@ -960,6 +1023,7 @@ async function collectionPromptPolicyCommand(ctx: Context): Promise<void> {
   const allowChildModelPrompts = Boolean(ctx.request.childPrompts);
 
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     await recoverVaultWriter(ctx, session, id);
     stall(ctx.hooks);
     const result = profiles.setCollectionPromptPolicy(ctx.paths.vault, { session }, {
@@ -1071,10 +1135,13 @@ function erasureCopiesOf(vault: VaultModule, ctx: Context, session: UnlockSessio
 }
 
 type RecoveryValue = 'recovery-needed';
+/** R32-2: step 3 from a read-only status when the vault does not provably extend what the index generation covers. */
+type RebuildValue = 'rebuild-needed';
+const REBUILD_TEXT = 'not yet (index must be rebuilt)';
 
 interface ErasureStateValue {
   hidden: boolean | RecoveryValue;
-  removedFromIndex: boolean | RecoveryValue;
+  removedFromIndex: boolean | RecoveryValue | RebuildValue;
   keyDestroyed:
     | { onCopies: number; ofCopies: number; stillHolding: readonly string[] }
     | { copiesCounted: false; onWorkingKeyring: boolean }
@@ -1084,8 +1151,8 @@ interface ErasureStateValue {
 /** R26-2: the fixed text of a state that only the matching writer can recover (the erase command recovers it). */
 const RECOVERY_TEXT = 'recovery needed (run the same erase again to finish it)';
 
-function yesNo(value: boolean | RecoveryValue): string {
-  return value === 'recovery-needed' ? RECOVERY_TEXT : value ? 'yes' : 'no';
+function yesNo(value: boolean | RecoveryValue | RebuildValue): string {
+  return value === 'recovery-needed' ? RECOVERY_TEXT : value === 'rebuild-needed' ? REBUILD_TEXT : value ? 'yes' : 'no';
 }
 
 function keyLine(keyDestroyed: ErasureStateValue['keyDestroyed']): string {
@@ -1128,6 +1195,7 @@ async function eraseCommand(ctx: Context): Promise<void> {
   const index = await import('foundry-index');
   const secondCopy = await import('vault/second-copy');
   await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
     const options = await indexOptions(ctx, session);
     const checkpoint = ctx.hooks.eraseCheckpoint;
     const base = options.projection ?? {};
@@ -1161,11 +1229,153 @@ async function eraseStatusCommand(ctx: Context): Promise<void> {
   const secondCopy = await import('vault/second-copy');
   await keyed(ctx, async (session, id) => {
     stall(ctx.hooks);
+    // R32-2: the status runs the index's prefix proof, read-only (it never rebuilds).
+    const options = { ...await indexOptions(ctx, session), statusScratch: ctx.request.statusScratch };
     const state = profiles.erasureStatus(ctx.paths.vault, { session }, target, {
-      index: { generation: () => index.readIndexGeneration(ctx.paths.index, id) },
+      index: { generation: () => index.readProvenIndexGeneration(options) },
       copies: () => erasureCopiesOf(secondCopy, ctx, session, id),
     });
     printErasureState(ctx, state, false);
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// P-2b: erase one item by redaction (Architecture 5.7, A-49). Three states per target on three lines (text) or three
+// fields (`--json`), never one word; the key state is the fixed "not yet" until `foundry vault rekey` (P-2c). A
+// redaction never reads the second-copy register: no key is destroyed, so there is nothing to count.
+
+interface RedactionStateValue {
+  seq: number;
+  hidden: boolean | RecoveryValue;
+  removedFromIndex: boolean | RecoveryValue | RebuildValue;
+  keyDestroyed: 'not-yet';
+  itemsHidden: number | null;
+  /** F1: hidden only because its bytes match the redaction of this other event. */
+  sameBytesAs: number | null;
+}
+
+const REDACT_RECOVERY_TEXT = 'recovery needed (run the same redact again to finish it)';
+const KEY_NOT_YET_TEXT = 'not yet (the encrypted original stays in the vault until `foundry vault rekey`, P-2c)';
+
+function redactYesNo(value: boolean | RecoveryValue | RebuildValue): string {
+  return value === 'recovery-needed' ? REDACT_RECOVERY_TEXT : value === 'rebuild-needed' ? REBUILD_TEXT : value ? 'yes' : 'no';
+}
+
+function itemsHiddenText(count: number | null): string {
+  return count === null ? 'not counted (the original can no longer be read)' : String(count);
+}
+
+/**
+ * The three state fields of one target (`--json`), plus its sequence and count. F1: `sameBytesAs` is added only when
+ * the target is hidden because its bytes match another event's redaction.
+ */
+function redactionJson(state: RedactionStateValue) {
+  return {
+    seq: state.seq, hidden: state.hidden, removedFromIndex: state.removedFromIndex, keyDestroyed: state.keyDestroyed,
+    itemsHidden: state.itemsHidden,
+    ...(state.sameBytesAs === null ? {} : { sameBytesAs: state.sameBytesAs }),
+  };
+}
+
+function redactionLines(state: RedactionStateValue): string {
+  return `Event ${state.seq}:\n`
+    + `  Hidden: ${redactYesNo(state.hidden)}${state.sameBytesAs === null ? '' : ` (same bytes as redacted event ${state.sameBytesAs})`}\n`
+    + `  Removed from the index: ${redactYesNo(state.removedFromIndex)}\n`
+    + `  Key destroyed: ${KEY_NOT_YET_TEXT}\n`
+    + `  Items hidden: ${itemsHiddenText(state.itemsHidden)}\n`;
+}
+
+async function redactCommand(ctx: Context): Promise<void> {
+  const seqs = ctx.request.redactSeqs;
+  if (seqs === undefined || seqs.length === 0) throw usage('give one or more event sequence numbers');
+  const profiles = await import('foundry-profiles');
+  const index = await import('foundry-index');
+  await keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
+    const options = await indexOptions(ctx, session);
+    const checkpoint = ctx.hooks.redactCheckpoint;
+    const base = options.projection ?? {};
+    const rebuildOptions: IndexStoreOptions = checkpoint === undefined ? options : {
+      ...options,
+      projection: { ...base, checkpoint: (phase, position) => {
+        base.checkpoint?.(phase, position);
+        checkpoint('index-before-publish');
+      } },
+    };
+    stall(ctx.hooks);
+    // A fresh credential was just read (never a key cache). The vault writer recovers inside step 1, the index writer
+    // inside step 3.
+    const result = profiles.redactEvents(ctx.paths.vault, { session }, seqs, {
+      index: {
+        generation: () => index.readIndexGeneration(ctx.paths.index, id),
+        ensure: isCurrent => index.rebuildIndexUnlessCurrent(rebuildOptions, isCurrent),
+      },
+      ...(checkpoint === undefined ? {} : { checkpoint }),
+    });
+    // R31-10: the disclosure follows the target kinds (byte refusal is promised only for item targets).
+    const limits = redactLimitsFor(result.redactions.map(state => state.target));
+    if (ctx.request.json) {
+      ctx.out({
+        redactions: result.redactions.map(redactionJson), itemsHiddenTotal: result.itemsHiddenTotal,
+        limits: limits.slice(1),
+      });
+      return;
+    }
+    ctx.out(result.redactions.map(redactionLines).join('')
+      + `Items hidden in total: ${itemsHiddenText(result.itemsHiddenTotal)}\n`
+      + `\n${limits.join('\n')}\n`);
+  });
+}
+
+/**
+ * F2: the redactable consent records and custom bindings of an erased subject. A custom collection name is user text,
+ * printed only with --reveal (R14); a consent note is never printed. The vault writer recovers first, as `consent list`.
+ */
+async function redactCandidatesCommand(ctx: Context): Promise<void> {
+  const profiles = await import('foundry-profiles');
+  await keyed(ctx, async (session, id) => {
+    await recoverVaultWriter(ctx, session, id);
+    stall(ctx.hooks);
+    const result = profiles.redactionCandidates(ctx.paths.vault, { session }, ctx.request.targetProfile);
+    const reveal = ctx.request.reveal === true;
+    const shown = result.candidates.map(c => ({
+      seq: c.seq, kind: c.kind,
+      ...(c.collection === null ? {} : reveal ? { collection: c.collection } : { collectionNameHidden: true }),
+    }));
+    if (ctx.request.json) {
+      ctx.out({ profile: result.profile, erased: result.erased, candidates: shown });
+      return;
+    }
+    if (!result.erased) {
+      ctx.out(`Nothing to redact: ${result.profile} is not erased and has no erased collection.\n`);
+      return;
+    }
+    if (result.candidates.length === 0) {
+      ctx.out(`Nothing left to redact for ${result.profile}.\n`);
+      return;
+    }
+    const what = (c: { collection: string | null }) => c.collection === null ? 'consent record'
+      : reveal ? `collection name ${c.collection}` : 'custom collection name (add --reveal to show it)';
+    ctx.out(result.candidates.map(c => `event ${c.seq}  ${c.kind}  ${what(c)}\n`).join('')
+      + `Redact them with: foundry redact <event> [<event> ...] --confirm <the same numbers, comma-separated>\n`);
+  });
+}
+
+/** Read-only: no writer is opened; a state that needs the vault writer's recovery prints "recovery needed". */
+async function redactStatusCommand(ctx: Context): Promise<void> {
+  const seq = ctx.request.redactSeqs?.[0];
+  if (seq === undefined) throw usage('give one event sequence number');
+  const profiles = await import('foundry-profiles');
+  const index = await import('foundry-index');
+  await keyed(ctx, async (session, id) => {
+    stall(ctx.hooks);
+    // R32-2: the status runs the index's prefix proof, read-only (it never rebuilds).
+    const options = { ...await indexOptions(ctx, session), statusScratch: ctx.request.statusScratch };
+    const state = profiles.redactionStatus(ctx.paths.vault, { session }, seq, {
+      index: { generation: () => index.readProvenIndexGeneration(options) },
+    });
+    if (ctx.request.json) ctx.out(redactionJson(state));
+    else ctx.out(redactionLines(state));
   });
 }
 
@@ -1268,6 +1478,18 @@ async function appendCopyEvent(
 /** `me`'s `system` collection key (created on first use), for the `copy.*` events. */
 async function systemKeyId(ctx: Context, session: UnlockSession, id: string): Promise<string> {
   const vault = await import('vault/second-copy');
+  // R35-1 (A-49): creating the key publishes the keyring (one version up), so an older keyring is refused first, and
+  // only then: a keyring that already holds the key publishes nothing (the P-2a reseal of a restored keyring).
+  const unlocked = vault.decodeKeyring(readKeyring(ctx), { session }, id);
+  let existing: string | undefined;
+  try {
+    existing = vault.collectionKeyId(unlocked, PROFILE, 'system');
+  } finally {
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+    unlocked.labels.clear();
+  }
+  if (existing === undefined) await refuseOlderKeyring(ctx, session);
   const keyId = vault.ensureCollectionKeys(ctx.paths.keyring, id, { session }, PROFILE, ['system']).keyIds.get('system');
   if (keyId === undefined) throw new CliError('INTERNAL', 'internal error: the system collection key is missing');
   return keyId;
@@ -1827,6 +2049,9 @@ const BODIES: Readonly<Record<CommandName, (ctx: Context) => Promise<void>>> = {
   'profile erase': eraseCommand,
   'collection erase': eraseCommand,
   'erase status': eraseStatusCommand,
+  'redact': redactCommand,
+  'redact status': redactStatusCommand,
+  'redact candidates': redactCandidatesCommand,
 };
 
 /** The P-3 path operands as typed and as resolved, for removal from `--debug` text (finding 16). */

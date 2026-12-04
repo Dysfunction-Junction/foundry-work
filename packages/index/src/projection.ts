@@ -130,7 +130,15 @@ function saveProgress(stmts: Statements, phase: string, version: number, positio
   stmts.saveProgress.run(phase, version, position);
 }
 
-function recordHidden(stmts: Statements, entry: VaultReplayItem): void {
+/**
+ * R31-3 (A-49): `destroyed` holds the non-index key IDs already destroyed when this capture started. A `key.destroyed`
+ * event whose body names such a key (`key_id`, R26-5) records its collection by key ID only: every record under that
+ * key now replays as `skipped` (hidden by scope `key`), and the importer refuses the name from the vault's own
+ * `key.destroyed` event, never from these rows. So the literal (possibly custom) collection name is written only
+ * while its key is still active (the A-48 step-1 window); the new generation that every erasure builds after
+ * destroying the key (step 3) holds no name.
+ */
+function recordHidden(stmts: Statements, entry: VaultReplayItem, destroyed?: ReadonlySet<string>): void {
   const insert = stmts.insertHidden;
   if (entry.type === 'skipped') {
     insert.run('key', entry.keyId);
@@ -139,6 +147,7 @@ function recordHidden(stmts: Statements, entry: VaultReplayItem): void {
   if (entry.type !== 'event') return;
   const { kind, profile, collection } = entry.event;
   const body = object(entry.event.body, 'withdrawal body');
+  const keyGone = kind === 'key.destroyed' && typeof body.key_id === 'string' && destroyed?.has(body.key_id) === true;
   let targets = 0;
   for (const [scope, field] of [['item', 'item_id'], ['collection', 'collection'], ['profile', 'profile'],
     ['key', 'key_id'], ['tombstone', 'tombstone']] as const) {
@@ -146,6 +155,10 @@ function recordHidden(stmts: Statements, entry: VaultReplayItem): void {
     const target = string(body[field], field);
     if (scope === 'tombstone' && !/^[0-9a-f]{64}$/u.test(target)) {
       throw new IndexError('PROJECTION', 'Expected a lowercase hexadecimal tombstone HMAC.');
+    }
+    if (scope === 'collection' && keyGone) {
+      targets++;
+      continue;
     }
     insert.run(scope, target);
     // R26-3: an erasure (A-48 step 1) also blocks the importer item keys of its target.
@@ -239,15 +252,23 @@ function* clearingFrames(replay: Replay, location: Blob['location'], status: { c
   }
 }
 
+/**
+ * A-49 (P-2b): HMAC-SHA256(tombstone key, the blob's plaintext), fed frame by frame (each frame zeroed after use). This
+ * is the one digest the index matches against `redaction.applied` tombstones; the importer feeds the same bytes.
+ */
+export function blobTombstone(replay: Replay, location: Blob['location'], tombstoneKey: Uint8Array): string {
+  const digest = createHmac('sha256', tombstoneKey);
+  for (const frame of clearingFrames(replay, location, { complete: false })) digest.update(frame);
+  return digest.digest('hex');
+}
+
 function projectBlob(
   stmts: Statements, replay: Replay, entry: Blob, tombstoneKey: Uint8Array | undefined,
   derive: ProjectionOptions['derive'],
 ): void {
   const { keyId, blobId, location } = entry;
   if (tombstoneKey && stmts.hasItemForBlob.get(keyId, blobId)) {
-    const digest = createHmac('sha256', tombstoneKey);
-    for (const frame of clearingFrames(replay, location, { complete: false })) digest.update(frame);
-    if (stmts.hasTombstone.get(digest.digest('hex'))) {
+    if (stmts.hasTombstone.get(blobTombstone(replay, location, tombstoneKey))) {
       stmts.deleteTombstonedOrigin.run(keyId, blobId);
       return;
     }
@@ -287,13 +308,24 @@ function projectBlob(
   }
 }
 
-function finish(db: SqlDriver, stmts: Statements, version: number, lastEventSeq: number, skipped: number): void {
+/**
+ * R32-1 (A-49): the meta key of the indexed-vault record (the vault prefix the projection covers, see the store). It is
+ * written in the SAME transaction as the projection progress (`finish`), so a cursor never exists without the prefix
+ * it was computed against.
+ */
+export const INDEXED_VAULT_META = 'indexed_vault';
+
+function finish(
+  db: SqlDriver, stmts: Statements, version: number, lastEventSeq: number, skipped: number, indexed?: string,
+): void {
   if (db.prepare('SELECT 1 FROM items WHERE derived=0 LIMIT 1').get()) {
     throw new IndexError('PROJECTION', 'An unhidden item refers to a missing blob under its collection key.');
   }
   purge(db);
   projectGraph(db);
   for (const phase of ['hidden', 'events', 'blobs', 'complete']) saveProgress(stmts, phase, version, lastEventSeq);
+  if (indexed === undefined) db.prepare('DELETE FROM meta WHERE key=?').run(INDEXED_VAULT_META);
+  else db.prepare('INSERT OR REPLACE INTO meta VALUES (?, ?)').run(INDEXED_VAULT_META, indexed);
   db.prepare("INSERT OR REPLACE INTO meta VALUES ('skipped_records', ?)").run(String(skipped));
   db.prepare("DELETE FROM meta WHERE key IN ('rebuild_hidden_done', 'rebuild_blob_cursor')").run();
   // Merge residual FTS segments and remove obsolete terms from the searchable snapshot.
@@ -315,7 +347,8 @@ function requireForward(last: number, replay: Replay): number {
 /** Apply new events atomically while removing records made invisible since the last update. */
 export function applyIncremental(
   db: SqlDriver, replay: Replay, options: ProjectionOptions = {}, tombstoneKey?: Uint8Array,
-  beforeApply?: (hiddenChanged: boolean) => void, beforeCommit?: () => void,
+  beforeApply?: (hiddenChanged: boolean) => void, beforeCommit?: () => void, destroyedKeys?: ReadonlySet<string>,
+  indexed?: string,
 ): ProjectionResult {
   const version = validateVersion(options);
   const stmts = prepareStatements(db);
@@ -323,7 +356,7 @@ export function applyIncremental(
     const last = progress(db, 'complete', version);
     const lastEventSeq = requireForward(last, replay);
     const hiddenBefore = db.prepare('SELECT count(*) AS n FROM hidden').get()?.n;
-    for (const entry of replay.replay({ withdrawalsOnly: true })) recordHidden(stmts, entry);
+    for (const entry of replay.replay({ withdrawalsOnly: true })) recordHidden(stmts, entry, destroyedKeys);
     const hiddenChanged = hiddenBefore !== db.prepare('SELECT count(*) AS n FROM hidden').get()?.n;
     beforeApply?.(hiddenChanged);
     purge(db);
@@ -332,7 +365,10 @@ export function applyIncremental(
       if (entry.type === 'event' && entry.seq > last) projectEvent(stmts, entry);
       if (entry.type === 'blob') projectBlob(stmts, replay, entry, key, options.derive);
     }
-    finish(db, stmts, version, lastEventSeq, replay.skipped);
+    // R32-1: every event the lookup's pending keys stand for is in the replayed (proven) vault, so its key is in
+    // item_keys now; a pending key of another history has no event here and is dropped with the rest.
+    db.exec('DELETE FROM item_keys_pending');
+    finish(db, stmts, version, lastEventSeq, replay.skipped, indexed);
     beforeCommit?.();
     return { lastEventSeq, skipped: replay.skipped, hiddenChanged };
   });
@@ -369,8 +405,11 @@ function replayBatches(
 /** Resume only with the same authenticated replay boundary and deriver version. */
 export function applyRebuild(
   db: SqlDriver, replay: Replay, options: ProjectionOptions = {}, tombstoneKey?: Uint8Array,
+  destroyedKeys?: ReadonlySet<string>, indexed?: string,
 ): ProjectionResult {
   const version = validateVersion(options);
+  // A rebuild starts from an empty generation, or resumes one staged with the same stamp (the same vault): a cursor
+  // ahead of this vault cannot be rebuilt over, so this error stays (R32-1).
   const lastEventSeq = requireForward(progress(db, 'complete', version), replay);
   const result = { lastEventSeq, skipped: replay.skipped, hiddenChanged: false };
   if (db.prepare("SELECT 1 FROM projection_state WHERE projection='complete'").get()) return result;
@@ -383,7 +422,7 @@ export function applyRebuild(
         if (entry.seq <= cursor) return;
         cursor = entry.seq;
       }
-      recordHidden(stmts, entry);
+      recordHidden(stmts, entry, destroyedKeys);
     };
     replayBatches(db, replay.replay({ withdrawalsOnly: true }), write,
       () => saveProgress(stmts, 'hidden', version, cursor), () => options.checkpoint?.('hidden', cursor));
@@ -410,6 +449,6 @@ export function applyRebuild(
     if (blob) options.checkpoint?.('blobs', blob);
     else options.checkpoint?.('events', seq);
   });
-  transaction(db, () => finish(db, stmts, version, lastEventSeq, replay.skipped));
+  transaction(db, () => finish(db, stmts, version, lastEventSeq, replay.skipped, indexed));
   return result;
 }

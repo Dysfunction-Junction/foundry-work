@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { existsSync, mkdtempDisposableSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempDisposableSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { decodeKeyring, openVaultReplay, retireIndexKey, UnlockSession, unlockVault } from 'vault';
 import {
-  applyIncremental, initializeSchema, openItemKeyLookup, openSqlDriver, rebuildIndex, search, searchIndex, updateIndex,
+  applyIncremental, assertKeyringNotOlder, initializeSchema, openItemKeyLookup, openSqlDriver, rebuildIndex, search, searchIndex, updateIndex,
 } from '../dist/index.js';
 import { ids, note, syntheticVault, systemEvent, tombstone } from './fixture.mjs';
 
@@ -136,7 +136,11 @@ test('two-pass rebuild equals real incremental batches across every table after 
   assert.notEqual(catalog(options).active, first);
   assert.equal(vault.unlock().keyring.keys.find(key => key.key_id === first).state, 'destroyed');
   const rebuilt = readGeneration(vault, options, db => canonical(db));
-  assert.deepEqual(rebuilt, canonical(incremental));
+  // R32-1: the store's generation also holds its indexed-vault record (the prefix its projection covers, written with
+  // the progress); the bare applyIncremental call above has no store and records none. Every projection row is equal.
+  const record = rebuilt.meta.filter(row => JSON.parse(row).key === 'indexed_vault');
+  assert.equal(record.length, 1, 'the published generation records the vault prefix it covers');
+  assert.deepEqual({ ...rebuilt, meta: rebuilt.meta.filter(row => !record.includes(row)) }, canonical(incremental));
   assert.equal(rebuilt.graph_edge_evidence.length, 1);
   assert.equal(rebuilt.graph_positions.length, 1);
   assert.equal(rebuilt.vectors.length, 0);
@@ -194,7 +198,9 @@ test('a changed replay boundary discards partial work and an older vault is reje
   assert.deepEqual(searchIndex(options, 'needle').map(hit => hit.item_id), ['visible']);
   assert.equal(vault.unlock().keyring.keys.find(key => key.key_id === stale).state, 'destroyed');
   writeFileSync(vault.keyring, olderRing);
-  assert.throws(() => searchIndex(options, 'needle'), { code: 'PROJECTION' });
+  // R34-1: an older keyring is refused with the dedicated code, by readers and writers alike.
+  assert.throws(() => searchIndex(options, 'needle'), { code: 'KEYRING_OLDER' });
+  assert.throws(() => updateIndex(options), { code: 'KEYRING_OLDER' });
 });
 
 test('projection authenticates and clears all frames after a deriver stops early', t => {
@@ -463,3 +469,29 @@ test('A-42: a wrong passphrase fails with AUTH and a keyring changed during the 
 // P-2a fix round 1 (R26): the review r1 index tests live in their own module; importing it here runs them.
 await import('./r1.test.mjs');
 await import('./r2.test.mjs');
+
+test('R34-1: the older-keyring check before a writer reads a catalog left with a hot journal (it rolls it back) instead of failing', t => {
+  const { vault, options, temp } = fixture(t);
+  vault.write(writer => note(writer, 'initial', 'TEST ONLY hot journal needle'));
+  updateIndex(options);
+  const committed = catalog(options);
+  // A writer stopped inside a catalog transaction: copy the index folder while the transaction (and its rollback
+  // journal) is open, then end the original cleanly.
+  const copy = join(temp.path, 'index-hot');
+  const live = new DatabaseSync(join(options.directory, 'generations.sqlite'), { timeout: 5000 });
+  try {
+    live.exec('PRAGMA cache_size=1; BEGIN IMMEDIATE; UPDATE catalog SET last_seq=last_seq+1000 WHERE singleton=1;');
+    for (let i = 0; i < 400; i++) live.exec(`CREATE TABLE test_only_spill_${i} (x)`);
+    assert.ok(existsSync(join(options.directory, 'generations.sqlite-journal')), 'the transaction holds a rollback journal');
+    cpSync(options.directory, copy, { recursive: true });
+    live.exec('ROLLBACK');
+  } finally {
+    live.close();
+  }
+  const hot = { ...options, directory: copy };
+  assert.ok(statSync(join(copy, 'generations.sqlite-journal')).size > 0, 'the copy holds a hot journal');
+  assertKeyringNotOlder(hot);
+  updateIndex(hot);
+  assert.equal(catalog(hot).last_seq, committed.last_seq, 'the stopped transaction was rolled back');
+  assert.deepEqual(searchIndex(hot, 'needle').map(hit => hit.item_id), ['initial']);
+});

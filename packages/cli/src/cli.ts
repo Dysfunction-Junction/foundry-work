@@ -26,10 +26,10 @@
  * The home `H` holds `H/vault/`, `H/index/` and `H/foundry.lock`.
  */
 import type { Buffer } from 'node:buffer';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import type { Stats } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { isatty } from 'node:tty';
 import { Worker } from 'node:worker_threads';
@@ -276,6 +276,21 @@ function runInWorker(request: CommandRequest, hooks: TestHooks, io: CommandIo, h
   });
 }
 
+/**
+ * R34-3 (a, c): create status' temporary folder under the OS temporary directory, but only when that directory,
+ * resolved through links, lies outside the home (resolved too); otherwise create nothing and return null (status then
+ * reports not done). `owned` receives the folder before anything else can fail, so the caller always removes it.
+ */
+function statusScratchOutside(home: string, owned: (folder: string) => void): string | null {
+  const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
+  const base = real(tmpdir());
+  const rel = relative(real(home), base);
+  if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) return null;
+  const folder = mkdtempSync(join(base, 'foundry-status-'));
+  owned(folder);
+  return folder;
+}
+
 /** Run one `foundry` command line. Returns the exit code: 0 ok, 1 usage, 2 typed failure. */
 export async function runCli(argv: readonly string[], options: RunOptions = {}): Promise<number> {
   const env = options.env ?? process.env;
@@ -318,6 +333,18 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
   let pendingPrompt: Cancellable | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let finished = false;
+  // R34-3 (a): the status scratch folder this supervisor created; it removes it on every way out.
+  let scratch: string | undefined;
+  const removeScratch = async (): Promise<void> => {
+    const folder = scratch;
+    scratch = undefined;
+    if (folder === undefined) return;
+    try {
+      (await import('foundry-index')).removeStatusScratch(folder);
+    } catch {
+      // Best effort: what can remain is ciphertext under an index key that erase step 3 retires (A-49).
+    }
+  };
 
   // The stop signal: the deadline or SIGINT / SIGTERM. It only resolves a promise; the reaction is below.
   interface Stop { code: 'TIMEOUT' | 'INTERRUPTED'; message: string }
@@ -368,6 +395,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
       adopt: run.adopt,
       anchor: run.anchor,
       eraseSubject: run.eraseSubject,
+      redactSeqs: run.redactSeqs,
       credential: undefined,
       secrets,
     };
@@ -382,7 +410,13 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
       const code = options.inline ? await executeCommand(checked, io, options.testHooks) : await runInWorker(checked, options.testHooks ?? {}, io, handle);
       if (code !== 0 || finished) return code === 0 ? 2 : code;
     }
-    if (!anchorOnly) {
+    // R33-2 (A-49): `redact status` and `erase status` create, change, rename and delete NO file in the home: no lock
+    // (and so no stale-lock recovery). They read without coordination; their proof fails closed, so a status that
+    // races a writer reports "not yet" (`rebuild-needed` or `recovery-needed`), never done.
+    const readOnlyStatus = run.command === 'redact status' || run.command === 'erase status';
+    // R34-3: the supervisor (this thread) creates and owns status' temporary folder, outside the home only.
+    if (readOnlyStatus) request.statusScratch = withFixedFileErrors(() => statusScratchOutside(home, folder => { scratch = folder; }));
+    if (!anchorOnly && !readOnlyStatus) {
       withFixedFileErrors(() => {
         if (run.command === 'init') mkdirSync(home, { recursive: true, mode: 0o700 });
         lock = acquireLock(join(home, LOCK_NAME), run.command, io.err);
@@ -430,8 +464,15 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     }
     io.err(errorLine({ code: result.code, message: result.message, exit: 2 }));
     // The bin: end the process now and leave the lock. The worker may still be writing until the process is gone;
-    // the dead pid then makes the lock stale and the next command recovers it.
-    if (options.exitOnTimeout) process.exit(2);
+    // the dead pid then makes the lock stale and the next command recovers it. R34-3: a status worker is stopped first
+    // (bounded wait) and its temporary folder removed.
+    if (options.exitOnTimeout) {
+      if (scratch !== undefined) {
+        await Promise.race([handle.worker?.terminate(), new Promise<void>(done => { setTimeout(() => done(), 1000); })]);
+        await removeScratch();
+      }
+      process.exit(2);
+    }
     // Programmatic: stop everything first, then the lock is released in `finally`.
     pendingRead?.cancel();
     await handle.worker?.terminate();
@@ -439,6 +480,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
   } finally {
     finished = true;
     clearTimeout(timer);
+    await removeScratch();
     if (options.handleSignals) {
       process.off('SIGINT', onSignal);
       process.off('SIGTERM', onSignal);

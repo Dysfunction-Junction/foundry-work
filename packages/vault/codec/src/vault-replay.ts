@@ -11,7 +11,7 @@ import { diskRecord, StreamScanner } from './record-file.ts';
 import type { UnlockedKeyring } from './record-file.ts';
 import { FRAME_OVERHEAD, HEADER_BYTES } from './record.ts';
 import {
-  checkRootInventory, checkVerifiedHead, metadata, OPEN_ARTIFACTS, readHead, scanOpen, scanSealed, segmentName,
+  checkRootInventory, checkVerifiedHead, GENESIS, metadata, OPEN_ARTIFACTS, readHead, scanOpen, scanSealed, segmentName,
   statIfPresent, streamNames, streamType,
 } from './vault-directory.ts';
 import type { VerifyOptions } from './vault-directory.ts';
@@ -38,6 +38,22 @@ export type VaultReplayItem = ReplayRecord & (
 export interface ReplayOptions {
   /** Yields only restore-rule events and explicit destroyed-key skips. */
   withdrawalsOnly?: boolean;
+  /**
+   * A-49 (P-2b): asked once per blob record under a live key, when the replay reaches it (every event has been yielded
+   * by then). False: the record is framed and hashed like a withdrawals-only pack record, never decrypted, and not
+   * yielded. Absent: every blob is yielded as before.
+   */
+  blobFilter?: (keyId: string) => boolean;
+}
+
+/**
+ * R31-1 (A-49): what the capture also proves about an earlier indexed prefix. `prefixes` maps `<segment>/<stream name>`
+ * to a byte count; the capture computes the SHA-256 of that stream's first so many bytes in the pass that already
+ * reads and authenticates it (sealed streams under their manifest chain, open streams in the open scan). No byte is
+ * read twice.
+ */
+export interface CaptureOptions {
+  prefixes?: ReadonlyMap<string, number>;
 }
 
 interface CapturedStream extends ManifestFile {
@@ -105,7 +121,9 @@ function clearKeys(unlocked: UnlockedKeyring): void {
  * scan and verify. A product path must not show or use what it yields directly: it goes through the index (which
  * hides withdrawn targets) or through the profiles withdrawn check (`isTargetWithdrawn`).
  */
-export function openVaultReplay(directory: string, credential: Unlock, { anchor }: VerifyOptions = {}) {
+export function openVaultReplay(
+  directory: string, credential: Unlock, { anchor }: VerifyOptions = {}, { prefixes }: CaptureOptions = {},
+) {
   directory = resolve(directory);
   const vault = metadata(directory);
   checkRootInventory(directory);
@@ -128,11 +146,20 @@ export function openVaultReplay(directory: string, credential: Unlock, { anchor 
       streams[type].push({ ...file, segment, type });
     }
   };
+  // R31-1: the requested prefix digests, and the manifest hash of every sealed segment (chain[n] = segment n's hash).
+  const prefixDigests = new Map<string, string>();
+  const probe = {
+    want: (segment: number, name: string) => prefixes?.get(`${segment}/${name}`),
+    found: (segment: number, name: string, sha256: string) => { prefixDigests.set(`${segment}/${name}`, sha256); },
+  };
+  const chain: string[] = [GENESIS.hash];
   try {
-    const { position, previous, erased } = scanSealed(directory, vault, scanner, unlocked, anchor, undefined, captureFiles);
+    const { position, previous, erased } = scanSealed(directory, vault, scanner, unlocked, anchor, undefined, captureFiles,
+      undefined, probe, at => { chain[at.segment] = at.hash; });
     check(position.segment === sealedAtStart, 'HEAD');
     checkVerifiedHead(directory, position, previous);
-    const open = scanOpen(openPath, position.lastEventSequence, scanner, unlocked, true, undefined, limits);
+    const open = scanOpen(openPath, position.lastEventSequence, scanner, unlocked, true, undefined, limits,
+      { segment: openSegment, prefixes: probe });
     check(!statIfPresent(join(directory, 'segments', segmentName(openSegment))), 'HEAD');
     checkVerifiedHead(directory, position, previous);
     captureFiles(openSegment, open.files);
@@ -214,7 +241,7 @@ export function openVaultReplay(directory: string, credential: Unlock, { anchor 
       return iterator;
     }
 
-    function* replay({ withdrawalsOnly = false }: ReplayOptions = {}): Generator<VaultReplayItem, { skipped: number }, undefined> {
+    function* replay({ withdrawalsOnly = false, blobFilter }: ReplayOptions = {}): Generator<VaultReplayItem, { skipped: number }, undefined> {
       check(!closed, 'KEY');
       const scanner = new StreamScanner();
       const header = Buffer.alloc(HEADER_BYTES);
@@ -260,7 +287,7 @@ export function openVaultReplay(directory: string, credential: Unlock, { anchor 
                 if (!withdrawalsOnly || withdrawalKinds.has(event.kind)) {
                   yield { type: 'event', seq: Number(record.context), event, keyId, location };
                 }
-              } else if (withdrawalsOnly) {
+              } else if (withdrawalsOnly || (blobFilter !== undefined && !blobFilter(keyId))) {
                 scanner.frames(fd, record, hash);
               } else {
                 const key = unlocked.collectionEncryptionKey(keyId);
@@ -279,7 +306,9 @@ export function openVaultReplay(directory: string, credential: Unlock, { anchor 
             }
             if (hash.digest('hex') !== stream.sha256) {
               // Preserve V-3's KEY/AUTH distinction even in a framing-only filtered pack.
-              if (withdrawalsOnly && stream.type === 2) scanner.scan(fd, stream.bytes, stream.type, () => {}, unlocked);
+              if ((withdrawalsOnly || blobFilter !== undefined) && stream.type === 2) {
+                scanner.scan(fd, stream.bytes, stream.type, () => {}, unlocked);
+              }
               check(false, 'FILE_HASH');
             }
           } finally {
@@ -337,11 +366,17 @@ export function openVaultReplay(directory: string, credential: Unlock, { anchor 
       boundary: {
         sealed: position,
         openSegment,
-        openStreams: [...limits].map(([name, bytes]) => ({ name, bytes })),
+        // R31-1: per open stream, its authenticated byte count and the SHA-256 of exactly those bytes (from the open
+        // scan above; a repaired partial tail is not counted here and is listed in `repairs`).
+        openStreams: open.files.map(file => ({ segment: openSegment, name: file.name, bytes: file.bytes, sha256: file.sha256 })),
         repairs: open.incomplete,
         lastEventSequence: open.last,
       },
       skipped,
+      /** R31-1: the manifest hash at every sealed chain position (index = segment; 0 = genesis). */
+      chain: chain as readonly string[],
+      /** R31-1: SHA-256 of each requested prefix (`CaptureOptions.prefixes`) that ends on a record boundary. */
+      prefixDigests: prefixDigests as ReadonlyMap<string, string>,
       replay(options?: ReplayOptions) {
         return track(replay(options));
       },

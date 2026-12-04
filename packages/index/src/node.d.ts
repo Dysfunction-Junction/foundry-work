@@ -24,7 +24,7 @@ declare module 'node:crypto' {
   ): ArrayBuffer;
 }
 declare module 'node:fs' {
-  interface Stats { size: number; isFile(): boolean; isDirectory(): boolean }
+  interface Stats { size: number; mtimeMs: number; isFile(): boolean; isDirectory(): boolean }
   export function lstatSync(path: string): Stats;
   export function lstatSync(path: string, options: { throwIfNoEntry: false }): Stats | undefined;
   export function existsSync(path: string): boolean;
@@ -34,6 +34,15 @@ declare module 'node:fs' {
   export function fsyncSync(fd: number): void;
   export function closeSync(fd: number): void;
   export function unlinkSync(path: string): void;
+  export function copyFileSync(source: string, destination: string): void;
+  export function mkdtempSync(prefix: string): string;
+  export function readdirSync(path: string): string[];
+  export function realpathSync(path: string): string;
+  export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
+  export function writeSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number;
+}
+declare module 'node:os' {
+  export function tmpdir(): string;
 }
 declare module 'node:path' {
   export function dirname(path: string): string;

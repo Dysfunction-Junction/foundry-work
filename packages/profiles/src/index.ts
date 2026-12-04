@@ -1,5 +1,11 @@
-export { ProfileError } from './errors.ts';
-export type { ProfileErrorCode } from './errors.ts';
+export { ProfileError, RedactNotAllowedError } from './errors.ts';
+export type { ProfileErrorCode, RedactRefusal } from './errors.ts';
+
+export { KEY_DESTROYED_NOT_YET, MAX_REDACTION_TARGETS, redactEvents, redactionCandidates, redactionStatus } from './redaction.ts';
+export type {
+  KeyDestroyedNotYet, RedactionCandidate, RedactionCandidates, RedactionCheckpoint, RedactionState, RedactionStatusOptions,
+  RedactOptions, RedactResult,
+} from './redaction.ts';
 
 export {
   CONSENT_BASES,
@@ -76,7 +82,7 @@ export { filterItemsForModelPrompt, isPromptEligible } from './prompt-policy.ts'
 export { isTargetWithdrawn } from './withdrawn.ts';
 export type { WithdrawnTarget } from './withdrawn.ts';
 
-export { assertErasureTarget, eraseTarget, erasureStatus, RECOVERY_NEEDED } from './erasure.ts';
+export { assertErasureTarget, eraseTarget, erasureStatus, INDEX_REBUILD_NEEDED, RECOVERY_NEEDED } from './erasure.ts';
 export type {
   EraseOptions,
   EraseResult,
@@ -89,6 +95,7 @@ export type {
   ErasureStatusOptions,
   ErasureTarget,
   KeyDestroyedState,
+  IndexRebuildNeeded,
   RecoveryNeeded,
 } from './erasure.ts';
 

@@ -166,6 +166,16 @@ export function vaultKey(key: Buffer, vaultId: string, label: string): Buffer {
   return derive(key, label, Buffer.from(vaultId, 'hex'));
 }
 
+/**
+ * A-49 (P-2b): the vault-wide tombstone key, `vaultKey(MK, vaultId, 'tombstone')` = HKDF-SHA256(MK, salt = the 16 raw
+ * vault ID bytes, info `foundry/tombstone/v1`). A redaction stores HMAC-SHA256(this key, original bytes); the index and
+ * the importer match against it. The caller zeroes the returned buffer.
+ */
+export function tombstoneKey(masterKey: Buffer, vaultId: string): Buffer {
+  hex(vaultId, 16);
+  return vaultKey(masterKey, vaultId, 'tombstone');
+}
+
 export function collectionIdKey(collectionKey: Buffer, vaultId: string): Buffer {
   hex(vaultId, 16);
   return vaultKey(collectionKey, vaultId, 'collection-id');

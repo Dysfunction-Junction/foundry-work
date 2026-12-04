@@ -1,6 +1,10 @@
 import type { Buffer } from 'node:buffer';
 import { createHash, hkdfSync, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync } from 'node:fs';
+import {
+  closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync,
+  rmSync, unlinkSync, writeSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { platform } from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,7 +14,9 @@ import {
 import type { Unlock, VaultCredential, VerifyOptions } from 'vault';
 import { assertIndexPolicy, IndexError, openSqlDriver, transaction } from './driver.ts';
 import type { IndexPolicy, SqlDriver, SqlStatement } from './driver.ts';
-import { applyIncremental, applyRebuild, assertSchema, initializeSchema, OutdatedSchemaError, validateVersion } from './projection.ts';
+import {
+  applyIncremental, applyRebuild, assertSchema, INDEXED_VAULT_META, initializeSchema, OutdatedSchemaError, validateVersion,
+} from './projection.ts';
 import type { ProjectionOptions, ProjectionResult } from './projection.ts';
 import { search } from './search.ts';
 import type { SearchOptions } from './search.ts';
@@ -24,11 +30,27 @@ export interface IndexStoreOptions {
   projection?: ProjectionOptions;
   /** Test hook called after publication and before retirement. */
   afterPublish?: () => void;
+  /** TEST ONLY (R34-2): called by status after its first read (fingerprint and keyring), before the checkpoint read. */
+  afterStatusFirstRead?: () => void;
+  /**
+   * R34-3: status only. A folder the caller (the CLI supervisor) created outside the home and owns: status writes its
+   * temporary copy there, wipes its files, and leaves the folder for the caller to remove. Null: the caller refused a
+   * temporary directory inside the home, so status reports not done and creates nothing. Undefined: status creates
+   * and removes its own folder under the OS temporary directory, refusing one inside the index or vault directory.
+   */
+  statusScratch?: string | null;
+  /** TEST ONLY (R34-3): called before status wipes each temporary file; throwing from it simulates a failed wipe. */
+  beforeStatusWipe?: (path: string) => void;
   /**
    * TEST ONLY (R26-2, finding 9): called while a stale staged generation is discarded, after its files are deleted
    * and synced (`files-removed`) and after its catalog entry is cleared (`pointer-cleared`).
    */
   staleCheckpoint?: (point: 'files-removed' | 'pointer-cleared') => void;
+  /**
+   * TEST ONLY (R32-1): called after an incremental update committed the generation's projection transaction and
+   * before the catalog transaction (snapshot, last sequence); throwing from it simulates a crash between the two.
+   */
+  afterProjectionCommit?: () => void;
 }
 
 interface Catalog {
@@ -124,6 +146,7 @@ function withUnlock<T>(store: Store, opts: IndexStoreOptions, work: (credential:
 function withCatalog<T>(opts: IndexStoreOptions, work: (ctx: Context) => T): T {
   const store = prepareStore(opts);
   return withUnlock(store, opts, credential => {
+    refuseOlderKeyring(store, credential);
     const lock = openWriterLock(store);
     try {
       return transaction(lock, () => openCatalog(store, opts, credential, work));
@@ -149,6 +172,13 @@ function openCatalog<T>(store: Store, opts: IndexStoreOptions, credential: Unloc
       CREATE TABLE IF NOT EXISTS generation_evidence (
         generation TEXT PRIMARY KEY, destroyed_keys TEXT NOT NULL
       ) STRICT;
+      -- R34-4: the SHA-256 of each generation's full checkpoint record (its \`indexed_vault\` meta value), written after
+      -- the generation commits; status accepts only a record with this digest.
+      CREATE TABLE IF NOT EXISTS generation_checkpoint (
+        generation TEXT PRIMARY KEY, digest TEXT NOT NULL
+      ) STRICT;
+      -- R33-3: the R32-2 status copy is gone; status reads the generation's own checkpoint.
+      DROP TABLE IF EXISTS generation_prefix;
     `);
     const adapter = policy.adapter ?? 'sqlcipher';
     catalog.prepare('INSERT OR IGNORE INTO catalog (singleton, vault_id, adapter) VALUES (1, ?, ?)')
@@ -203,6 +233,7 @@ function retirePending(ctx: Context): void {
   retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, retiring);
   removeGeneration(ctx, retiring);
   ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(retiring);
+  ctx.catalog.prepare('DELETE FROM generation_checkpoint WHERE generation=?').run(retiring);
   ctx.catalog.exec('UPDATE catalog SET retiring=NULL WHERE singleton=1');
 }
 
@@ -216,20 +247,136 @@ function policyHash(bytes: Buffer): string {
     ring.keys.filter(entry => entry.kind !== 'index')]));
 }
 
+/**
+ * R31-1, R32-1 (A-49): the exact vault prefix a generation's projection covers: the sealed chain position (its manifest
+ * hash binds every sealed byte), per open stream its segment, name, authenticated byte count and the SHA-256 of those
+ * bytes, and the vault's last event sequence. R32-1: the record lives in the generation's own `meta` table
+ * (`INDEXED_VAULT_META`), written in the SAME SQLite transaction as the projection progress (rebuild and every
+ * incremental checkpoint), so no projection cursor is ever trusted without the prefix it was computed against.
+ */
+interface IndexedPrefix {
+  sealed: { segment: number; hash: string; lastEventSequence: number };
+  open: { segment: number; name: string; bytes: number; sha256: string }[];
+  lastEventSequence: number;
+  /** R32-3: the non-index key IDs already destroyed when the capture this projection state came from was taken. */
+  destroyedKeys: string[];
+}
+
+/**
+ * R31-1: version tag of the catalog stamp. Version 2 binds the open streams' contents (SHA-256), so a stamp written
+ * before it never matches and every older generation is rebuilt once (it has no recorded prefix either).
+ */
+const STAMP_VERSION = 'foundry-index-stamp/2';
+const HEX64 = /^[0-9a-f]{64}$/u;
+const KEY_ID = /^[0-9a-f]{32}$/u;
+
+function isSafeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** R32-1: the record in `text`, or undefined when it is missing or malformed (nothing is proven then: rebuild). */
+function parseIndexed(text: unknown): IndexedPrefix | undefined {
+  if (typeof text !== 'string') return undefined;
+  let prefix: IndexedPrefix;
+  try {
+    prefix = JSON.parse(text) as IndexedPrefix;
+  } catch {
+    return undefined;
+  }
+  const valid = prefix !== null && typeof prefix === 'object' && prefix.sealed !== null && typeof prefix.sealed === 'object'
+    && isSafeCount(prefix.sealed.segment) && typeof prefix.sealed.hash === 'string' && HEX64.test(prefix.sealed.hash)
+    && isSafeCount(prefix.sealed.lastEventSequence) && isSafeCount(prefix.lastEventSequence) && Array.isArray(prefix.open)
+    && Array.isArray(prefix.destroyedKeys) && prefix.destroyedKeys.every(id => typeof id === 'string' && KEY_ID.test(id))
+    && prefix.open.every(stream => stream !== null && typeof stream === 'object' && isSafeCount(stream.segment)
+      && typeof stream.name === 'string' && isSafeCount(stream.bytes) && stream.bytes > 0
+      && typeof stream.sha256 === 'string' && HEX64.test(stream.sha256));
+  return valid ? prefix : undefined;
+}
+
+type Ring = ReturnType<typeof decodeKeyring>;
+type Replay = ReturnType<typeof openVaultReplay>;
+
+/**
+ * R32-1: the indexed-vault record of generation `id`, through a read-only connection (it writes no data and runs no
+ * recovery). Undefined when it cannot be read for ANY reason (no generation, its key not active, an older schema, no
+ * or a malformed record): the proof then fails, and a writer rebuilds while a status reports "index must be rebuilt".
+ */
+function readIndexed(directory: string, policy: IndexPolicy, ring: Ring, id: string | null): IndexedPrefix | undefined {
+  if (id === null) return undefined;
+  const entry = ring.keyring.keys.find(key => key.key_id === id);
+  if (entry?.kind !== 'index' || entry.state !== 'active') return undefined;
+  const key = policy.adapter === 'plain' ? undefined : ring.keys.get(id);
+  let db: SqlDriver | undefined;
+  try {
+    db = openSqlDriver(join(directory, `generation-${id}.sqlite`), { ...policy, key, readOnly: true });
+    assertSchema(db);
+    return parseIndexed(db.prepare('SELECT value FROM meta WHERE key=?').get(INDEXED_VAULT_META)?.value);
+  } catch {
+    return undefined;
+  } finally {
+    db?.close();
+  }
+}
+
+/** The open-stream byte counts of `indexed`, for the capture to digest in its own scan (no second read). */
+function prefixesOf(indexed: IndexedPrefix | undefined): Map<string, number> {
+  return new Map((indexed?.open ?? []).map(stream => [`${stream.segment}/${stream.name}`, stream.bytes]));
+}
+
+/** R32-1, R32-3: the record of what a capture covers, as stored in a generation's `meta` table. */
+function indexedRecord(input: Capture): string {
+  const { sealed, openStreams, lastEventSequence } = input.replay.boundary;
+  const record: IndexedPrefix = {
+    sealed: { segment: sealed.segment, hash: sealed.hash, lastEventSequence: sealed.lastEventSequence },
+    open: openStreams.map(({ segment, name, bytes, sha256 }) => ({ segment, name, bytes, sha256 })),
+    lastEventSequence,
+    destroyedKeys: [...input.destroyedKeys],
+  };
+  return JSON.stringify(record);
+}
+
+/**
+ * R31-1, R32-1 (A-49): THE proof that the current vault EXTENDS the exact prefix a generation's projection covers (the
+ * one predicate for the incremental update, search, the importer's item-key and tombstone lookup, the step-3 done check
+ * of an erasure and a redaction, and both read-only status paths). The vault's last event is not before the recorded
+ * one (a restored shorter history fails here and is rebuilt). The sealed chain is the same or longer, with the
+ * recorded chain position on it (manifest hash at that segment). Every recorded open stream still holds at least its
+ * recorded bytes with an equal SHA-256 of that prefix, either still open or sealed since into `segments/<its segment>/`
+ * (then the digest is of the manifest-verified sealed file). No readable record proves nothing: false. False means a
+ * full rebuild, never an incremental update and never "done": an incremental update applies events by sequence number,
+ * and two histories ending at the same sequence would apply nothing.
+ */
+function provenBy(indexed: IndexedPrefix | undefined, replay: Replay, destroyedKeys: readonly string[]): boolean {
+  if (indexed === undefined) return false;
+  // R32-3, R33-4: a non-index key destroyed since the checkpoint's capture (erase step 2 after a rebuild or refresh in
+  // the step-1 window) fails the proof, so rows written while that key was live (a custom collection name) can never
+  // be certified: the writers rebuild, and both status paths report "index must be rebuilt".
+  const recordedDestroyed = new Set(indexed.destroyedKeys);
+  if (!destroyedKeys.every(id => recordedDestroyed.has(id))) return false;
+  if (replay.boundary.lastEventSequence < indexed.lastEventSequence) return false;
+  if (replay.chain[indexed.sealed.segment] !== indexed.sealed.hash) return false;
+  if (replay.boundary.sealed.segment < indexed.sealed.segment) return false;
+  return indexed.open.every(stream => stream.segment <= replay.boundary.openSegment
+    && replay.prefixDigests.get(`${stream.segment}/${stream.name}`) === stream.sha256);
+}
+
 function capture(ctx: Context) {
   const raw = readFileSync(ctx.keyring);
   const ring = decodeKeyring(raw, ctx.credential, ctx.vaultId);
-  let replay: ReturnType<typeof openVaultReplay> | undefined;
+  let replay: Replay | undefined;
   try {
-    if (ring.keyring.version < readCatalog(ctx.catalog).keyring_floor) {
-      throw new IndexError('PROJECTION', 'The vault keyring predates the index. Restore a current keyring.');
-    }
-    replay = openVaultReplay(ctx.vault, ctx.credential, ctx.options.verify);
+    const state = readCatalog(ctx.catalog);
+    // R34-1: never reached with an older keyring (`refuseOlderKeyring` runs first); kept as the last line of defence.
+    if (ring.keyring.version < state.keyring_floor) throw olderKeyring();
+    // R31-1, R32-1: the capture also digests the prefix the published generation's projection covers (its own record,
+    // same pass, no second read).
+    const indexed = readIndexed(ctx.directory, ctx.policy, ring, state.active);
+    replay = openVaultReplay(ctx.vault, ctx.credential, ctx.options.verify, { prefixes: prefixesOf(indexed) });
     if (hash(raw) !== hash(readFileSync(ctx.keyring))) {
       throw new IndexError('PROJECTION', 'Vault keys changed during replay capture. Retry the index update.');
     }
     const policy = policyHash(raw);
-    const stamp = hash(JSON.stringify([replay.boundary, policy]));
+    const stamp = hash(JSON.stringify([STAMP_VERSION, replay.boundary, policy]));
     // R26-3: the non-index keys already destroyed when this capture (and a build from it) started.
     const destroyedKeys = ring.keyring.keys.filter(entry => entry.kind !== 'index' && entry.state === 'destroyed')
       .map(entry => entry.key_id).sort();
@@ -237,7 +384,7 @@ function capture(ctx: Context) {
       Uint8Array.from(ctx.vaultId.match(/../gu)!, byte => Number.parseInt(byte, 16)),
       new TextEncoder().encode('foundry/tombstone/v1'), 32));
     return {
-      replay, ring, stamp, tombstone, destroyedKeys,
+      replay, ring, stamp, tombstone, destroyedKeys, indexed,
       checkKeys() {
         if (policyHash(readFileSync(ctx.keyring)) !== policy) {
           throw new IndexError('PROJECTION', 'Vault erasure or key rotation changed during indexing. Retry.');
@@ -261,6 +408,14 @@ function capture(ctx: Context) {
 
 type Capture = ReturnType<typeof capture>;
 
+/**
+ * R31-1, R32-1, R32-3, R33-4: the proof for a capture under the index writer lock. The same predicate (`provenBy`:
+ * prefix AND destroyed keys) is what both read-only status paths run (`readProvenIndexGeneration`).
+ */
+function vaultExtendsIndexed(input: Capture): boolean {
+  return provenBy(input.indexed, input.replay, input.destroyedKeys);
+}
+
 function openPublished(ctx: Context, input: Capture, id: string): SqlDriver {
   const entry = input.ring.keyring.keys.find(key => key.key_id === id);
   if (entry?.kind !== 'index' || entry.state !== 'active') {
@@ -277,6 +432,25 @@ function openPublished(ctx: Context, input: Capture, id: string): SqlDriver {
   }
 }
 
+/** R32-1: true when the lookup wrote item keys after the generation's last checkpoint. */
+function hasPendingKeys(db: SqlDriver): boolean {
+  return db.prepare('SELECT 1 FROM item_keys_pending LIMIT 1').get() !== undefined;
+}
+
+function hasCheckpointDigest(ctx: Context, id: string): boolean {
+  return ctx.catalog.prepare('SELECT 1 FROM generation_checkpoint WHERE generation=?').get(id) !== undefined;
+}
+
+/**
+ * R34-4, R35-2: store the digest of generation `id`'s checkpoint record when the catalog has none (a catalog written
+ * before R34-4). Callers run it only right after `vaultExtendsIndexed` proved that record.
+ */
+function storeMissingCheckpointDigest(ctx: Context, id: string, db: SqlDriver): void {
+  if (hasCheckpointDigest(ctx, id)) return;
+  const stored = db.prepare('SELECT value FROM meta WHERE key=?').get(INDEXED_VAULT_META)?.value;
+  if (typeof stored === 'string') ctx.catalog.prepare('INSERT INTO generation_checkpoint VALUES (?, ?)').run(id, hash(stored));
+}
+
 function published<T>(ctx: Context, input: Capture, id: string, work: (db: SqlDriver) => T): T {
   const db = openPublished(ctx, input, id);
   try {
@@ -289,9 +463,8 @@ function published<T>(ctx: Context, input: Capture, id: string, work: (db: SqlDr
 function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): ProjectionResult {
   const version = validateVersion(ctx.options.projection ?? {});
   const state = readCatalog(ctx.catalog);
-  if (input.replay.boundary.lastEventSequence < state.last_seq) {
-    throw new IndexError('PROJECTION', 'The vault is older than the last indexed event.');
-  }
+  // R32-1: no "vault older than the index" error here: a rebuild starts a new generation from this vault (a staged one
+  // resumes only with the same stamp), so a restored shorter history is simply rebuilt.
   let id = state.staged;
   const stagedKey = input.ring.keyring.keys.find(key => key.key_id === id);
   if (id && (state.staged_snapshot !== input.stamp || state.staged_version !== version ||
@@ -304,6 +477,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
     if (stagedKey) retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, id);
     // R27-5: also delete any evidence row of the stale generation.
     ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(id);
+    ctx.catalog.prepare('DELETE FROM generation_checkpoint WHERE generation=?').run(id);
     ctx.catalog.exec('UPDATE catalog SET staged=NULL, staged_snapshot=NULL, staged_version=NULL WHERE singleton=1');
     ctx.options.staleCheckpoint?.('pointer-cleared');
     id = null;
@@ -314,6 +488,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
       .run(id, input.stamp, version);
   }
   const path = indexPath(ctx, id);
+  const record = indexedRecord(input);
   const key = stageIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, id);
   let result: ProjectionResult;
   try {
@@ -336,7 +511,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
         db = open(true);
         initializeSchema(db);
       }
-      result = applyRebuild(db, input.replay, ctx.options.projection, input.tombstone);
+      result = applyRebuild(db, input.replay, ctx.options.projection, input.tombstone, new Set(input.destroyedKeys), record);
       const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
       if (checkpoint?.busy !== 0) throw new IndexError('PROJECTION', 'Could not checkpoint the rebuilt index.');
     } finally {
@@ -353,6 +528,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
   transaction(ctx.catalog, () => {
     ctx.catalog.prepare('INSERT OR REPLACE INTO generation_evidence VALUES (?, ?)')
       .run(id, JSON.stringify(input.destroyedKeys));
+    ctx.catalog.prepare('INSERT OR REPLACE INTO generation_checkpoint VALUES (?, ?)').run(id, hash(record));
     ctx.catalog.prepare(`
       UPDATE catalog SET active=?, snapshot=?, last_seq=?, retiring=active,
         staged=NULL, staged_snapshot=NULL, staged_version=NULL, keyring_floor=? WHERE singleton=1
@@ -366,10 +542,10 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
 
 function updateLocked(ctx: Context, input: Capture): ProjectionResult {
   const { active, staged, snapshot, last_seq: last } = readCatalog(ctx.catalog);
-  if (input.replay.boundary.lastEventSequence < last) {
-    throw new IndexError('PROJECTION', 'The vault is older than the last indexed event.');
-  }
   if (staged || !active) return rebuildLocked(ctx, input);
+  // R31-1, R32-1: a vault that does not provably extend the prefix the generation's projection covers is rebuilt,
+  // never updated incrementally and never an error (a restored shorter or different history included).
+  if (!vaultExtendsIndexed(input)) return rebuildLocked(ctx, input);
 
   let hiddenChanged = false;
   try {
@@ -377,16 +553,27 @@ function updateLocked(ctx: Context, input: Capture): ProjectionResult {
       const version = validateVersion(ctx.options.projection ?? {});
       const current = db.prepare("SELECT deriver_version, last_event_seq FROM projection_state WHERE projection='complete'").get();
       if (current?.deriver_version !== version) throw requiresRebuild;
-      if (snapshot === input.stamp && current.last_event_seq === last) {
+      // R32-1: keys an import wrote ahead of the checkpoint are reconciled by the incremental pass, never kept by
+      // this shortcut (a restored exact pre-import history has the same stamp).
+      if (snapshot === input.stamp && current.last_event_seq === last && !hasPendingKeys(db)) {
         input.checkKeys();
+        // R34-4: a catalog written before the checkpoint digest existed gets it here (the record was just proven).
+        storeMissingCheckpointDigest(ctx, active, db);
         return { lastEventSeq: last, skipped: input.replay.skipped, hiddenChanged: false };
       }
+      const record = indexedRecord(input);
       const result = applyIncremental(db, input.replay, ctx.options.projection, input.tombstone, changed => {
         hiddenChanged = changed;
         if (changed) throw requiresRebuild;
-      }, input.checkKeys);
-      ctx.catalog.prepare('UPDATE catalog SET snapshot=?, last_seq=?, keyring_floor=? WHERE singleton=1')
-        .run(input.stamp, result.lastEventSeq, input.ring.keyring.version);
+      }, input.checkKeys, new Set(input.destroyedKeys), record);
+      ctx.options.afterProjectionCommit?.();
+      // R33-3: a stop before this commit leaves the generation's checkpoint ahead of the catalog's `last_seq`: a status
+      // then fails closed (the checkpoint is not the catalog's), and the next update proves the checkpoint and commits.
+      transaction(ctx.catalog, () => {
+        ctx.catalog.prepare('UPDATE catalog SET snapshot=?, last_seq=?, keyring_floor=? WHERE singleton=1')
+          .run(input.stamp, result.lastEventSeq, input.ring.keyring.version);
+        ctx.catalog.prepare('INSERT OR REPLACE INTO generation_checkpoint VALUES (?, ?)').run(active, hash(record));
+      });
       return result;
     });
   } catch (error) {
@@ -470,6 +657,257 @@ export function readIndexGeneration(directory: string, vaultId: string): IndexGe
   }
 }
 
+/** The published generation of a read-only status, with the result of the R31-1/R32-1 proof (R32-2). */
+export interface ProvenIndexGeneration extends IndexGeneration {
+  /**
+   * R32-2: false when the vault does not provably extend the prefix the active generation's projection covers (or no
+   * record of it is readable, or the last incremental checkpoint stopped before its catalog commit). A status then
+   * reports step 3 as "not yet (index must be rebuilt)", never done.
+   */
+  readonly proven: boolean;
+}
+
+/**
+ * R32-2, R33-3 (A-49): `readIndexGeneration` plus the proof, read-only, for `foundry erase status` and `foundry redact
+ * status`. It writes nothing in the home and recovers nothing: the catalog is opened read-only (a hot journal gives
+ * `'recovery-needed'`) and the vault is read through the read-only replay. The record it proves is the active
+ * generation's OWN checkpoint (`meta` row `indexed_vault`, committed with the projection progress), read from a
+ * snapshot copy of the generation file in a private OS temporary folder (`readGenerationSnapshot`), never from the
+ * home. The checkpoint must also be the catalog's: the same last event sequence and the same destroyed-key set as the
+ * catalog's publication evidence, so a missing, unreadable or foreign generation file fails closed (proven: false).
+ */
+export function readProvenIndexGeneration(options: IndexStoreOptions): ProvenIndexGeneration | 'recovery-needed' | undefined {
+  const directory = resolve(options.directory);
+  const vault = resolve(options.vaultDirectory);
+  const policy = options.policy ?? {};
+  assertIndexPolicy(directory, policy);
+  const { vault_id: vaultId } = decodeVaultMetadata(readFileSync(join(vault, 'VAULT.json')));
+  // R34-2: a fingerprint of everything status reads, taken at its start and again at its end; a writer that ran in
+  // between (status takes no lock) makes the answer not done.
+  const start = statusFingerprint(directory, vault, vaultId);
+  const generation = readIndexGeneration(directory, vaultId);
+  if (generation === undefined || generation === 'recovery-needed') return generation;
+  if (generation.active === null || generation.destroyedKeys === null) return { ...generation, proven: false };
+  const floor = keyringFloor(directory);
+  const answer = withUnlock({ directory, vault, vaultId, policy }, options, credential =>
+    provenNow(directory, vault, vaultId, policy, options, credential, generation, floor));
+  return statusFingerprint(directory, vault, vaultId) === start ? answer : { ...generation, proven: false };
+}
+
+function provenNow(
+  directory: string, vault: string, vaultId: string, policy: IndexPolicy, options: IndexStoreOptions, credential: Unlock,
+  generation: IndexGeneration, floor: number,
+): ProvenIndexGeneration {
+  const { active, lastSeq, destroyedKeys: evidence } = generation;
+  if (active === null || evidence === null) return { ...generation, proven: false };
+  const ring = decodeKeyring(readFileSync(join(vault, 'keyring', 'keyring.json')), credential, vaultId);
+  options.afterStatusFirstRead?.();
+  let recorded: IndexedPrefix | undefined;
+  let destroyedKeys: string[];
+  try {
+    // R33-4: the current keyring's destroyed non-index keys, for the writers' destroyed-key condition.
+    destroyedKeys = ring.keyring.keys.filter(entry => entry.kind !== 'index' && entry.state === 'destroyed')
+      .map(entry => entry.key_id);
+    // R34-1: a keyring older than the one the index last saw is never reconciled; status reports not done.
+    recorded = ring.keyring.version < floor ? undefined : readGenerationSnapshot(directory, vault, policy, options, ring, active);
+  } finally {
+    ring.masterKey.fill(0);
+    for (const key of ring.keys.values()) key.fill(0);
+    ring.labels.clear();
+  }
+  if (recorded === undefined || recorded.lastEventSequence !== lastSeq
+    || !sameKeys(recorded.destroyedKeys, evidence)) return { ...generation, proven: false };
+  const replay = openVaultReplay(vault, credential, options.verify, { prefixes: prefixesOf(recorded) });
+  try {
+    return { ...generation, proven: provenBy(recorded, replay, destroyedKeys) };
+  } finally {
+    replay.close();
+  }
+}
+
+/**
+ * R34-2: the status fingerprint: the keyring file's digest, the catalog's last event sequence and active generation,
+ * and the vault tail position (the sealed head file's digest and every open stream file's name and size). Read-only.
+ */
+function statusFingerprint(directory: string, vault: string, vaultId: string): string {
+  const generation = readIndexGeneration(directory, vaultId);
+  const catalog = typeof generation === 'object' ? [generation.active, generation.lastSeq] : [String(generation)];
+  const head = join(vault, 'HEAD.json');
+  const open = join(vault, 'open');
+  return hash(JSON.stringify([
+    hash(readFileSync(join(vault, 'keyring', 'keyring.json'))),
+    catalog,
+    existsSync(head) ? hash(readFileSync(head)) : null,
+    existsSync(open) ? readdirSync(open).sort().map(name => [name, lstatSync(join(open, name)).size]) : null,
+  ]));
+}
+
+/** R33-1, R34-1: the catalog's keyring floor (the keyring version the index last saw), read-only; 0 when unknown. */
+function keyringFloor(directory: string): number {
+  const catalog = new DatabaseSync(join(directory, 'generations.sqlite'), { readOnly: true, timeout: 5000 });
+  try {
+    if (!catalog.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog'").get()) return 0;
+    return Number(catalog.prepare('SELECT keyring_floor FROM catalog WHERE singleton=1').get()?.keyring_floor ?? 0);
+  } finally {
+    catalog.close();
+  }
+}
+
+function sameKeys(a: readonly string[], b: readonly string[]): boolean {
+  const left = [...a].sort();
+  const right = [...b].sort();
+  return left.length === right.length && left.every((id, i) => id === right[i]);
+}
+
+/**
+ * R33-3 (option b): the indexed-vault record of generation `id` WITHOUT opening any file of the home for writing. A
+ * read-only SQLite open of a WAL database creates `-wal`/`-shm` side files beside it, and this driver rejects URI
+ * filenames (`immutable`), so the generation file is copied into a new private folder under the OS temporary
+ * directory and opened there; the copy and every side file are then overwritten with zeros and removed. Undefined
+ * (fail closed) when the generation's key is not active, the file is missing, it holds committed WAL frames not yet in
+ * the main file, it changed while it was copied, or its record is unreadable or malformed.
+ */
+function readGenerationSnapshot(
+  directory: string, vault: string, policy: IndexPolicy, options: IndexStoreOptions, ring: Ring, id: string,
+): IndexedPrefix | undefined {
+  const entry = ring.keyring.keys.find(key => key.key_id === id);
+  if (entry?.kind !== 'index' || entry.state !== 'active') return undefined;
+  const path = join(directory, `generation-${id}.sqlite`);
+  const walOf = () => lstatSync(`${path}-wal`, { throwIfNoEntry: false });
+  const before = lstatSync(path, { throwIfNoEntry: false });
+  const walBefore = walOf();
+  if (before === undefined || !before.isFile()
+    || (walBefore !== undefined && (!walBefore.isFile() || walBefore.size > 0))) return undefined;
+  const { size, mtimeMs } = before;
+  // R34-3 (c): the caller's folder, or a new one under the OS temporary directory only when that directory (resolved)
+  // lies outside the index and vault directories; otherwise not done, nothing created.
+  const owned = options.statusScratch === undefined;
+  if (options.statusScratch === null) return undefined;
+  if (owned && (inside(directory, tmpdir()) || inside(vault, tmpdir()))) return undefined;
+  const folder = options.statusScratch ?? mkdtempSync(join(tmpdir(), 'foundry-status-'));
+  const copy = join(folder, 'generation.sqlite');
+  let recorded: IndexedPrefix | undefined;
+  try {
+    recorded = readCopy();
+  } catch {
+    recorded = undefined;
+  }
+  // R34-3 (b): every file is attempted even when one wipe fails, and then the folder when status created it; a failed
+  // cleanup makes the answer not done.
+  let cleaned = true;
+  try {
+    attemptAll(['', '-wal', '-shm', '-journal'].map(suffix => () => wipeFile(copy + suffix, options.beforeStatusWipe)));
+  } catch {
+    cleaned = false;
+  }
+  if (owned) {
+    try {
+      rmSync(folder, { recursive: true, force: true });
+    } catch {
+      cleaned = false;
+    }
+  }
+  return cleaned ? recorded : undefined;
+
+  function readCopy(): IndexedPrefix | undefined {
+    copyFileSync(path, copy);
+    const after = lstatSync(path, { throwIfNoEntry: false });
+    const walAfter = walOf();
+    if (!after?.isFile() || after.size !== size || after.mtimeMs !== mtimeMs
+      || (walAfter !== undefined && (!walAfter.isFile() || walAfter.size > 0))) return undefined;
+    const key = policy.adapter === 'plain' ? undefined : ring.keys.get(id);
+    let db: SqlDriver | undefined;
+    try {
+      db = openSqlDriver(copy, { ...policy, key, readOnly: true });
+      assertSchema(db);
+      const stored = db.prepare('SELECT value FROM meta WHERE key=?').get(INDEXED_VAULT_META)?.value;
+      // R34-4: only the record whose digest the catalog stored for this generation is accepted.
+      const expected = checkpointDigest(directory, id);
+      if (typeof stored !== 'string' || expected === undefined || hash(stored) !== expected) return undefined;
+      return parseIndexed(stored);
+    } catch {
+      return undefined;
+    } finally {
+      db?.close();
+    }
+  }
+}
+
+/** R34-4: the catalog's digest of generation `id`'s checkpoint record, read-only; undefined when none is stored. */
+function checkpointDigest(directory: string, id: string): string | undefined {
+  const catalog = new DatabaseSync(join(directory, 'generations.sqlite'), { readOnly: true, timeout: 5000 });
+  try {
+    if (!catalog.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='generation_checkpoint'").get()) return undefined;
+    const digest = catalog.prepare('SELECT digest FROM generation_checkpoint WHERE generation=?').get(id)?.digest;
+    return typeof digest === 'string' ? digest : undefined;
+  } finally {
+    catalog.close();
+  }
+}
+
+/** R34-3 (c): whether `path` (resolved through links) is `root` or lies inside it (resolved through links too). */
+function inside(root: string, path: string): boolean {
+  const real = (value: string) => { try { return realpathSync(value); } catch { return resolve(value); } };
+  const rel = relative(real(root), real(path));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/** Run every step; a failing step does not stop the later ones. The first failure is thrown at the end. */
+function attemptAll(steps: readonly (() => void)[]): void {
+  let first: unknown;
+  let failed = false;
+  for (const step of steps) {
+    try {
+      step();
+    } catch (error) {
+      if (!failed) first = error;
+      failed = true;
+    }
+  }
+  if (failed) throw first;
+}
+
+/**
+ * R34-3 (a): the supervisor's cleanup of a status scratch folder: every file in it is overwritten with zeros and
+ * removed (each attempted even when another fails), then the folder is removed. Missing: nothing to do.
+ */
+export function removeStatusScratch(folder: string): void {
+  if (lstatSync(folder, { throwIfNoEntry: false }) === undefined) return;
+  attemptAll([
+    ...readdirSync(folder).map(name => () => wipeFile(join(folder, name))),
+    () => rmSync(folder, { recursive: true, force: true }),
+  ]);
+}
+
+/**
+ * Overwrite a temporary file with zeros (1 MiB at a time, short writes continued), then remove it. Missing: nothing
+ * to do. R34-3 (b): the file is removed even when its wipe fails.
+ */
+function wipeFile(path: string, beforeWipe?: (path: string) => void): void {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined) return;
+  try {
+    beforeWipe?.(path);
+    if (stat.isFile() && stat.size > 0) {
+      const zeros = new Uint8Array(Math.min(stat.size, 1 << 20));
+      const fd = openSync(path, 'r+');
+      try {
+        let offset = 0;
+        while (offset < stat.size) {
+          const written = writeSync(fd, zeros, 0, Math.min(zeros.length, stat.size - offset), offset);
+          if (written <= 0) throw new IndexError('FORMAT', 'A temporary file could not be overwritten.');
+          offset += written;
+        }
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    }
+  } finally {
+    rmSync(path, { force: true });
+  }
+}
+
 /**
  * A-48, R26-2: an erasure's step 3. Under the index writer lock, with the catalog opened for writing (so SQLite first
  * rolls back a hot journal left by a stopped writer), `isCurrent` decides from the published generation whether step 3
@@ -484,9 +922,19 @@ export function rebuildIndexUnlessCurrent(
     // between publication and retirement must finish retirement and then find the published generation current,
     // without building another generation.
     retirePending(ctx);
-    if (isCurrent(generationOf(readCatalog(ctx.catalog), ctx.catalog))) return false;
     const input = capture(ctx);
     try {
+      // R31-1: step 3 is done only when the vault provably extends what the published generation indexed.
+      const state = readCatalog(ctx.catalog);
+      if (vaultExtendsIndexed(input) && isCurrent(generationOf(state, ctx.catalog))) {
+        // R35-2: the record was just proven; a catalog written before R34-4 gets its digest here, so both statuses
+        // can report done after this resume without a search.
+        if (state.active !== null && !hasCheckpointDigest(ctx, state.active)) {
+          const active = state.active;
+          published(ctx, input, active, db => storeMissingCheckpointDigest(ctx, active, db));
+        }
+        return false;
+      }
       rebuildLocked(ctx, input);
     } finally {
       input.close();
@@ -509,9 +957,11 @@ export function searchIndex(options: IndexStoreOptions, query: string, filters?:
     const { active, snapshot, last_seq: last, staged, retiring } = readCatalog(ctx.catalog);
     const stale = () => new IndexError('PROJECTION', 'Working index is stale. Update or rebuild it before searching.');
     if (!active || staged || retiring) throw stale();
+    // R34-4: a generation without its checkpoint digest (a catalog written before it) is brought up to date first.
+    if (!hasCheckpointDigest(ctx, active)) throw stale();
     const input = capture(ctx);
     try {
-      if (snapshot !== input.stamp) throw stale();
+      if (snapshot !== input.stamp || !vaultExtendsIndexed(input)) throw stale();
       return published(ctx, input, active, db => {
         const current = db.prepare("SELECT deriver_version, last_event_seq FROM projection_state WHERE projection='complete'").get();
         if (current?.deriver_version !== validateVersion(options.projection ?? {}) || current.last_event_seq !== last) {
@@ -535,54 +985,200 @@ export interface IndexItemKeyLookup {
   has(itemKey: string): boolean;
   add(itemKey: string): void;
   close(): void;
+  /**
+   * A-49, R31-6: every redaction tombstone of the same current generation, read once when the lookup opens (the one
+   * freshness check, `vaultExtendsIndexed` included). 32 bytes per tombstone; no vault scan of its own. R32-7: the
+   * set given in `reuse` is returned as is when it was packed from this same current generation.
+   */
+  readonly tombstones: TombstoneSet;
 }
 
 /**
- * Opens a durable item-key lookup over the current working index generation (`item_keys` table).
+ * Opens a durable item-key lookup over the current working index generation (`item_keys` table), with the
+ * generation's redaction tombstones (`tombstones`, A-49).
  *
  * - The index must be current: run `updateIndex` first. A stale or missing index is a PROJECTION error.
  * - Memory does not grow with the vault: every `has` is one primary-key lookup in the open index.
- * - `add` writes the key with `INSERT OR IGNORE` straight into the open generation. The caller adds a key
- *   only after its event is durably in the vault, so a rebuild reproduces the same rows. The connection
- *   uses `synchronous = NORMAL`: a power loss can drop recent rows, never corrupt the file, and the next
- *   incremental update projects the same events again (projection progress is not moved by `add`).
+ * - `add` writes the key with `INSERT OR IGNORE` into the open generation's `item_keys_pending` (R32-1): it is
+ *   ahead of the index checkpoint. The caller adds a key only after its event is durably in the vault; the next
+ *   incremental checkpoint (which first proves the vault extends the indexed prefix) projects that event into
+ *   `item_keys` and deletes every pending row, so a key of another (restored) history never survives, and a rebuild
+ *   never has pending rows. The connection uses `synchronous = NORMAL`: a power loss can drop recent rows, never
+ *   corrupt the file (projection progress is not moved by `add`).
  * - The writer lock is held until `close`. Close the lookup before the next update, rebuild or search.
  */
-export function openItemKeyLookup(options: IndexStoreOptions): IndexItemKeyLookup {
+export function openItemKeyLookup(options: IndexStoreOptions, reuse?: { tombstones?: TombstoneSet }): IndexItemKeyLookup {
   const store = prepareStore(options);
   // The lookup uses the vault only while it opens, so the call's own session is disposed before it returns.
-  return withUnlock(store, options, credential => openLookup(store, options, credential));
+  return withUnlock(store, options, credential => {
+    refuseOlderKeyring(store, credential);
+    return openLookup(store, options, credential, reuse?.tombstones);
+  });
 }
 
-function openLookup(store: Store, options: IndexStoreOptions, credential: Unlock): IndexItemKeyLookup {
+/**
+ * R34-1 (A-49): the dedicated refusal of a keyring OLDER than the one the index last saw (its version below the
+ * catalog's keyring floor), for example a restored backup. The index never reconciles an older keyring (restoring one
+ * is P-4's job). Read-only: the catalog is opened read-only and nothing is written. Every index writer path runs it
+ * FIRST, before any key retirement, keyring write or catalog write; the CLI also runs it at the start of every command
+ * that writes (search, import, redact, erase, index rebuild). No catalog yet: nothing to compare, no refusal.
+ */
+export function assertKeyringNotOlder(options: IndexStoreOptions): void {
+  const directory = resolve(options.directory);
+  const vault = resolve(options.vaultDirectory);
+  const { vault_id: vaultId } = decodeVaultMetadata(readFileSync(join(vault, 'VAULT.json')));
+  withUnlock({ directory, vault, vaultId, policy: options.policy ?? {} }, options, credential =>
+    refuseOlderKeyring({ directory, vault, vaultId }, credential));
+}
+
+function refuseOlderKeyring(store: { directory: string; vault: string; vaultId: string }, credential: Unlock): void {
+  const catalogPath = join(store.directory, 'generations.sqlite');
+  if (!existsSync(catalogPath)) return;
+  // A stopped index writer can leave a hot rollback journal, which a read-only open cannot read (R26-2). Only then is
+  // the catalog opened for writing, to roll the journal back to its committed state (the recovery every writer does
+  // first) and read the floor; nothing else is written before the check.
+  const journal = lstatSync(`${catalogPath}-journal`, { throwIfNoEntry: false });
+  const floor = journal !== undefined && journal.size > 0 ? recoveredKeyringFloor(catalogPath) : keyringFloor(store.directory);
+  const ring = decodeKeyring(readFileSync(join(store.vault, 'keyring', 'keyring.json')), credential, store.vaultId);
+  try {
+    if (ring.keyring.version < floor) throw olderKeyring();
+  } finally {
+    ring.masterKey.fill(0);
+    for (const key of ring.keys.values()) key.fill(0);
+    ring.labels.clear();
+  }
+}
+
+/** R34-1: the keyring floor of a catalog with a hot journal: the open rolls the journal back, then reads. */
+function recoveredKeyringFloor(catalogPath: string): number {
+  const catalog = new DatabaseSync(catalogPath, { timeout: 5000 });
+  try {
+    if (!catalog.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog'").get()) return 0;
+    return Number(catalog.prepare('SELECT keyring_floor FROM catalog WHERE singleton=1').get()?.keyring_floor ?? 0);
+  } finally {
+    catalog.close();
+  }
+}
+
+function olderKeyring(): IndexError {
+  return new IndexError('KEYRING_OLDER', 'The vault keyring is older than the one this index last saw. Restore the current keyring.');
+}
+
+/**
+ * The importer's freshness rule (V-7, A-36 (d); A-49 reuses it for the tombstone set): the published generation, open,
+ * only when it is current (nothing staged or retiring, the replay stamp and the projection progress match the vault,
+ * the keys unchanged). Otherwise PROJECTION: run `updateIndex` first. The caller holds the writer lock and closes it.
+ */
+function openCurrentGeneration(ctx: Context, options: IndexStoreOptions): SqlDriver {
+  const { active, snapshot, last_seq: last, staged, retiring } = readCatalog(ctx.catalog);
+  const stale = () => new IndexError('PROJECTION', 'Working index is stale. Update it before importing.');
+  if (!active || staged || retiring) throw stale();
+  const input = capture(ctx);
+  try {
+    if (snapshot !== input.stamp || !vaultExtendsIndexed(input)) throw stale();
+    const opened = openPublished(ctx, input, active);
+    try {
+      // R32-1: keys written ahead of the last checkpoint must be reconciled by an update first.
+      if (hasPendingKeys(opened)) throw stale();
+      const current = opened.prepare("SELECT deriver_version, last_event_seq FROM projection_state WHERE projection='complete'").get();
+      if (current?.deriver_version !== validateVersion(options.projection ?? {}) || current.last_event_seq !== last) {
+        throw stale();
+      }
+      input.checkKeys();
+      return opened;
+    } catch (error) {
+      opened.close();
+      throw error;
+    }
+  } finally {
+    input.close();
+  }
+}
+
+/** A-49 (P-2b): the redaction tombstones of the current index generation, 32 bytes each in memory. */
+export interface TombstoneSet {
+  readonly size: number;
+  /**
+   * R32-7: the opaque ID of the generation the set was packed from. A later lookup of the same command reuses the set
+   * while that generation is still the current one: an incremental update that changes any hidden row (tombstones are
+   * hidden rows) throws to a rebuild, which publishes a new generation, so the same ID means the same tombstones.
+   */
+  readonly generation: string;
+  /** True when `tombstone` (64 lowercase hex) is a recorded redaction tombstone. */
+  has(tombstone: string): boolean;
+}
+
+const TOMBSTONE_HEX = /^[0-9a-f]{64}$/u;
+
+/** 32 raw bytes of a 64-character lowercase hex tombstone, written at `offset`. */
+function writeTombstone(hex: string, target: Uint8Array, offset: number): void {
+  for (let i = 0; i < 32; i++) target[offset + i] = Number.parseInt(hex.slice(2 * i, 2 * i + 2), 16);
+}
+
+/**
+ * R31-6: the tombstones of an open generation, packed straight from the rows (no intermediate array of hex strings).
+ * Lowercase hex sorts in byte order, so `ORDER BY target` gives a binary-searchable array.
+ */
+function readTombstones(db: SqlDriver, generation: string): TombstoneSet {
+  const count = Number(db.prepare("SELECT count(*) AS n FROM hidden WHERE scope='tombstone'").get()?.n ?? 0);
+  const bytes = new Uint8Array(count * 32);
+  let size = 0;
+  for (const row of db.prepare("SELECT target FROM hidden WHERE scope='tombstone' ORDER BY target").iterate()) {
+    const hex = row.target;
+    if (size >= count || typeof hex !== 'string' || !TOMBSTONE_HEX.test(hex)) {
+      throw new IndexError('FORMAT', 'The index holds an invalid tombstone.');
+    }
+    writeTombstone(hex, bytes, size++ * 32);
+  }
+  if (size !== count) throw new IndexError('FORMAT', 'The index holds an invalid tombstone.');
+  const probe = new Uint8Array(32);
+  const compare = (position: number): number => {
+    for (let i = 0; i < 32; i++) {
+      const difference = bytes[position * 32 + i]! - probe[i]!;
+      if (difference !== 0) return difference;
+    }
+    return 0;
+  };
+  return {
+    size,
+    generation,
+    has(tombstone) {
+      if (typeof tombstone !== 'string' || !TOMBSTONE_HEX.test(tombstone)) return false;
+      writeTombstone(tombstone, probe, 0);
+      let low = 0;
+      let high = size - 1;
+      while (low <= high) {
+        const middle = (low + high) >>> 1;
+        const order = compare(middle);
+        if (order === 0) return true;
+        if (order < 0) low = middle + 1;
+        else high = middle - 1;
+      }
+      return false;
+    },
+  };
+}
+
+function openLookup(
+  store: Store, options: IndexStoreOptions, credential: Unlock, reuse: TombstoneSet | undefined,
+): IndexItemKeyLookup {
   const lock = openWriterLock(store);
   let db: SqlDriver | undefined;
+  let generation = '';
   let locked = false;
   try {
     lock.exec('BEGIN IMMEDIATE');
     locked = true;
     db = openCatalog(store, options, credential, ctx => {
-      const { active, snapshot, last_seq: last, staged, retiring } = readCatalog(ctx.catalog);
-      const stale = () => new IndexError('PROJECTION', 'Working index is stale. Update it before importing.');
-      if (!active || staged || retiring) throw stale();
-      const input = capture(ctx);
+      // Every lookup runs its own freshness check (a stale index is a PROJECTION error here).
+      const opened = openCurrentGeneration(ctx, options);
       try {
-        if (snapshot !== input.stamp) throw stale();
-        const opened = openPublished(ctx, input, active);
-        try {
-          const current = opened.prepare("SELECT deriver_version, last_event_seq FROM projection_state WHERE projection='complete'").get();
-          if (current?.deriver_version !== validateVersion(options.projection ?? {}) || current.last_event_seq !== last) {
-            throw stale();
-          }
-          input.checkKeys();
-          opened.exec('PRAGMA synchronous = NORMAL');
-          return opened;
-        } catch (error) {
-          opened.close();
-          throw error;
-        }
-      } finally {
-        input.close();
+        generation = readCatalog(ctx.catalog).active!;
+        opened.exec('PRAGMA synchronous = NORMAL');
+        return opened;
+      } catch (error) {
+        opened.close();
+        throw error;
       }
     });
   } catch (error) {
@@ -611,9 +1207,16 @@ function openLookup(store: Store, options: IndexStoreOptions, credential: Unlock
   };
   let hasKey: SqlStatement;
   let addKey: SqlStatement;
+  let tombstones: TombstoneSet;
   try {
-    hasKey = index.prepare('SELECT 1 AS found FROM item_keys WHERE item_key = ?');
-    addKey = index.prepare('INSERT OR IGNORE INTO item_keys VALUES (?)');
+    // R32-1: a key added now is ahead of the index checkpoint: it goes to `item_keys_pending`, which the next
+    // incremental checkpoint reconciles (and a rebuild never has).
+    hasKey = index.prepare(
+      'SELECT 1 AS found FROM item_keys WHERE item_key = ? UNION ALL SELECT 1 FROM item_keys_pending WHERE item_key = ? LIMIT 1');
+    addKey = index.prepare('INSERT OR IGNORE INTO item_keys_pending VALUES (?)');
+    // R32-7: the set packed by an earlier lookup of the same command is reused while its generation is still current
+    // (checked just above); otherwise it is packed again from this generation.
+    tombstones = reuse?.generation === generation ? reuse : readTombstones(index, generation);
   } catch (error) {
     release();
     throw error;
@@ -628,11 +1231,13 @@ function openLookup(store: Store, options: IndexStoreOptions, credential: Unlock
   };
   return {
     has(itemKey) {
-      return hasKey.get(usable(itemKey)) !== undefined;
+      const key = usable(itemKey);
+      return hasKey.get(key, key) !== undefined;
     },
     add(itemKey) {
       addKey.run(usable(itemKey));
     },
     close: release,
+    tombstones,
   };
 }

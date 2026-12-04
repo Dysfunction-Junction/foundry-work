@@ -12,6 +12,7 @@ import type { ArchiveEntry, Derived, Deriver, Importer, ItemErrorInfo, RawItem, 
 import { DEFAULT_MAX_ITEM_BYTES, normalizeTimestamp, uniqueSorted } from '../defaults.js';
 import { getParamValue, parseContentLine } from './content-line.js';
 import type { ContentLineParam } from './content-line.js';
+import { ownedCopyStream } from './calendar.js';
 import { ItemSkipError } from './errors.js';
 
 export const CONTACTS_SOURCE_ID = 'google-takeout/contacts';
@@ -376,6 +377,8 @@ async function* splitVcardStream(entry: ArchiveEntry, options?: SplitOptions): A
         return null;
       }
       for (const b of phys) cardChunks.push(b);
+      // R33-10 (A-49): Buffer.concat always allocates, so the card handed over is a splitter-owned copy, never a chunk
+      // of the archive (also for a single chunk).
       const fullCard = Buffer.concat(cardChunks);
       const completedOrdinal = cardOrdinal;
       inCard = false;
@@ -492,7 +495,9 @@ async function* splitVcardStream(entry: ArchiveEntry, options?: SplitOptions): A
   const makeRawItem = (completed: { card: Buffer; ordinal: number }): RawItem => {
     const sourceTs = extractRevFromCard(completed.card);
     return {
-      bytes: Readable.from([completed.card]),
+      // R33-10: the item stream owns the card copy until it delivers it (zeroed when destroyed before that).
+      bytes: ownedCopyStream(completed.card),
+      bytesHandedOver: true,
       path: `${entry.path}#${completed.ordinal}`,
       mime: 'text/vcard',
       sourceTs,
@@ -603,8 +608,20 @@ export const contactsImporter: Importer = {
     const lower = entry.path.toLowerCase();
     return lower.endsWith('.vcf') || lower.endsWith('.vcard');
   },
-  split(entry: ArchiveEntry, options?: SplitOptions): AsyncIterable<RawItem> {
-    return splitVcardStream(entry, options);
+  // R33-10: a split stopped early (the consumer cancelled, or an error) destroys the card stream it handed out last: an
+  // unread card copy is zeroed; a stream read to its end zeroes nothing.
+  async *split(entry: ArchiveEntry, options?: SplitOptions): AsyncIterable<RawItem> {
+    let last: RawItem | undefined;
+    let completed = false;
+    try {
+      for await (const item of splitVcardStream(entry, options)) {
+        last = item;
+        yield item;
+      }
+      completed = true;
+    } finally {
+      if (!completed) last?.bytes.destroy();
+    }
   },
 };
 

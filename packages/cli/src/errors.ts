@@ -49,6 +49,8 @@ const INDEX_MESSAGES: Readonly<Record<string, string>> = {
   EXTENSION: 'the index engine lacks a required extension',
   PLAIN_POLICY: 'an unencrypted index is not allowed here',
   PROJECTION: 'the index cannot be brought up to date; run `foundry index rebuild`',
+  // R34-1: fixed text; a rebuild would meet the same refusal, so it never suggests one.
+  KEYRING_OLDER: 'the vault keyring is older than the one this index last saw (a restored backup?); restore your current keyring and try again',
 };
 
 const ARCHIVE_MESSAGES: Readonly<Record<string, string>> = {
@@ -127,11 +129,67 @@ const SECOND_COPY_REASON_MESSAGES: Readonly<Record<string, string>> = {
     + 'first), or check the copy with --anchor <compact anchor>',
 };
 
+/** A-49 (P-2b): the fixed label of the import line that counts items refused because they were redacted earlier. */
+export const IMPORT_REFUSED_REDACTED_TEXT = 'Refused because an identical item was redacted earlier';
+
 /** P-2a (A-48): ERASE_NOT_ALLOWED, one fixed text per fixed reason (the target is never echoed). */
 export const ERASE_REFUSALS: Readonly<Record<string, string>> = {
   'owner-profile': 'profile "me" is the vault owner and cannot be erased; every erasure record is kept under it',
   'unknown-target': 'nothing to erase: the vault holds no such profile or collection, and no erasure of it',
 };
+
+/** P-2b (A-49): REDACT_NOT_ALLOWED, one fixed text per fixed reason. A refused batch writes nothing. */
+export const REDACT_REFUSALS: Readonly<Record<string, string>> = {
+  'unknown-seq': 'nothing to redact: the vault holds no event with that sequence number; nothing was changed',
+  'withdrawal-event': 'an erasure, consent withdrawal or redaction record cannot be redacted (that could undo it); '
+    + 'nothing was changed',
+  'key-destroyed': 'that item is already erased (its key is destroyed); nothing was changed',
+  'subject-not-erased': 'a consent record or a custom collection name can be redacted only after its profile or '
+    + 'collection is erased; nothing was changed',
+  'not-redactable': 'only an imported item, or the consent record or custom collection name of an erased profile or '
+    + 'collection, can be redacted; nothing was changed',
+  'recovery-needed': 'the vault has an interrupted earlier write that must be finished before a redaction can be '
+    + 'checked (run `foundry profile list` once, then redact again); nothing was changed',
+};
+
+/**
+ * P-2b (A-49): the fixed limits of a redaction (Architecture 5.7 "Erase one item" and "Tombstones"), printed after
+ * every `foundry redact` and given as the `limits` field of its `--json`.
+ */
+export const REDACT_LIMITS: readonly string[] = [
+  'Limits of this redaction:',
+  '1. The item is hidden now and removed from the index. The encrypted original stays in the vault, and in every'
+    + ' second copy, until `foundry vault rekey` (P-2c) re-encrypts the rest of its collection and destroys the old key.',
+  '2. The redaction keeps a keyed fingerprint (tombstone) of the original bytes, so the same bytes are refused at every'
+    + ' later import, under any file name or collection. The trade: the vault\'s owner can later confirm that a given'
+    + ' file was once redacted.',
+  '3. Items with exactly the same bytes anywhere in the vault are hidden too (a tombstone matches bytes, not paths).',
+];
+
+/**
+ * R31-10 (A-49): the fixed limits of a redaction whose targets are only consent records or collection bindings. Their
+ * redaction carries no tombstone, so it promises no refusal of bytes at a later import.
+ */
+export const REDACT_RECORD_LIMITS: readonly string[] = [
+  'Limits of this redaction:',
+  '1. The record is hidden now: it is gone from the replayed profile state, the consent listings and the collection'
+    + ' list, and the index was rebuilt. The encrypted record stays in the vault, and in every second copy, until'
+    + ' `foundry vault rekey` (P-2c).',
+  '2. A consent record or a collection name has no bytes to match: this redaction refuses nothing at a later import.',
+];
+
+/** R31-10: the extra line when one batch redacts items AND consent records or bindings (after `REDACT_LIMITS`). */
+export const REDACT_MIXED_LIMIT = '4. The consent records and collection names in this batch carry no tombstone: for'
+  + ' them nothing is refused at a later import; their encrypted records stay in the vault until `foundry vault rekey`'
+  + ' (P-2c).';
+
+/** R31-10: the limits for a batch, by its target kinds: item text only for items, record text only for records. */
+export function redactLimitsFor(targets: readonly ('item' | 'record')[]): readonly string[] {
+  const items = targets.includes('item');
+  const records = targets.includes('record');
+  if (!items) return REDACT_RECORD_LIMITS;
+  return records ? [...REDACT_LIMITS, REDACT_MIXED_LIMIT] : REDACT_LIMITS;
+}
 
 /** P-2a: ERASED outside an import (an erased profile or collection cannot be added or written to again). */
 const ERASED_TARGET_MESSAGE = 'this profile or collection was erased; it cannot be added again';
@@ -152,8 +210,9 @@ export const ERASE_LIMITS: readonly string[] = [
 
 /** P-2a (A-48 limit a): one fixed sentence, shown with the limits. */
 /** R26-7: the fixed disclosure sentence of an erase (plain output, and the `disclosure` field of `--json`). */
-export const ERASE_CONSENT_NOTE = 'Consent records and their notes, and the names of custom collections, are kept under '
-  + 'the owner\'s (me) system key until P-2b; this erasure does not remove them.';
+export const ERASE_CONSENT_NOTE = 'Consent records and their notes, and the names of custom collections, stay under '
+  + 'the owner\'s (me) system key; this erasure does not remove them. After it, `foundry redact <event>` hides them; '
+  + 'their encrypted records stay in the vault until P-2c (`foundry vault rekey`).';
 
 const RECOVERY_FORMAT = new Set([
   'Invalid recovery key format.', 'Recovery key checksum mismatch.', 'Invalid recovery key padding.',
@@ -193,6 +252,14 @@ export function mapError(
       };
     }
     return { code: error.code, message: VAULT_MESSAGES[error.code] ?? 'the vault reported an error', exit: 2 };
+  }
+  if (named(error, 'RedactNotAllowedError')) {
+    const reason = (error as { reason?: unknown }).reason;
+    return {
+      code: 'REDACT_NOT_ALLOWED',
+      message: (typeof reason === 'string' ? REDACT_REFUSALS[reason] : undefined) ?? 'this redaction is not allowed',
+      exit: 2,
+    };
   }
   if (named(error, 'IndexError') || named(error, 'OutdatedSchemaError')) {
     return { code: error.code, message: INDEX_MESSAGES[error.code] ?? 'the index reported an error', exit: 2 };

@@ -22,6 +22,7 @@ import type {
   ResolveSensitivityItem,
   SensitivityTier,
   SourceImportCounts,
+  TombstoneLookup,
   UnlockedKeyringLike,
   VaultAppend,
   VaultWriterLike,
@@ -35,7 +36,7 @@ import {
   formatUtcTimestamp,
   uniqueSorted,
 } from './defaults.js';
-import { computeBlobId, deriveCollectionIdKey, loadExistingItemKeys } from './vault-state.js';
+import { computeBlobId, deriveCollectionIdKey, loadExistingItemKeys, tombstoneDigest } from './vault-state.js';
 import type { ReadVaultRecordFn } from './vault-state.js';
 import { MAIL_SOURCE_ID } from './importers/mail.js';
 
@@ -93,6 +94,14 @@ export interface ImportArchiveOptions {
    */
   itemKeys?: ItemKeyLookup;
   /**
+   * A-49 (P-2b): the redaction tombstones of the vault and the vault-wide tombstone key (the caller derives it with the
+   * vault codec's `tombstoneKey`, owns it and zeroes it after the call). Every item whose
+   * HMAC-SHA256(key, plaintext) is in `set` is refused FIRST: before its collection key is resolved, before its blob ID
+   * and before anything is written or classified, so a renamed copy in another collection creates no new collection
+   * key and stores nothing. It is counted in `totalItemsRefusedRedacted`. Absent or an empty set: nothing is checked.
+   */
+  tombstones?: { readonly key: Uint8Array; readonly set: TombstoneLookup };
+  /**
    * Profile name stamped on imported events (defaults to `me`, per A-36). Must be one of `me`, `partner`,
    * `child`, `other` (else `ImportError('INVALID_PROFILE')` before anything is read or written). The
    * caller must check consent for a non-`me` profile first (A-43 caller duty).
@@ -129,29 +138,59 @@ export interface ImportArchiveOptions {
   checkpoint?: (point: ImportCrashPoint, info: ImportCheckpointInfo) => void;
 }
 
+/**
+ * R31-9 (A-49) buffer ownership. The pipeline always copies an item's chunks into ONE item buffer that it owns; the
+ * caller zeroes that buffer on every refusal (tombstone, deferred collection, duplicate), on errors and after it is
+ * written. The chunks themselves: when the splitter HANDS THEM OVER (`RawItem.bytesHandedOver`: mail `blockStream`
+ * drops each block as it pushes it; calendar and contacts wrap one buffer they no longer use), every chunk is zeroed
+ * as soon as it is no longer needed: after the copy, when the item is over the limit (each chunk as it is dropped or
+ * drained), and when reading fails. Borrowed chunks (the default) are never written to: a splitter may share one
+ * backing Buffer between items (V-7a).
+ */
 async function readItemBytesBounded(
   stream: Readable,
   maxBytes: number,
+  handedOver: boolean,
 ): Promise<{ buffer: Buffer; exceeded: false } | { exceeded: true; observedBytes: number }> {
   const chunks: Buffer[] = [];
   let total = 0;
   let exceeded = false;
-
-  for await (const rawChunk of stream) {
-    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
-    total += chunk.length;
-    if (exceeded) continue;
-    if (total > maxBytes) {
-      // Drop accumulated references immediately and drain the remainder without buffering.
-      chunks.length = 0;
-      exceeded = true;
-      continue;
+  const release = () => {
+    if (handedOver) for (const chunk of chunks) chunk.fill(0);
+    chunks.length = 0;
+  };
+  const drop = (chunk: Buffer) => {
+    if (handedOver) chunk.fill(0);
+  };
+  try {
+    for await (const rawChunk of stream) {
+      let chunk: Buffer;
+      if (Buffer.isBuffer(rawChunk)) {
+        chunk = rawChunk;
+      } else {
+        const view = rawChunk as unknown;
+        chunk = Buffer.from(view as Uint8Array);
+        if (handedOver && view instanceof Uint8Array) view.fill(0);
+      }
+      total += chunk.length;
+      if (exceeded) {
+        drop(chunk);
+        continue;
+      }
+      if (total > maxBytes) {
+        // Drop (and zero) the accumulated chunks immediately and drain the remainder without buffering.
+        release();
+        drop(chunk);
+        exceeded = true;
+        continue;
+      }
+      chunks.push(chunk);
     }
-    chunks.push(chunk);
+    if (exceeded) return { exceeded: true, observedBytes: total };
+    return { buffer: chunks.length === 1 ? Buffer.from(chunks[0]!) : Buffer.concat(chunks), exceeded: false };
+  } finally {
+    release();
   }
-
-  if (exceeded) return { exceeded: true, observedBytes: total };
-  return { buffer: chunks.length === 1 ? Buffer.from(chunks[0]!) : Buffer.concat(chunks), exceeded: false };
 }
 
 async function drainEntryStream(entry: ArchiveEntry): Promise<void> {
@@ -283,6 +322,8 @@ async function runImportArchive(options: ImportArchiveOptions): Promise<ImportRe
   let totalItemsSkipped = 0;
   let totalItemsErrored = 0;
   let totalItemsDeferred = 0;
+  let totalItemsRefusedRedacted = 0;
+  const tombstones = options.tombstones !== undefined && options.tombstones.set.size > 0 ? options.tombstones : undefined;
   const missingCollections = new Set<string>();
   let totalBlobsWritten = 0;
   let totalBlobsDeduplicated = 0;
@@ -295,6 +336,7 @@ async function runImportArchive(options: ImportArchiveOptions): Promise<ImportRe
       entry = {
         itemsImported: 0,
         itemsSkipped: 0,
+        itemsRefusedRedacted: 0,
         itemsErrored: 0,
         blobsWritten: 0,
         blobsDeduplicated: 0,
@@ -469,7 +511,7 @@ async function runImportArchive(options: ImportArchiveOptions): Promise<ImportRe
       };
       for await (const rawItem of importer.split(entry, { maxItemBytes, onItemError: onSplitError })) {
         globalItemIndex++;
-        const read = await readItemBytesBounded(rawItem.bytes, maxItemBytes);
+        const read = await readItemBytesBounded(rawItem.bytes, maxItemBytes, rawItem.bytesHandedOver === true);
         if (read.exceeded) {
           recordItemError({
             code: 'ITEM_TOO_LARGE',
@@ -484,6 +526,14 @@ async function runImportArchive(options: ImportArchiveOptions): Promise<ImportRe
         }
 
         const plaintext = read.buffer;
+        // A-49: the tombstone check comes FIRST (the tombstone key is vault-wide, so it matches the bytes in any
+        // collection): a redacted original is never stored again, under any path or collection, and creates no key.
+        if (tombstones !== undefined && tombstones.set.has(tombstoneDigest(tombstones.key, plaintext))) {
+          plaintext.fill(0);
+          counts.itemsRefusedRedacted++;
+          totalItemsRefusedRedacted++;
+          continue;
+        }
         const collection = options.resolveCollection
           ? options.resolveCollection({
               profile,
@@ -598,6 +648,7 @@ async function runImportArchive(options: ImportArchiveOptions): Promise<ImportRe
     totalItemsErrored,
     totalItemsDeferred,
     missingCollections: uniqueSorted(missingCollections),
+    totalItemsRefusedRedacted,
     totalBlobsWritten,
     totalBlobsDeduplicated,
     totalEventsWritten,

@@ -1,5 +1,6 @@
 // V-7 phase 1 (A-36 (d)): the durable, index-backed item-key lookup and the item_keys projection.
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { mkdtempDisposableSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +10,7 @@ import { importArchive, mailImporter, openArchive } from 'importers';
 import { generateSyntheticMbox, writeZipArchive } from 'importers/fixtures';
 import { openVaultReplay, readVaultRecord, VaultWriter } from 'vault';
 import { applyIncremental, initializeSchema, openItemKeyLookup, openSqlDriver, rebuildIndex, searchIndex, updateIndex } from '../dist/index.js';
-import { ids, note, syntheticVault, systemEvent } from './fixture.mjs';
+import { ids, note, syntheticVault, systemEvent, tombstone } from './fixture.mjs';
 
 const MESSAGES = 10;
 const BATCH = 4; // 10 messages -> import batches of 4, 4 and 2: the vault is larger than one batch.
@@ -41,8 +42,8 @@ function withGeneration(vault, options, id, work) {
   }
 }
 
-const rows = db => db.prepare('SELECT item_key FROM item_keys ORDER BY item_key').all().map(row => row.item_key);
-const activeRows = (vault, options) => withGeneration(vault, options, catalog(options).active, rows);
+const rows = (db, table = 'item_keys') => db.prepare(`SELECT item_key FROM ${table} ORDER BY item_key`).all().map(row => row.item_key);
+const activeRows = (vault, options, table) => withGeneration(vault, options, catalog(options).active, db => rows(db, table));
 
 /** Every body.item_key of item.imported events the replay yields (live keys only). */
 function vaultItemKeys(vault) {
@@ -96,14 +97,16 @@ test('index-backed lookup: an import larger than one batch is recorded durably a
 
   const first = await withLookup(options, lookup => importMail(vault, zipPath, { itemKeys: lookup }));
   assert.equal(first.totalItemsImported, MESSAGES);
-  // The lookup wrote the keys straight into the open generation; they persist after close and
-  // equal the keys stored in the vault, before any index update has run.
+  // R32-1: the lookup wrote the keys into the open generation as PENDING (ahead of the index checkpoint); they
+  // persist after close and equal the keys stored in the vault, before any index update has run.
   const stored = vaultItemKeys(vault);
   assert.equal(stored.length, MESSAGES);
-  assert.deepEqual(activeRows(vault, options), stored);
+  assert.deepEqual(activeRows(vault, options, 'item_keys_pending'), stored);
+  assert.deepEqual(activeRows(vault, options), []);
 
   updateIndex(options);
-  assert.deepEqual(activeRows(vault, options), stored, 'the projection adds the same rows (INSERT OR IGNORE)');
+  assert.deepEqual(activeRows(vault, options), stored, 'the checkpoint projects the same rows from the vault');
+  assert.deepEqual(activeRows(vault, options, 'item_keys_pending'), [], 'and reconciles every pending row');
 
   // Second import: a reopened lookup knows every key, so nothing is added and the vault is never scanned.
   const reader = () => assert.fail('loadExistingItemKeys must not run when itemKeys is given');
@@ -191,6 +194,71 @@ test('the lookup needs a current index, validates keys, and releases the writer 
   assert.throws(() => lookup.has(itemKey(1)), { code: 'CONFIG' });
   assert.equal(updateIndex(options).lastEventSeq, 2);
   assert.equal(searchIndex(options, 'two').length, 1);
+});
+
+test('R31-6: the lookup carries the tombstone set of the same current generation, packed and binary-searchable', t => {
+  const { vault, options } = fixture(t);
+  const texts = ['TEST ONLY redacted a', 'TEST ONLY redacted b', 'TEST ONLY redacted c'];
+  const digests = texts.map(text => tombstone(vault, Buffer.from(text)));
+  vault.write(writer => {
+    const seqs = texts.map((text, i) => note(writer, `r-${i}`, text));
+    writer.appendBatch(seqs.map((seq, i) => systemEvent('redaction.applied', { target_ref: seq, tombstone: digests[i] })));
+    note(writer, 'kept', 'TEST ONLY kept');
+  });
+  // No current index: the lookup (and so the tombstone set) refuses; nothing reads the tombstones from a stale index.
+  assert.throws(() => openItemKeyLookup(options), { code: 'PROJECTION' });
+  updateIndex(options);
+  const lookup = openItemKeyLookup(options);
+  try {
+    assert.equal(lookup.tombstones.size, 3);
+    for (const digest of digests) assert.equal(lookup.tombstones.has(digest), true);
+    assert.equal(lookup.tombstones.has(tombstone(vault, Buffer.from('TEST ONLY kept'))), false);
+    assert.equal(lookup.tombstones.has('not hex'), false);
+  } finally {
+    lookup.close();
+  }
+});
+
+test('R32-7: a later lookup of the same command reuses the packed tombstone set while the generation is the same; it packs again after a rebuild', t => {
+  const { vault, options } = fixture(t);
+  const first = tombstone(vault, Buffer.from('TEST ONLY redacted first'));
+  vault.write(writer => {
+    const seq = note(writer, 'r-first', 'TEST ONLY redacted first');
+    writer.appendBatch([systemEvent('redaction.applied', { target_ref: seq, tombstone: first })]);
+  });
+  updateIndex(options);
+  const passA = openItemKeyLookup(options);
+  const packed = passA.tombstones;
+  passA.close();
+  // Between the passes the command appends events that change no hidden row (an incremental update).
+  const generation = catalog(options).active;
+  vault.write(writer => note(writer, 'between', 'TEST ONLY between the passes'));
+  updateIndex(options);
+  assert.equal(catalog(options).active, generation, 'the same generation (incremental update)');
+  const passB = openItemKeyLookup(options, { tombstones: packed });
+  try {
+    assert.equal(passB.tombstones, packed, 'the same packed set: no second count, iteration or allocation');
+  } finally {
+    passB.close();
+  }
+  // A further redaction changes the hidden rows: the update rebuilds, and the next lookup packs the new set.
+  const second = tombstone(vault, Buffer.from('TEST ONLY redacted second'));
+  vault.write(writer => {
+    const seq = note(writer, 'r-second', 'TEST ONLY redacted second');
+    writer.appendBatch([systemEvent('redaction.applied', { target_ref: seq, tombstone: second })]);
+  });
+  updateIndex(options);
+  assert.notEqual(catalog(options).active, generation);
+  const passC = openItemKeyLookup(options, { tombstones: packed });
+  try {
+    assert.notEqual(passC.tombstones, packed);
+    assert.deepEqual([passC.tombstones.size, passC.tombstones.has(first), passC.tombstones.has(second)], [2, true, true]);
+  } finally {
+    passC.close();
+  }
+  // Each pass keeps its own freshness check: a stale index refuses even with a set to reuse.
+  vault.write(writer => note(writer, 'stale', 'TEST ONLY not indexed yet'));
+  assert.throws(() => openItemKeyLookup(options, { tombstones: packed }), { code: 'PROJECTION' });
 });
 
 test('an index at schema version 1 is replaced by a rebuild that fills item_keys', t => {

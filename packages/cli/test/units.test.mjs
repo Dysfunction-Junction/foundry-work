@@ -82,6 +82,10 @@ test('commands, default timeouts, --timeout bounds and filters', () => {
     'profile erase': 21600,
     'collection erase': 21600,
     'erase status': 120,
+    // P-2b redaction commands (A-49): a redaction ends with a full index rebuild; its status reads the vault once.
+    'redact': 21600,
+    'redact status': 3600,
+    'redact candidates': 120,
     // P-3 second-copy commands.
     // Keyed since fix round 1: it may replay the vault to rebuild a missing register.
     'vault copy init': 600,

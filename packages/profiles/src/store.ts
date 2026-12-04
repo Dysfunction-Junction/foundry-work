@@ -198,6 +198,27 @@ function inferProfileFromCollection(collection: string): ProfileId | undefined {
   return isProfileId(head) ? head : undefined;
 }
 
+/**
+ * A-49 (P-2b): every event sequence that a `redaction.applied` event names by `target_ref` (a JSON number), mapped to
+ * the sequence of the first such redaction. One pass over the event streams only: it stops at the first blob record
+ * (event streams always come first), so no stored item is decrypted. A target always precedes its redaction, so a
+ * replay that must skip redacted events runs this pass first.
+ */
+export function redactedEventSeqs(source: ReturnType<typeof openVaultReplay>): Map<number, number> {
+  const redacted = new Map<number, number>();
+  for (const entry of source.replay()) {
+    if (entry.type === 'blob' || (entry.type === 'skipped' && entry.recordType === 'blob')) break;
+    if (entry.type !== 'event' || entry.event.kind !== 'redaction.applied') continue;
+    const body = entry.event.body;
+    const target = body !== null && typeof body === 'object' && !Array.isArray(body)
+      ? (body as Record<string, unknown>).target_ref : undefined;
+    if (typeof target === 'number' && Number.isSafeInteger(target) && target > 0 && !redacted.has(target)) {
+      redacted.set(target, entry.seq);
+    }
+  }
+  return redacted;
+}
+
 /** True for an `item.imported` event that does not follow the P-1 rule `<profile>/...` (fail closed). */
 function isPreProfileItem(profile: unknown, collection: unknown): boolean {
   if (!isProfileId(profile) || typeof collection !== 'string') return true;
@@ -302,6 +323,9 @@ export function loadVaultProfileState(
   let lastEventSeq = 0;
   try {
     lastEventSeq = replaySource.boundary.lastEventSequence;
+    // A-49: a consent record or a collection binding named by a redaction is skipped whole (its note and its custom
+    // name no longer appear in any listing or replay output).
+    const redacted = redactedEventSeqs(replaySource);
     for (const entry of replaySource.replay()) {
       // Event streams (`events-*.fvr`) always precede blob streams (`pack-*.fvr`) in openVaultReplay.
       // Stopping at the first blob record avoids decrypting stored item blobs while verifying 100% of events.
@@ -321,6 +345,7 @@ export function loadVaultProfileState(
           ? (event.body as Record<string, unknown>)
           : undefined;
 
+      if ((kind === 'consent.recorded' || kind === 'collection.created') && redacted.has(seq)) continue;
       if (kind === 'profile.created') {
         const candidateProfile = body?.profile ?? event.profile;
         if (!isProfileId(candidateProfile)) continue;

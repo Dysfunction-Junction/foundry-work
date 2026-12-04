@@ -212,7 +212,9 @@ async function readStreamBounded(
   }
 
   if (exceeded) return { exceeded: true, observedBytes: total };
-  return { buffer: chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks), exceeded: false };
+  // R32-5 (A-49): the chunks belong to the archive (an entry may serve the same Buffer on every open), and the item
+  // bytes are HANDED OVER to the pipeline, which zeroes them: always return splitter-owned storage, never a chunk.
+  return { buffer: chunks.length === 1 ? Buffer.from(chunks[0]!) : Buffer.concat(chunks), exceeded: false };
 }
 
 function extractCalendarTimestamp(parsed: ParsedCalendar, mtime?: Date): string | undefined {
@@ -223,6 +225,34 @@ function extractCalendarTimestamp(parsed: ParsedCalendar, mtime?: Date): string 
   }
   if (earliest) return earliest;
   return mtime ? formatUtcTimestamp(mtime) : undefined;
+}
+
+/**
+ * R33-7 (A-49): the calendar item's bytes as a stream that OWNS the splitter-made copy until it delivers it
+ * (`RawItem.bytesHandedOver`). Destroyed before the consumer read it, it zeroes the copy; once DELIVERED (read by the
+ * consumer, not merely pushed into the stream's buffer) the consumer owns it and it is never zeroed here (R34-5).
+ * Object mode keeps buffer identity. Exported for the tests only.
+ */
+export function ownedCopyStream(copy: Buffer): Readable {
+  let pushed = false;
+  return new Readable({
+    objectMode: true,
+    highWaterMark: 1,
+    read() {
+      if (pushed) {
+        this.push(null);
+        return;
+      }
+      pushed = true;
+      this.push(copy);
+    },
+    destroy(error, callback) {
+      // R34-5: delivered = pushed and no longer in the stream's own buffer.
+      const delivered = this.readableEnded || (pushed && this.readableLength === 0);
+      if (!delivered) copy.fill(0);
+      callback(error);
+    },
+  });
 }
 
 export const calendarImporter: Importer = {
@@ -274,14 +304,23 @@ export const calendarImporter: Importer = {
     const sourceTs = extractCalendarTimestamp(parsed, entry.mtime);
     const tags = ['calendar'];
     if (parsed.calendarName) tags.push(parsed.calendarName.toLowerCase());
-    yield {
-      bytes: Readable.from([raw]),
+    // R33-7: abandoned at this yield (the consumer cancelled before reading), the stream is destroyed: the copy is zeroed.
+    const bytes = ownedCopyStream(raw);
+    let resumed = false;
+    try {
+      yield {
+        bytes,
+        bytesHandedOver: true,
       path: entry.path,
-      mime: 'text/calendar',
-      sourceTs,
-      tags: uniqueSorted(tags),
-      meta: parsed.calendarName ? { calendarName: parsed.calendarName } : undefined,
-    };
+        mime: 'text/calendar',
+        sourceTs,
+        tags: uniqueSorted(tags),
+        meta: parsed.calendarName ? { calendarName: parsed.calendarName } : undefined,
+      };
+      resumed = true;
+    } finally {
+      if (!resumed) bytes.destroy();
+    }
   },
 };
 
