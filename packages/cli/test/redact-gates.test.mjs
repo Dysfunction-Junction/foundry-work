@@ -8,8 +8,11 @@ import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, 
 import { hostname, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
-import { blobTombstone, openSqlDriver, readIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex, updateIndex } from 'foundry-index';
-import { loadVaultProfileState, redactEvents } from 'foundry-profiles';
+import {
+  blobTombstone, openSqlDriver, readIndexGeneration, readProvenIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex,
+  updateIndex,
+} from 'foundry-index';
+import { eraseTarget, loadVaultProfileState, redactEvents } from 'foundry-profiles';
 import { tombstoneDigest } from 'importers';
 import { syntheticEmail, writeZipArchive } from 'importers/fixtures';
 import { decodeKeyring, decodeVaultMetadata, openVaultReplay, tombstoneKey, VaultWriter } from 'vault';
@@ -1152,4 +1155,30 @@ test('R33-2: redact status and erase status create, change, rename and delete no
   assert.deepEqual(await entryChangesDuring(h.home, statuses), [], 'the stale lock was not recovered');
   assert.deepEqual(listing(), before, 'the stale lock is byte for byte unchanged, and no .recover file exists');
   assert.equal(existsSync(`${lockPath}.recover`), false);
+});
+
+test('R34-2: status paused after its first read while the erase of another collection runs through step 2 reports not done', async t => {
+  const h = await redactionHome(t);
+  const COLLECTION = 'partner/google-takeout/mail/2023';
+  await h.ok(['profile', 'add', 'partner']);
+  await h.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+  await h.ok(['import', await mailArchive(h.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]), '--profile', 'partner']);
+  const goneSeq = await h.seqOf(WORDS.gone);
+  await h.ok(redactArgv([goneSeq]));
+  const vaultDirectory = join(h.home, 'vault');
+  const directory = join(h.home, 'index');
+  const id = vaultIdOf(vaultDirectory);
+  const options = { directory, vaultDirectory, credential };
+  assert.equal(readProvenIndexGeneration(options).proven, true, 'control: the completed redaction is proven before the race');
+  let erased = false;
+  const raced = readProvenIndexGeneration({ ...options, afterStatusFirstRead: () => {
+    assert.throws(() => eraseTarget(vaultDirectory, credential, { profile: 'partner', collection: COLLECTION }, {
+      index: { generation: () => readIndexGeneration(directory, id), ensure: () => { throw new Error('TEST ONLY no step 3'); } },
+      checkpoint: point => { if (point === 'after-keys') throw new Error('TEST ONLY stop after step 2'); },
+    }), /TEST ONLY stop after step 2/u);
+    erased = true;
+  } });
+  assert.equal(erased, true, 'the erase ran while status was paused');
+  assert.equal(raced.proven, false, 'a writer between the first and last read makes status not done');
+  assert.equal(readProvenIndexGeneration(options).proven, false, 'after step 2 the index is not proven until step 3');
 });

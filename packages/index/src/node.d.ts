@@ -36,6 +36,7 @@ declare module 'node:fs' {
   export function unlinkSync(path: string): void;
   export function copyFileSync(source: string, destination: string): void;
   export function mkdtempSync(prefix: string): string;
+  export function readdirSync(path: string): string[];
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   export function writeSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number;
 }

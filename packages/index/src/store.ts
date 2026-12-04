@@ -1,8 +1,8 @@
 import type { Buffer } from 'node:buffer';
 import { createHash, hkdfSync, randomBytes } from 'node:crypto';
 import {
-  closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, unlinkSync,
-  writeSync,
+  closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync,
+  unlinkSync, writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -30,6 +30,8 @@ export interface IndexStoreOptions {
   projection?: ProjectionOptions;
   /** Test hook called after publication and before retirement. */
   afterPublish?: () => void;
+  /** TEST ONLY (R34-2): called by status after its first read (fingerprint and keyring), before the checkpoint read. */
+  afterStatusFirstRead?: () => void;
   /**
    * TEST ONLY (R26-2, finding 9): called while a stale staged generation is discarded, after its files are deleted
    * and synced (`files-removed`) and after its catalog entry is cleared (`pointer-cleared`).
@@ -644,36 +646,64 @@ export function readProvenIndexGeneration(options: IndexStoreOptions): ProvenInd
   const policy = options.policy ?? {};
   assertIndexPolicy(directory, policy);
   const { vault_id: vaultId } = decodeVaultMetadata(readFileSync(join(vault, 'VAULT.json')));
+  // R34-2: a fingerprint of everything status reads, taken at its start and again at its end; a writer that ran in
+  // between (status takes no lock) makes the answer not done.
+  const start = statusFingerprint(directory, vault, vaultId);
   const generation = readIndexGeneration(directory, vaultId);
   if (generation === undefined || generation === 'recovery-needed') return generation;
+  if (generation.active === null || generation.destroyedKeys === null) return { ...generation, proven: false };
+  const floor = keyringFloor(directory);
+  const answer = withUnlock({ directory, vault, vaultId, policy }, options, credential =>
+    provenNow(directory, vault, vaultId, policy, options, credential, generation, floor));
+  return statusFingerprint(directory, vault, vaultId) === start ? answer : { ...generation, proven: false };
+}
+
+function provenNow(
+  directory: string, vault: string, vaultId: string, policy: IndexPolicy, options: IndexStoreOptions, credential: Unlock,
+  generation: IndexGeneration, floor: number,
+): ProvenIndexGeneration {
   const { active, lastSeq, destroyedKeys: evidence } = generation;
   if (active === null || evidence === null) return { ...generation, proven: false };
-  const floor = keyringFloor(directory);
-  return withUnlock({ directory, vault, vaultId, policy }, options, credential => {
-    const ring = decodeKeyring(readFileSync(join(vault, 'keyring', 'keyring.json')), credential, vaultId);
-    let recorded: IndexedPrefix | undefined;
-    let destroyedKeys: string[];
-    try {
-      // R33-4: the current keyring's destroyed non-index keys, for the writers' destroyed-key condition.
-      destroyedKeys = ring.keyring.keys.filter(entry => entry.kind !== 'index' && entry.state === 'destroyed')
-        .map(entry => entry.key_id);
-      // R33-1: a keyring older than the one the index last saw may still list keys the home destroyed; only a writer
-      // destroys them again (and rebuilds when the vault differs), so status fails closed until then.
-      recorded = ring.keyring.version < floor ? undefined : readGenerationSnapshot(directory, policy, ring, active);
-    } finally {
-      ring.masterKey.fill(0);
-      for (const key of ring.keys.values()) key.fill(0);
-      ring.labels.clear();
-    }
-    if (recorded === undefined || recorded.lastEventSequence !== lastSeq
-      || !sameKeys(recorded.destroyedKeys, evidence)) return { ...generation, proven: false };
-    const replay = openVaultReplay(vault, credential, options.verify, { prefixes: prefixesOf(recorded) });
-    try {
-      return { ...generation, proven: provenBy(recorded, replay, destroyedKeys) };
-    } finally {
-      replay.close();
-    }
-  });
+  const ring = decodeKeyring(readFileSync(join(vault, 'keyring', 'keyring.json')), credential, vaultId);
+  options.afterStatusFirstRead?.();
+  let recorded: IndexedPrefix | undefined;
+  let destroyedKeys: string[];
+  try {
+    // R33-4: the current keyring's destroyed non-index keys, for the writers' destroyed-key condition.
+    destroyedKeys = ring.keyring.keys.filter(entry => entry.kind !== 'index' && entry.state === 'destroyed')
+      .map(entry => entry.key_id);
+    // R34-1: a keyring older than the one the index last saw is never reconciled; status reports not done.
+    recorded = ring.keyring.version < floor ? undefined : readGenerationSnapshot(directory, policy, ring, active);
+  } finally {
+    ring.masterKey.fill(0);
+    for (const key of ring.keys.values()) key.fill(0);
+    ring.labels.clear();
+  }
+  if (recorded === undefined || recorded.lastEventSequence !== lastSeq
+    || !sameKeys(recorded.destroyedKeys, evidence)) return { ...generation, proven: false };
+  const replay = openVaultReplay(vault, credential, options.verify, { prefixes: prefixesOf(recorded) });
+  try {
+    return { ...generation, proven: provenBy(recorded, replay, destroyedKeys) };
+  } finally {
+    replay.close();
+  }
+}
+
+/**
+ * R34-2: the status fingerprint: the keyring file's digest, the catalog's last event sequence and active generation,
+ * and the vault tail position (the sealed head file's digest and every open stream file's name and size). Read-only.
+ */
+function statusFingerprint(directory: string, vault: string, vaultId: string): string {
+  const generation = readIndexGeneration(directory, vaultId);
+  const catalog = typeof generation === 'object' ? [generation.active, generation.lastSeq] : [String(generation)];
+  const head = join(vault, 'HEAD.json');
+  const open = join(vault, 'open');
+  return hash(JSON.stringify([
+    hash(readFileSync(join(vault, 'keyring', 'keyring.json'))),
+    catalog,
+    existsSync(head) ? hash(readFileSync(head)) : null,
+    existsSync(open) ? readdirSync(open).sort().map(name => [name, lstatSync(join(open, name)).size]) : null,
+  ]));
 }
 
 /** R33-1, R34-1: the catalog's keyring floor (the keyring version the index last saw), read-only; 0 when unknown. */
