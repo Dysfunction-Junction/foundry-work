@@ -498,7 +498,8 @@ test('R32-6: the mail block stream yields each block itself (never a coalesced c
   assert.equal(seen.length, 3, 'three blocks, never a coalesced chunk');
   assert.ok(seen.every((chunk, i) => chunk === originals[i]), 'buffer identity is kept');
   assert.ok(originals[2].every(byte => byte === 0x43), 'a normal end leaves the blocks to the consumer');
-  // Stopped after the first block (the others queued or unread): every block it still holds is zeroed.
+  // Stopped after the first block (the others queued or unread): every block it still holds is zeroed. R34-5: the
+  // block already delivered to the consumer is the consumer's and stays intact.
   const stopped = blocksOf();
   const held = [...stopped];
   for await (const chunk of blockStream(stopped)) {
@@ -506,7 +507,8 @@ test('R32-6: the mail block stream yields each block itself (never a coalesced c
     await tick();
     break;
   }
-  assert.ok(held.every(block => block.every(byte => byte === 0)), 'the read and the unread blocks are all zeroed');
+  assert.ok(held[0].every(byte => byte === 0x41), 'the delivered block is intact (R34-5)');
+  assert.ok(held.slice(1).every(block => block.every(byte => byte === 0)), 'the queued and unread blocks are zeroed');
 });
 
 test('R32-6: a mail message of several blocks is stored byte for byte (the stream never wipes a block before the copy)', async t => {
@@ -630,4 +632,58 @@ test('R33-10: contacts never wipe archive-owned bytes (the entry reads back byte
   for await (const chunk of entry.open()) reread.push(Buffer.from(chunk));
   assert.deepEqual(Buffer.concat(reread), vcf, 'reopening the entry reads the original bytes');
   assert.deepEqual(Buffer.concat(storedBlobs(ctx)), vcf, 'the stored cards hold the original bytes');
+});
+
+
+test('R34-5: a chunk already read from an item stream stays intact when the split is cancelled before EOF (mail, calendar, contacts)', async () => {
+  const mbox = [1, 2].map(n => `From ${n}@xxx Mon Jan 01 00:00:00 +0000 2024\r\nSubject: TEST ONLY ${n}\r\n\r\nBody ${n} r34delivered\r\n`).join('');
+  const cases = [
+    ['mail', mailImporter, 'Takeout/Mail/All mail.mbox', Buffer.from(mbox)],
+    ['calendar', calendarImporter, 'Takeout/Calendar/r34.ics', Buffer.from(generateSyntheticIcalendar(2, 3405))],
+    ['contacts', contactsImporter, 'Takeout/Contacts/r34.vcf', Buffer.from(generateSyntheticVcards(2, 3405))],
+  ];
+  for (const [name, importer, path, bytes] of cases) {
+    const entry = { path, size: bytes.length, compressedSize: bytes.length, open: () => Readable.from([Buffer.from(bytes)]) };
+    const iterator = importer.split(entry, {})[Symbol.asyncIterator]();
+    const first = await iterator.next();
+    assert.equal(first.done, false, name);
+    const reader = first.value.bytes[Symbol.asyncIterator]();
+    const chunk = (await reader.next()).value;
+    const saved = Buffer.from(chunk);
+    assert.ok(saved.length > 0 && saved.some(byte => byte !== 0), `${name}: a non-empty chunk was read`);
+    assert.equal(first.value.bytes.readableEnded, false, `${name}: the item stream has not reached EOF`);
+    await iterator.return();
+    assert.equal(first.value.bytes.destroyed, true, `${name}: the item stream was destroyed by the cancel`);
+    assert.deepEqual(chunk, saved, `${name}: the delivered chunk is not zeroed`);
+  }
+});
+
+test('R34-5: mail zeroes the copies it makes of Uint8Array chunks from an object-mode archive stream when the split is cancelled', async () => {
+  const owned = [];
+  mailModule.setMailCursorObserverForTest?.(buffers => owned.push(...buffers));
+  try {
+    const text = [1, 2, 3].map(n => `From ${n}@xxx Mon Jan 01 00:00:00 +0000 2024\r\nSubject: TEST ONLY ${n}\r\n\r\nBody ${n} r34convert\r\n`).join('');
+    // One chunk per line, so no line is split (no join): every Uint8Array chunk becomes a standalone conversion copy.
+    const lines = text.split(/(?<=\n)/u);
+    const counts = {};
+    for (const kind of ['buffer', 'uint8array']) {
+      owned.length = 0;
+      const chunks = lines.map(line => kind === 'buffer' ? Buffer.from(line) : new Uint8Array(Buffer.from(line)));
+      let source;
+      const entry = { path: 'Takeout/Mail/All mail.mbox', size: text.length, compressedSize: text.length, open: () => (source = Readable.from(chunks, { objectMode: true })) };
+      const iterator = mailImporter.split(entry, {})[Symbol.asyncIterator]();
+      const first = await iterator.next();
+      assert.equal(first.done, false);
+      await iterator.return();
+      assert.equal(source.destroyed, true, `${kind}: the archive stream is closed`);
+      assert.ok(owned.every(buffer => buffer.every(byte => byte === 0)), `${kind}: every cursor-owned buffer is zeroed`);
+      counts[kind] = owned.length;
+      if (kind === 'uint8array') {
+        for (const chunk of chunks) assert.ok(chunk.some(byte => byte !== 0), 'the own chunks of the archive stream are never zeroed');
+      }
+    }
+    assert.equal(counts.uint8array, counts.buffer + 1, 'the standalone conversion copy is owned (and zeroed) besides the separator');
+  } finally {
+    mailModule.setMailCursorObserverForTest?.(undefined);
+  }
 });

@@ -132,6 +132,7 @@ declare module 'node:stream' {
   export class Readable {
     constructor(options?: ReadableOptions);
     readonly readableEnded: boolean;
+    readonly readableLength: number;
     push(chunk: Buffer | Uint8Array | string | null): boolean;
     destroy(error?: Error): this;
     pipe<T extends Transform>(destination: T): T;

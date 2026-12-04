@@ -229,24 +229,27 @@ function extractCalendarTimestamp(parsed: ParsedCalendar, mtime?: Date): string 
 
 /**
  * R33-7 (A-49): the calendar item's bytes as a stream that OWNS the splitter-made copy until it delivers it
- * (`RawItem.bytesHandedOver`). Destroyed before its end (the consumer failed or stopped before reading), it zeroes the
- * copy; after a normal end the consumer owns it. Object mode keeps buffer identity. Exported for the tests only.
+ * (`RawItem.bytesHandedOver`). Destroyed before the consumer read it, it zeroes the copy; once DELIVERED (read by the
+ * consumer, not merely pushed into the stream's buffer) the consumer owns it and it is never zeroed here (R34-5).
+ * Object mode keeps buffer identity. Exported for the tests only.
  */
 export function ownedCopyStream(copy: Buffer): Readable {
-  let delivered = false;
+  let pushed = false;
   return new Readable({
     objectMode: true,
     highWaterMark: 1,
     read() {
-      if (delivered) {
+      if (pushed) {
         this.push(null);
         return;
       }
-      delivered = true;
+      pushed = true;
       this.push(copy);
     },
     destroy(error, callback) {
-      if (!this.readableEnded) copy.fill(0);
+      // R34-5: delivered = pushed and no longer in the stream's own buffer.
+      const delivered = this.readableEnded || (pushed && this.readableLength === 0);
+      if (!delivered) copy.fill(0);
       callback(error);
     },
   });

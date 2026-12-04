@@ -149,20 +149,24 @@ class MboxCursor {
       this.#eof = true;
       return false;
     }
-    const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value as Uint8Array);
+    // R34-5: a Uint8Array chunk (an object-mode archive stream) is converted into a cursor-owned copy.
+    const converted = !Buffer.isBuffer(next.value);
+    const chunk = converted ? Buffer.from(next.value as Uint8Array) : next.value;
     if (chunk.length === 0) return this.#fill();
     // R33-6: a join is cursor-owned; the join it replaces (its unread rest was copied into the new one) is zeroed. Every
-    // chunk returned earlier was already copied by the splitter before it asked for more.
+    // chunk returned earlier was already copied by the splitter before it asked for more. R34-5: a standalone conversion
+    // copy is owned the same way (zeroed when replaced or on close); one copied into a join is zeroed at once.
     const joined = this.#buffer.length > 0 ? Buffer.concat([this.#buffer, chunk]) : null;
+    if (joined !== null && converted) chunk.fill(0);
     this.#owned?.fill(0);
-    this.#owned = joined;
+    this.#owned = joined ?? (converted ? chunk : null);
     this.#buffer = joined ?? chunk;
     return true;
   }
 
   /**
-   * R33-6: on cancellation or error, zero every buffer the cursor owns (the current join and the stashed next-message
-   * separator line) and close the source iterator (which destroys the archive stream).
+   * R33-6: on cancellation or error, zero every buffer the cursor owns (the current join or conversion copy, R34-5, and
+   * the stashed next-message separator line) and close the source iterator (which destroys the archive stream).
    */
   /** R33-9: zero the separator copy handed out last (the caller has copied it), instead of leaving it to the collector. */
   #dropHandedSeparator(): void {
@@ -378,8 +382,8 @@ class MessageBlocks {
  * R31-9, R32-6 (A-49): a message's blocks as a stream that HANDS OVER each block (`RawItem.bytesHandedOver`). Object
  * mode keeps buffer identity: a byte-mode stream may coalesce queued blocks into one new Buffer when it is read, and
  * zeroing that copy would leave the blocks themselves intact. The stream keeps a reference to every block until it
- * ends. Destroyed before its end (the consumer failed or stopped reading), it zeroes every block it still holds,
- * pushed-but-unread blocks included. After a normal end it only drops its references: the consumer owns the blocks (it
+ * ends. Destroyed before its end (the consumer failed or stopped reading), it zeroes every block not yet delivered,
+ * pushed-but-unread blocks included; a block the consumer already read is left intact (R34-5). After a normal end it only drops its references: the consumer owns the blocks (it
  * copies them and then zeroes them). Exported for the importers' tests only.
  */
 export function blockStream(blocks: Buffer[]): Readable {
@@ -395,7 +399,11 @@ export function blockStream(blocks: Buffer[]): Readable {
       this.push(blocks[next++]!);
     },
     destroy(error, callback) {
-      if (!this.readableEnded) for (const block of blocks) block.fill(0);
+      // R34-5: only blocks not yet DELIVERED are zeroed: never pushed, or pushed and still in the stream's own buffer.
+      // A block the consumer already read is the consumer's.
+      if (!this.readableEnded) {
+        for (let i = Math.max(0, next - this.readableLength); i < blocks.length; i++) blocks[i]!.fill(0);
+      }
       blocks.length = 0;
       callback(error);
     },
