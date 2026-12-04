@@ -156,7 +156,10 @@ function openCatalog<T>(store: Store, opts: IndexStoreOptions, credential: Unloc
       CREATE TABLE IF NOT EXISTS generation_evidence (
         generation TEXT PRIMARY KEY, destroyed_keys TEXT NOT NULL
       ) STRICT;
-      DROP TABLE IF EXISTS generation_prefix;
+      -- R32-2: the read-only status copy of a published generation's indexed-vault record (see \`statusRecord\`).
+      CREATE TABLE IF NOT EXISTS generation_prefix (
+        generation TEXT PRIMARY KEY, prefix TEXT NOT NULL
+      ) STRICT;
     `);
     const adapter = policy.adapter ?? 'sqlcipher';
     catalog.prepare('INSERT OR IGNORE INTO catalog (singleton, vault_id, adapter) VALUES (1, ?, ?)')
@@ -211,6 +214,7 @@ function retirePending(ctx: Context): void {
   retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, retiring);
   removeGeneration(ctx, retiring);
   ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(retiring);
+  ctx.catalog.prepare('DELETE FROM generation_prefix WHERE generation=?').run(retiring);
   ctx.catalog.exec('UPDATE catalog SET retiring=NULL WHERE singleton=1');
 }
 
@@ -428,6 +432,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
     if (stagedKey) retireIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, id);
     // R27-5: also delete any evidence row of the stale generation.
     ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(id);
+    ctx.catalog.prepare('DELETE FROM generation_prefix WHERE generation=?').run(id);
     ctx.catalog.exec('UPDATE catalog SET staged=NULL, staged_snapshot=NULL, staged_version=NULL WHERE singleton=1');
     ctx.options.staleCheckpoint?.('pointer-cleared');
     id = null;
@@ -438,6 +443,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
       .run(id, input.stamp, version);
   }
   const path = indexPath(ctx, id);
+  const record = indexedRecord(input.replay);
   const key = stageIndexKey(ctx.keyring, ctx.vaultId, ctx.credential, id);
   let result: ProjectionResult;
   try {
@@ -460,8 +466,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
         db = open(true);
         initializeSchema(db);
       }
-      result = applyRebuild(db, input.replay, ctx.options.projection, input.tombstone, new Set(input.destroyedKeys),
-        indexedRecord(input.replay));
+      result = applyRebuild(db, input.replay, ctx.options.projection, input.tombstone, new Set(input.destroyedKeys), record);
       const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
       if (checkpoint?.busy !== 0) throw new IndexError('PROJECTION', 'Could not checkpoint the rebuilt index.');
     } finally {
@@ -478,6 +483,8 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
   transaction(ctx.catalog, () => {
     ctx.catalog.prepare('INSERT OR REPLACE INTO generation_evidence VALUES (?, ?)')
       .run(id, JSON.stringify(input.destroyedKeys));
+    // R32-2: the status copy of the record the generation's projection holds, published with it.
+    ctx.catalog.prepare('INSERT OR REPLACE INTO generation_prefix VALUES (?, ?)').run(id, record);
     ctx.catalog.prepare(`
       UPDATE catalog SET active=?, snapshot=?, last_seq=?, retiring=active,
         staged=NULL, staged_snapshot=NULL, staged_version=NULL, keyring_floor=? WHERE singleton=1
@@ -508,14 +515,19 @@ function updateLocked(ctx: Context, input: Capture): ProjectionResult {
         input.checkKeys();
         return { lastEventSeq: last, skipped: input.replay.skipped, hiddenChanged: false };
       }
+      // R32-2: the status copy goes first: a stop between the projection commit and the catalog commit below leaves
+      // no copy, so a read-only status reports "index must be rebuilt" until the next update writes it again.
+      const record = indexedRecord(input.replay);
+      ctx.catalog.prepare('DELETE FROM generation_prefix WHERE generation=?').run(active);
       const result = applyIncremental(db, input.replay, ctx.options.projection, input.tombstone, changed => {
         hiddenChanged = changed;
         if (changed) throw requiresRebuild;
-      }, input.checkKeys, new Set(input.destroyedKeys), indexedRecord(input.replay));
+      }, input.checkKeys, new Set(input.destroyedKeys), record);
       ctx.options.afterProjectionCommit?.();
       transaction(ctx.catalog, () => {
         ctx.catalog.prepare('UPDATE catalog SET snapshot=?, last_seq=?, keyring_floor=? WHERE singleton=1')
           .run(input.stamp, result.lastEventSeq, input.ring.keyring.version);
+        ctx.catalog.prepare('INSERT OR REPLACE INTO generation_prefix VALUES (?, ?)').run(active, record);
       });
       return result;
     });
@@ -595,6 +607,55 @@ export function readIndexGeneration(directory: string, vaultId: string): IndexGe
   } catch (error) {
     if ((error as { errcode?: unknown }).errcode === READONLY_ROLLBACK) return 'recovery-needed';
     throw error;
+  } finally {
+    catalog.close();
+  }
+}
+
+/** The published generation of a read-only status, with the result of the R31-1/R32-1 proof (R32-2). */
+export interface ProvenIndexGeneration extends IndexGeneration {
+  /**
+   * R32-2: false when the vault does not provably extend the prefix the active generation's projection covers (or no
+   * record of it is readable, or the last incremental checkpoint stopped before its catalog commit). A status then
+   * reports step 3 as "not yet (index must be rebuilt)", never done.
+   */
+  readonly proven: boolean;
+}
+
+/**
+ * R32-2 (A-49): `readIndexGeneration` plus THE proof (`provenBy`), read-only, for `foundry erase status` and `foundry
+ * redact status`. It writes nothing and recovers nothing: the catalog is opened read-only (a hot journal gives
+ * `'recovery-needed'`), the vault is read through the read-only replay, and the generation file is not opened. The
+ * record it proves is the catalog's status copy (`generation_prefix`) of the record in the generation's own `meta`
+ * table: the publication writes both; an incremental checkpoint deletes the copy before its projection commit and
+ * writes it again in its catalog commit, so a copy exists only while it equals the projection's record.
+ */
+export function readProvenIndexGeneration(options: IndexStoreOptions): ProvenIndexGeneration | 'recovery-needed' | undefined {
+  const directory = resolve(options.directory);
+  const vault = resolve(options.vaultDirectory);
+  const policy = options.policy ?? {};
+  assertIndexPolicy(directory, policy);
+  const { vault_id: vaultId } = decodeVaultMetadata(readFileSync(join(vault, 'VAULT.json')));
+  const generation = readIndexGeneration(directory, vaultId);
+  if (generation === undefined || generation === 'recovery-needed') return generation;
+  const recorded = generation.active === null ? undefined : statusRecord(directory, generation.active);
+  if (recorded === undefined) return { ...generation, proven: false };
+  return withUnlock({ directory, vault, vaultId, policy }, options, credential => {
+    const replay = openVaultReplay(vault, credential, options.verify, { prefixes: prefixesOf(recorded) });
+    try {
+      return { ...generation, proven: provenBy(recorded, replay) };
+    } finally {
+      replay.close();
+    }
+  });
+}
+
+/** R32-2: the catalog's status copy of generation `id`'s record, read-only; undefined when none or malformed. */
+function statusRecord(directory: string, id: string): IndexedPrefix | undefined {
+  const catalog = new DatabaseSync(join(directory, 'generations.sqlite'), { readOnly: true, timeout: 5000 });
+  try {
+    if (!catalog.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='generation_prefix'").get()) return undefined;
+    return parseIndexed(catalog.prepare('SELECT prefix FROM generation_prefix WHERE generation=?').get(id)?.prefix);
   } finally {
     catalog.close();
   }

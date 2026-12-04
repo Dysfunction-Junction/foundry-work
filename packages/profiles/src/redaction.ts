@@ -34,8 +34,8 @@ import type { Unlock, VaultWriterOptions } from 'vault';
 import { isDefaultCollectionName } from './default-collection.ts';
 import { replayedErasures } from './policy-registry.ts';
 import { RedactNotAllowedError } from './errors.ts';
-import { generationCovers, paths, RECOVERY_NEEDED, withKeyring, withSession } from './erasure.ts';
-import type { ErasureIndex, ErasureIndexGeneration, RecoveryNeeded, Unlocked } from './erasure.ts';
+import { generationCovers, INDEX_REBUILD_NEEDED, paths, RECOVERY_NEEDED, withKeyring, withSession } from './erasure.ts';
+import type { ErasureIndex, ErasureIndexGeneration, IndexRebuildNeeded, RecoveryNeeded, Unlocked } from './erasure.ts';
 import { loadVaultProfileState, redactedEventSeqs, withSystemEventWriter } from './store.ts';
 import type { ProfileId, VaultProfileState } from './types.ts';
 import {
@@ -66,8 +66,11 @@ export interface RedactionState {
   readonly target: 'item' | 'record';
   /** Step 1: a `redaction.applied` event names the target. */
   readonly hidden: boolean | RecoveryNeeded;
-  /** Step 3: the published index generation covers the redaction and the old generation key is destroyed. */
-  readonly removedFromIndex: boolean | RecoveryNeeded;
+  /**
+   * Step 3: the published index generation covers the redaction and the old generation key is destroyed.
+   * `rebuild-needed` (R32-2): the vault does not provably extend what that generation indexed.
+   */
+  readonly removedFromIndex: boolean | RecoveryNeeded | IndexRebuildNeeded;
   /** Steps 2 and 4 do not run for a redaction: always `not-yet` (until `foundry vault rekey`, P-2c). */
   readonly keyDestroyed: KeyDestroyedNotYet;
   /** The sequence of the `redaction.applied` event, when step 1 is done. */
@@ -398,7 +401,8 @@ function stateOf(
 ): RedactionState {
   const hidden = eventSeq !== undefined;
   const removedFromIndex = !hidden ? false
-    : generation === RECOVERY_NEEDED ? RECOVERY_NEEDED : generationCovers(unlocked, generation, eventSeq);
+    : generation === RECOVERY_NEEDED ? RECOVERY_NEEDED
+      : generation?.proven === false ? INDEX_REBUILD_NEEDED : generationCovers(unlocked, generation, eventSeq);
   return {
     seq: target.seq, target: target.target, hidden, removedFromIndex, keyDestroyed: KEY_DESTROYED_NOT_YET,
     eventSeq: eventSeq ?? null,

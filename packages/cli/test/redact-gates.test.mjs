@@ -599,8 +599,9 @@ async function sealOpenSegment(h) {
  * DIFFERENT item: both histories end at the same sequence with the same stream sizes. `restoredCase(name)` starts from
  * home A's state (its keyring and index) with home B's vault history restored under it.
  */
-async function equalSizeHistories(t, { seal = true } = {}) {
+async function equalSizeHistories(t, { seal = true, prepare } = {}) {
   const h = await redactionHome(t);
+  await prepare?.(h);
   const goneSeq = await h.seqOf(WORDS.gone);
   const keptSeq = await h.seqOf(WORDS.kept);
   assert.equal(String(goneSeq).length, String(keptSeq).length, 'same digit count: the two redaction events have the same size');
@@ -864,4 +865,40 @@ test('R32-1: a restored shorter history is rebuilt instead of failing', async t 
   assert.equal((await f.hits(home, WORDS_R32.a)).length, 0, 'the item of the newer history is gone from the index');
   assert.equal((await f.hits(home, WORDS.kept)).length, 1, 'the restored history is searchable');
   assert.equal((await f.json(home, ['import', f.archA])).itemsAdded, 1, 'and its missing item imports again');
+});
+
+test('R32-2: on an equal-size restore, redact status and erase status report step 3 as "not yet (index must be rebuilt)" and write nothing', async t => {
+  const COLLECTION = 'partner/google-takeout/mail/2023';
+  const { h, keptSeq, restoredCase } = await equalSizeHistories(t, { prepare: async home => {
+    await home.ok(['profile', 'add', 'partner']);
+    await home.ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+    const partnerArchive = await mailArchive(home.dir, 'partner.zip', [message(4001, 'Partner', `Partner text ${WORDS.partner}.`)]);
+    await home.ok(['import', partnerArchive, '--profile', 'partner']);
+    await home.ok(['collection', 'erase', COLLECTION, '--confirm', COLLECTION]);
+  } });
+  const restored = restoredCase('restored-status');
+  const text = argv => runInline(h.dir, [...argv, '--vault', restored.home, '--passphrase-stdin'], STDIN);
+  const before = vaultSnapshot(restored.home);
+
+  const redactJson = await restored.run(['redact', 'status', String(keptSeq)]);
+  assert.equal(redactJson.code, 0, redactJson.stderr);
+  const redactState = JSON.parse(redactJson.stdout);
+  assert.deepEqual([redactState.hidden, redactState.removedFromIndex], [true, 'rebuild-needed'], 'never "removed" against another history');
+  const redactText = await text(['redact', 'status', String(keptSeq)]);
+  assert.equal(redactText.code, 0, redactText.stderr);
+  assert.match(redactText.stdout, /^ {2}Removed from the index: not yet \(index must be rebuilt\)$/mu);
+
+  const eraseJson = await restored.run(['erase', 'status', COLLECTION]);
+  assert.equal(eraseJson.code, 0, eraseJson.stderr);
+  const eraseState = JSON.parse(eraseJson.stdout);
+  assert.deepEqual([eraseState.hidden, eraseState.removedFromIndex], [true, 'rebuild-needed']);
+  const eraseText = await text(['erase', 'status', COLLECTION]);
+  assert.equal(eraseText.code, 0, eraseText.stderr);
+  assert.match(eraseText.stdout, /^Removed from the index: not yet \(index must be rebuilt\)$/mu);
+  assert.deepEqual(vaultSnapshot(restored.home), before, 'both status paths stayed read-only (no rebuild, no file written)');
+
+  // Any writer path rebuilds; afterwards both statuses report step 3 done.
+  assert.equal(JSON.parse((await restored.run(['search', WORDS.kept])).stdout).results.length, 0);
+  assert.equal(JSON.parse((await restored.run(['redact', 'status', String(keptSeq)])).stdout).removedFromIndex, true);
+  assert.equal(JSON.parse((await restored.run(['erase', 'status', COLLECTION])).stdout).removedFromIndex, true);
 });

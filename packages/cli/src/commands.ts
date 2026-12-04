@@ -1094,10 +1094,13 @@ function erasureCopiesOf(vault: VaultModule, ctx: Context, session: UnlockSessio
 }
 
 type RecoveryValue = 'recovery-needed';
+/** R32-2: step 3 from a read-only status when the vault does not provably extend what the index generation covers. */
+type RebuildValue = 'rebuild-needed';
+const REBUILD_TEXT = 'not yet (index must be rebuilt)';
 
 interface ErasureStateValue {
   hidden: boolean | RecoveryValue;
-  removedFromIndex: boolean | RecoveryValue;
+  removedFromIndex: boolean | RecoveryValue | RebuildValue;
   keyDestroyed:
     | { onCopies: number; ofCopies: number; stillHolding: readonly string[] }
     | { copiesCounted: false; onWorkingKeyring: boolean }
@@ -1107,8 +1110,8 @@ interface ErasureStateValue {
 /** R26-2: the fixed text of a state that only the matching writer can recover (the erase command recovers it). */
 const RECOVERY_TEXT = 'recovery needed (run the same erase again to finish it)';
 
-function yesNo(value: boolean | RecoveryValue): string {
-  return value === 'recovery-needed' ? RECOVERY_TEXT : value ? 'yes' : 'no';
+function yesNo(value: boolean | RecoveryValue | RebuildValue): string {
+  return value === 'recovery-needed' ? RECOVERY_TEXT : value === 'rebuild-needed' ? REBUILD_TEXT : value ? 'yes' : 'no';
 }
 
 function keyLine(keyDestroyed: ErasureStateValue['keyDestroyed']): string {
@@ -1184,8 +1187,10 @@ async function eraseStatusCommand(ctx: Context): Promise<void> {
   const secondCopy = await import('vault/second-copy');
   await keyed(ctx, async (session, id) => {
     stall(ctx.hooks);
+    // R32-2: the status runs the index's prefix proof, read-only (it never rebuilds).
+    const options = await indexOptions(ctx, session);
     const state = profiles.erasureStatus(ctx.paths.vault, { session }, target, {
-      index: { generation: () => index.readIndexGeneration(ctx.paths.index, id) },
+      index: { generation: () => index.readProvenIndexGeneration(options) },
       copies: () => erasureCopiesOf(secondCopy, ctx, session, id),
     });
     printErasureState(ctx, state, false);
@@ -1200,7 +1205,7 @@ async function eraseStatusCommand(ctx: Context): Promise<void> {
 interface RedactionStateValue {
   seq: number;
   hidden: boolean | RecoveryValue;
-  removedFromIndex: boolean | RecoveryValue;
+  removedFromIndex: boolean | RecoveryValue | RebuildValue;
   keyDestroyed: 'not-yet';
   itemsHidden: number | null;
   /** F1: hidden only because its bytes match the redaction of this other event. */
@@ -1210,8 +1215,8 @@ interface RedactionStateValue {
 const REDACT_RECOVERY_TEXT = 'recovery needed (run the same redact again to finish it)';
 const KEY_NOT_YET_TEXT = 'not yet (the encrypted original stays in the vault until `foundry vault rekey`, P-2c)';
 
-function redactYesNo(value: boolean | RecoveryValue): string {
-  return value === 'recovery-needed' ? REDACT_RECOVERY_TEXT : value ? 'yes' : 'no';
+function redactYesNo(value: boolean | RecoveryValue | RebuildValue): string {
+  return value === 'recovery-needed' ? REDACT_RECOVERY_TEXT : value === 'rebuild-needed' ? REBUILD_TEXT : value ? 'yes' : 'no';
 }
 
 function itemsHiddenText(count: number | null): string {
@@ -1321,8 +1326,10 @@ async function redactStatusCommand(ctx: Context): Promise<void> {
   const index = await import('foundry-index');
   await keyed(ctx, async (session, id) => {
     stall(ctx.hooks);
+    // R32-2: the status runs the index's prefix proof, read-only (it never rebuilds).
+    const options = await indexOptions(ctx, session);
     const state = profiles.redactionStatus(ctx.paths.vault, { session }, seq, {
-      index: { generation: () => index.readIndexGeneration(ctx.paths.index, id) },
+      index: { generation: () => index.readProvenIndexGeneration(options) },
     });
     if (ctx.request.json) ctx.out(redactionJson(state));
     else ctx.out(redactionLines(state));

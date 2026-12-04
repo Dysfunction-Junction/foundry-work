@@ -69,11 +69,24 @@ export interface ErasureIndexGeneration {
    * Step 3 is done only when this lists every key of the target; the current keyring version is never compared.
    */
   readonly destroyedKeys: readonly string[] | null;
+  /**
+   * R32-2: the result of the index's prefix proof, when the caller ran it (the read-only status paths do). False: step
+   * 3 is reported as `rebuild-needed`. Absent: not checked here (the mutating paths decide step 3 under the index
+   * writer lock, where the same proof runs).
+   */
+  readonly proven?: boolean;
 }
 
 /** A state that a read-only status cannot derive until the matching writer has recovered (R26-2). */
 export type RecoveryNeeded = 'recovery-needed';
 export const RECOVERY_NEEDED: RecoveryNeeded = 'recovery-needed';
+
+/**
+ * R32-2 (A-49): step 3 as a read-only status reports it when the vault does not provably extend the prefix the
+ * published generation's projection covers ("not yet (index must be rebuilt)"); never `true` then.
+ */
+export type IndexRebuildNeeded = 'rebuild-needed';
+export const INDEX_REBUILD_NEEDED: IndexRebuildNeeded = 'rebuild-needed';
 
 /** Step 3, supplied by the caller (the profiles package does not depend on the index package). */
 export interface ErasureIndex {
@@ -120,8 +133,11 @@ export type KeyDestroyedState =
 export interface ErasureState {
   /** Step 1: the `key.destroyed` event exists. */
   readonly hidden: boolean | RecoveryNeeded;
-  /** Step 3: the published index generation was built after the event and the old generation key is destroyed. */
-  readonly removedFromIndex: boolean | RecoveryNeeded;
+  /**
+   * Step 3: the published index generation was built after the event and the old generation key is destroyed.
+   * `rebuild-needed` (R32-2): the vault does not provably extend what that generation indexed.
+   */
+  readonly removedFromIndex: boolean | RecoveryNeeded | IndexRebuildNeeded;
   /** Steps 2 and 4. */
   readonly keyDestroyed: KeyDestroyedState | RecoveryNeeded;
   /** The event's sequence, when step 1 is done. */
@@ -320,7 +336,8 @@ function stateOf(
   const hidden = event !== undefined;
   const keysGone = hidden && keysDestroyed(unlocked, target, event.keyId);
   const removedFromIndex = !hidden ? false
-    : generation === RECOVERY_NEEDED ? RECOVERY_NEEDED : indexCurrent(unlocked, generation, event, target);
+    : generation === RECOVERY_NEEDED ? RECOVERY_NEEDED
+      : generation?.proven === false ? INDEX_REBUILD_NEEDED : indexCurrent(unlocked, generation, event, target);
   if (copies === undefined) {
     return {
       hidden, removedFromIndex, keyDestroyed: { copiesCounted: false, onWorkingKeyring: keysGone }, eventSeq: eventSeq ?? null,
