@@ -1014,8 +1014,13 @@ export function assertKeyringNotOlder(options: IndexStoreOptions): void {
 }
 
 function refuseOlderKeyring(store: { directory: string; vault: string; vaultId: string }, credential: Unlock): void {
-  if (!existsSync(join(store.directory, 'generations.sqlite'))) return;
-  const floor = keyringFloor(store.directory);
+  const catalogPath = join(store.directory, 'generations.sqlite');
+  if (!existsSync(catalogPath)) return;
+  // A stopped index writer can leave a hot rollback journal, which a read-only open cannot read (R26-2). Only then is
+  // the catalog opened for writing, to roll the journal back to its committed state (the recovery every writer does
+  // first) and read the floor; nothing else is written before the check.
+  const journal = lstatSync(`${catalogPath}-journal`, { throwIfNoEntry: false });
+  const floor = journal !== undefined && journal.size > 0 ? recoveredKeyringFloor(catalogPath) : keyringFloor(store.directory);
   const ring = decodeKeyring(readFileSync(join(store.vault, 'keyring', 'keyring.json')), credential, store.vaultId);
   try {
     if (ring.keyring.version < floor) throw olderKeyring();
@@ -1023,6 +1028,17 @@ function refuseOlderKeyring(store: { directory: string; vault: string; vaultId: 
     ring.masterKey.fill(0);
     for (const key of ring.keys.values()) key.fill(0);
     ring.labels.clear();
+  }
+}
+
+/** R34-1: the keyring floor of a catalog with a hot journal: the open rolls the journal back, then reads. */
+function recoveredKeyringFloor(catalogPath: string): number {
+  const catalog = new DatabaseSync(catalogPath, { timeout: 5000 });
+  try {
+    if (!catalog.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog'").get()) return 0;
+    return Number(catalog.prepare('SELECT keyring_floor FROM catalog WHERE singleton=1').get()?.keyring_floor ?? 0);
+  } finally {
+    catalog.close();
   }
 }
 
