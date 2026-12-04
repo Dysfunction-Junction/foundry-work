@@ -15,6 +15,8 @@ import { getKdfCallCountForTest, resetKdfCallCountForTest } from '../src/keyring
 import { formatRecoveryKey } from '../src/recovery.ts';
 // A-50: the one tombstone-key derivation (tested below).
 import { tombstoneKey } from '../src/index.ts';
+// AR1-F1: the tombstone source gate parses the sources with the TypeScript compiler API (a root dev dependency).
+import ts from 'typescript';
 import {
   changePassphrase, create, decodeKeyring, decodeRecord, decodeRecoveryKey, rekeyAll, resetPassphrase,
   guardSecretInput, readSecretFromFd, signingPublicKey, unlockByPassphrase, unlockByRecovery, unlockVault,
@@ -688,6 +690,88 @@ test('A-50: tombstoneKey equals HKDF-SHA256(MK, raw vault ID, foundry/tombstone/
   assert.equal(key.toString('hex'), '744342df5613cf9ccbb79377f220ca64d73d43e66726c3f4e3b8a16e3e210a32');
 });
 
+/**
+ * AR1-F1: every call whose callee is `vaultKey`, `derive` or `hkdfSync` (any qualified form) that passes the label
+ * 'tombstone' or a string containing `foundry/tombstone/v1`. Each finding names the enclosing named function.
+ */
+const DERIVERS = new Set(['vaultKey', 'derive', 'hkdfSync']);
+const TOMBSTONE_INFO = 'foundry/tombstone/v1';
+
+function calleeName(expression) {
+  if (ts.isIdentifier(expression)) return expression.text;
+  if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
+  if (ts.isElementAccessExpression(expression) && ts.isStringLiteralLike(expression.argumentExpression)) {
+    return expression.argumentExpression.text;
+  }
+  if (ts.isParenthesizedExpression(expression) || ts.isNonNullExpression(expression) || ts.isAsExpression(expression)
+    || ts.isSatisfiesExpression(expression) || ts.isTypeAssertionExpression(expression)) return calleeName(expression.expression);
+  // `(0, codec.derive)(...)`: the last operand of a comma expression is the callee.
+  if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+    return calleeName(expression.right);
+  }
+  return undefined;
+}
+
+function mentionsTombstone(argument) {
+  if (ts.isStringLiteralLike(argument) && argument.text === 'tombstone') return true;
+  let found = false;
+  const visit = node => {
+    if ((ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node))
+      && node.text.includes(TOMBSTONE_INFO)) found = true;
+    if (!found) ts.forEachChild(node, visit);
+  };
+  visit(argument);
+  return found;
+}
+
+function tombstoneDerivations(fileName, text) {
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const found = [];
+  const visit = (node, enclosing) => {
+    let inside = enclosing;
+    if ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && node.name && ts.isIdentifier(node.name)) {
+      inside = node.name.text;
+    }
+    if (ts.isCallExpression(node) && DERIVERS.has(calleeName(node.expression) ?? '') && node.arguments.some(mentionsTombstone)) {
+      const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
+      found.push({ file: fileName, line: line + 1, callee: calleeName(node.expression), inside });
+    }
+    ts.forEachChild(node, child => visit(child, inside));
+  };
+  visit(source, undefined);
+  return found;
+}
+
+/** The one allowed derivation: inside `tombstoneKey` in keyring.ts. */
+function forbiddenDerivations(fileName, text) {
+  return tombstoneDerivations(fileName, text)
+    .filter(found => !(basename(fileName) === 'keyring.ts' && found.inside === 'tombstoneKey'));
+}
+
+test('A-50, AR1-F1: the tombstone source gate flags every tombstone derivation form and passes the canonical call', () => {
+  const flagged = text => forbiddenDerivations('other.ts', text).length;
+  assert.equal(flagged("const k = vaultKey(mk, getVaultId(), 'tombstone');"), 1, 'a nested call in an argument');
+  assert.equal(flagged("const k = vaultKey (mk, id, 'tombstone');"), 1, 'whitespace before (');
+  assert.equal(flagged("const k = derive(mk, 'tombstone', salt);"), 1, 'a direct derive call');
+  assert.equal(flagged("const k = vaultKey(\n  mk,\n  id,\n  'tombstone',\n);"), 1, 'a multi-line call');
+  assert.equal(flagged("const k = hkdfSync('sha256', mk, salt, new TextEncoder().encode('foundry/tombstone/v1'), 32);"), 1,
+    'the old inline HKDF (info nested in an argument)');
+  assert.equal(flagged("const k = crypto.hkdfSync('sha256', mk, salt, Buffer.from('foundry/tombstone/v1'), 32);"), 1,
+    'a qualified hkdfSync');
+  assert.equal(flagged("const k = codec['vaultKey'](mk, id, 'tombstone');"), 1, 'an element-access callee');
+  assert.equal(flagged("const k = (0, codec.derive)(mk, 'tombstone', salt);"), 1, 'a comma-expression callee');
+  assert.equal(flagged("const k = vaultKey(mk, id, 'collection-id');"), 0, 'another label is not flagged');
+  const canonical = 'export function tombstoneKey(masterKey: Buffer, vaultId: string): Buffer {\n'
+    + '  hex(vaultId, 16);\n'
+    + "  return vaultKey(masterKey, vaultId, 'tombstone');\n"
+    + '}\n';
+  assert.deepEqual(forbiddenDerivations(join('src', 'keyring.ts'), canonical), [], 'the canonical keyring.ts call passes');
+  assert.equal(tombstoneDerivations(join('src', 'keyring.ts'), canonical).length, 1, 'and it is seen');
+  assert.equal(forbiddenDerivations(join('src', 'keyring.ts'), canonical.replace('tombstoneKey', 'otherKey')).length, 1,
+    'the same call in another keyring.ts function is flagged');
+  assert.equal(forbiddenDerivations('store.ts', canonical).length, 1, 'the same function in another file is flagged');
+});
+
 test('A-50: no source file other than keyring.ts derives the tombstone key itself', () => {
   const packages = fileURLToPath(new URL('../../../', import.meta.url));
   const roots = [];
@@ -705,9 +789,12 @@ test('A-50: no source file other than keyring.ts derives the tombstone key itsel
   const keyring = fileURLToPath(new URL('../src/keyring.ts', import.meta.url));
   assert.ok(files.includes(keyring), 'the walk reaches keyring.ts');
   assert.ok(files.some(file => file.endsWith(join('index', 'src', 'store.ts'))), 'the walk reaches the index store');
-  const offenders = files.filter(file => file !== keyring).filter(file => {
-    const text = fs.readFileSync(file, 'utf8');
-    return text.includes('foundry/tombstone/v1') || /vaultKey\([^)]*['"`]tombstone['"`]/u.test(text);
-  });
-  assert.deepEqual(offenders, []);
+  // Plain text: only keyring.ts may contain the HKDF info string.
+  const textOffenders = files.filter(file => file !== keyring && fs.readFileSync(file, 'utf8').includes(TOMBSTONE_INFO));
+  assert.deepEqual(textOffenders, []);
+  // Parsed: no tombstone derivation call anywhere except the one inside `tombstoneKey` in keyring.ts.
+  const sources = files.filter(file => file.endsWith('.ts'));
+  assert.deepEqual(sources.flatMap(file => forbiddenDerivations(file, fs.readFileSync(file, 'utf8'))), []);
+  const allowed = tombstoneDerivations(keyring, fs.readFileSync(keyring, 'utf8'));
+  assert.deepEqual(allowed.map(found => found.inside), ['tombstoneKey'], 'exactly one derivation, inside tombstoneKey');
 });
